@@ -1,0 +1,224 @@
+<UserControl x:Class="PowerSupplyStudio.Views.ScopeView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ctl="clr-namespace:PowerSupplyStudio.Controls">
+    <UserControl.Resources>
+        <Style x:Key="Segment" TargetType="RadioButton">
+            <Setter Property="Foreground" Value="{StaticResource Brush.TextSecondary}" />
+            <Setter Property="FontFamily" Value="{StaticResource Font.Ui}" />
+            <Setter Property="FontSize" Value="13" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="RadioButton">
+                        <Border x:Name="Face" CornerRadius="8" Margin="2" Background="Transparent">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Face" Property="Background" Value="#16FFFFFF" />
+                                <Setter Property="Foreground" Value="White" />
+                            </Trigger>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter Property="Foreground" Value="White" />
+                                <Setter Property="FontWeight" Value="SemiBold" />
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="Face" Property="BorderBrush" Value="White" />
+                                <Setter TargetName="Face" Property="BorderThickness" Value="1" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="Thumb" TargetType="Border">
+            <Setter Property="HorizontalAlignment" Value="Left" />
+            <Setter Property="VerticalAlignment" Value="Top" />
+            <Setter Property="CornerRadius" Value="8" />
+            <Setter Property="IsHitTestVisible" Value="False" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="BorderBrush" Value="#AAAD9CFF" />
+            <Setter Property="Background">
+                <Setter.Value>
+                    <LinearGradientBrush StartPoint="0,0" EndPoint="1,0.8">
+                        <GradientStop Color="#7956E4" Offset="0" />
+                        <GradientStop Color="#4B3898" Offset="1" />
+                    </LinearGradientBrush>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="Tool" BasedOn="{StaticResource Button.Ghost}" TargetType="Button">
+            <Setter Property="Padding" Value="9,6" />
+            <Setter Property="Margin" Value="2,0" />
+        </Style>
+    </UserControl.Resources>
+    <Grid>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*" MinWidth="520" />
+            <ColumnDefinition Width="10" />
+            <ColumnDefinition Width="300" />
+        </Grid.ColumnDefinitions>
+        <Border Style="{StaticResource Panel.Lit}" Padding="12">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+                <DockPanel Margin="4,0,0,0">
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                        <ComboBox x:Name="CursorChannelSelector" Width="112" Height="34" Margin="0,0,6,0" Style="{StaticResource ComboBox}"
+                                  ItemsSource="{Binding Channels, ElementName=Scope}"
+                                  SelectedItem="{Binding CursorChannel, ElementName=Scope, Mode=TwoWay}"
+                                  ToolTip="选择 Y 游标使用的通道刻度" AutomationProperties.Name="Y 游标通道"
+                                  Visibility="{Binding ShowCursors, ElementName=Scope, Converter={StaticResource IfPresent}}">
+                            <ComboBox.ItemTemplate>
+                                <DataTemplate><TextBlock Text="{Binding Label}" /></DataTemplate>
+                            </ComboBox.ItemTemplate>
+                            <ComboBox.ItemContainerStyle>
+                                <Style TargetType="ComboBoxItem" BasedOn="{StaticResource ComboBoxItem}">
+                                    <Setter Property="Visibility" Value="{Binding Visible, Converter={StaticResource IfPresent}}" />
+                                </Style>
+                            </ComboBox.ItemContainerStyle>
+                        </ComboBox>
+                        <Button Style="{StaticResource Tool}" Content="暂停" Click="OnPauseClick" x:Name="PauseButton" />
+                        <Button Style="{StaticResource Tool}" Content="游标" Click="OnCursorClick" x:Name="CursorButton" />
+                        <Button Style="{StaticResource Tool}" Content="清游标" Click="OnClearCursorsClick" />
+                    </StackPanel>
+                    <TextBlock Text="多通道示波器" Style="{StaticResource Text.Section}" VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding TimeBaseText, ElementName=Scope}" TextTrimming="CharacterEllipsis"
+                               VerticalAlignment="Center" Style="{StaticResource Text.Mono}" Margin="14,0,0,0" />
+                </DockPanel>
+                <ItemsControl Grid.Row="1" Margin="4,8,0,0" ItemsSource="{Binding Channels, ElementName=Scope}">
+                    <ItemsControl.ItemsPanel>
+                        <ItemsPanelTemplate><WrapPanel /></ItemsPanelTemplate>
+                    </ItemsControl.ItemsPanel>
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <Border Margin="0,0,6,4" Padding="8,5" CornerRadius="7" MouseEnter="OnHighlight" MouseLeave="OnUnhighlight"
+                                    Visibility="{Binding Visible, Converter={StaticResource IfPresent}}" ToolTip="叠加时悬停可突出这条曲线">
+                                <Border.Style>
+                                    <Style TargetType="Border">
+                                        <Setter Property="Background" Value="#0AFFFFFF" />
+                                        <Style.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter Property="Background" Value="#20FFFFFF" /></Trigger></Style.Triggers>
+                                    </Style>
+                                </Border.Style>
+                                <StackPanel Orientation="Horizontal">
+                                    <Ellipse Width="7" Height="7" Fill="{Binding Stroke}" />
+                                    <TextBlock Text="{Binding Label}" Margin="6,0" Style="{StaticResource Text.Eyebrow}" />
+                                    <TextBlock Text="{Binding Last, Converter={StaticResource NaNText3}}" Foreground="{Binding Stroke}" Style="{StaticResource Text.Mono}" FontSize="12" />
+                                    <TextBlock Text="{Binding Unit}" Margin="3,0,0,0" Foreground="{Binding Stroke}" Style="{StaticResource Text.Eyebrow}" />
+                                </StackPanel>
+                            </Border>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+                <ctl:ScopeControl x:Name="Scope" Grid.Row="2" MinHeight="220" Interactive="True" SmoothScroll="True"
+                                  Ring="{Binding Ring}" Channels="{Binding ScopeChannels, RelativeSource={RelativeSource AncestorType=Window}}"
+                                  Accent="{StaticResource Brush.Accent}" MutedBrush="{StaticResource Brush.TextSecondary}" />
+                <StackPanel Grid.Row="3" Margin="6,6,6,0">
+                    <TextBlock Text="{Binding CursorSummary, ElementName=Scope}" TextWrapping="Wrap" Style="{StaticResource Text.Mono}"
+                               Visibility="{Binding ShowCursors, ElementName=Scope, Converter={StaticResource IfPresent}}" />
+                    <DockPanel>
+                        <Button DockPanel.Dock="Right" Style="{StaticResource Tool}" Content="重置游标" Click="OnResetCursorsClick"
+                                Visibility="{Binding ShowCursors, ElementName=Scope, Converter={StaticResource IfPresent}}" />
+                        <CheckBox DockPanel.Dock="Right" Style="{StaticResource CheckBox}" Content="网格" IsChecked="{Binding ShowGrid, ElementName=Scope, Mode=TwoWay}" />
+                        <CheckBox DockPanel.Dock="Right" Margin="0,0,16,0" Style="{StaticResource CheckBox}" Content="平滑滚动"
+                                  ToolTip="按采样时间逐步显示，每包最多延后约一个包周期。取消后立即显示整包，不影响采集和录制。"
+                                  IsChecked="{Binding SmoothScroll, ElementName=Scope, Mode=TwoWay}" />
+                        <TextBlock x:Name="GestureHint" VerticalAlignment="Center" Style="{StaticResource Text.Eyebrow}" TextWrapping="Wrap" />
+                    </DockPanel>
+                </StackPanel>
+            </Grid>
+        </Border>
+        <Border Grid.Column="2" Style="{StaticResource Panel}" Padding="12">
+            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                <StackPanel Margin="0,0,5,0">
+                    <Border Background="#800A090F" Padding="3" CornerRadius="12">
+                        <Grid Height="36">
+                            <Border x:Name="ModeThumb" Style="{StaticResource Thumb}"><Border.RenderTransform><TranslateTransform /></Border.RenderTransform></Border>
+                            <UniformGrid Columns="2" x:Name="Modes">
+                                <RadioButton x:Name="Split" Style="{StaticResource Segment}" GroupName="ScopeMode" Click="OnModeClick" AutomationProperties.Name="分轨">
+                                    <StackPanel Orientation="Horizontal">
+                                        <Path Data="M0,4 L4,4 7,1 10,6 13,4 17,4 M0,12 L4,12 7,9 10,14 13,12 17,12" StrokeThickness="1.5" Stroke="{Binding Foreground, ElementName=Split}" VerticalAlignment="Center" />
+                                        <TextBlock Text="分轨" Margin="8,0,0,0" />
+                                    </StackPanel>
+                                </RadioButton>
+                                <RadioButton x:Name="Overlay" Style="{StaticResource Segment}" GroupName="ScopeMode" Click="OnModeClick" AutomationProperties.Name="叠加">
+                                    <StackPanel Orientation="Horizontal">
+                                        <Path Data="M0,10 L4,10 8,1 12,10 17,10 M0,5 L4,5 8,14 12,5 17,5" StrokeThickness="1.5" Stroke="{Binding Foreground, ElementName=Overlay}" VerticalAlignment="Center" />
+                                        <TextBlock Text="叠加" Margin="8,0,0,0" />
+                                    </StackPanel>
+                                </RadioButton>
+                            </UniformGrid>
+                        </Grid>
+                    </Border>
+                    <TextBlock x:Name="ModeHint" Style="{StaticResource Text.Eyebrow}" Margin="4,7,0,12" TextWrapping="Wrap" />
+                    <Border CornerRadius="14" BorderBrush="#3F9680FF" BorderThickness="1" Padding="10">
+                        <Border.Background>
+                            <LinearGradientBrush StartPoint="0,0" EndPoint="1,0.8">
+                                <GradientStop Color="#302845" Offset="0" />
+                                <GradientStop Color="#15131E" Offset="0.7" />
+                            </LinearGradientBrush>
+                        </Border.Background>
+                        <StackPanel>
+                            <DockPanel Margin="2,0,2,0">
+                                <TextBlock Text="时基" Style="{StaticResource Text.Section}" VerticalAlignment="Center" />
+                                <TextBlock DockPanel.Dock="Right" Style="{StaticResource Text.Eyebrow}" VerticalAlignment="Center" Text=" / 屏" />
+                                <TextBlock x:Name="WindowLabel" Style="{StaticResource Text.Mono}" FontSize="20" FontWeight="SemiBold" Foreground="#E9E3FF" HorizontalAlignment="Right" />
+                            </DockPanel>
+                            <Grid Margin="4,6,4,7" Height="20" IsHitTestVisible="False">
+                                <UniformGrid x:Name="Ruler" Rows="1" />
+                                <Border x:Name="Needle" Width="3" Height="18" HorizontalAlignment="Left" Background="#D3C5FF" CornerRadius="1.5">
+                                    <Border.RenderTransform><TranslateTransform /></Border.RenderTransform>
+                                </Border>
+                            </Grid>
+                            <Grid Height="105">
+                                <Border x:Name="TimeThumb" Style="{StaticResource Thumb}"><Border.RenderTransform><TranslateTransform /></Border.RenderTransform></Border>
+                                <UniformGrid Columns="4" Rows="3" x:Name="Bases" />
+                            </Grid>
+                        </StackPanel>
+                    </Border>
+                    <DockPanel Margin="2,16,2,8">
+                        <Button DockPanel.Dock="Right" Content="全部显示" Style="{StaticResource Tool}" Click="OnShowAll" />
+                        <TextBlock Text="通道" Style="{StaticResource Text.Section}" VerticalAlignment="Center" />
+                    </DockPanel>
+                    <ItemsControl x:Name="ChannelList" ItemsSource="{Binding Channels, ElementName=Scope}">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Border Style="{StaticResource Card}" Margin="0,0,0,6" Padding="10" MouseEnter="OnHighlight" MouseLeave="OnUnhighlight">
+                                    <StackPanel>
+                                        <DockPanel>
+                                            <Border Width="4" Height="14" CornerRadius="2" Background="{Binding Stroke}" VerticalAlignment="Center" />
+                                            <CheckBox DockPanel.Dock="Right" Style="{StaticResource CheckBox}" IsChecked="{Binding Visible, Mode=TwoWay}" AutomationProperties.Name="{Binding Label}" />
+                                            <TextBlock Margin="8,0,0,0" VerticalAlignment="Center" Text="{Binding Label}" Foreground="{StaticResource Brush.TextPrimary}" />
+                                            <TextBlock Margin="5,0,0,0" VerticalAlignment="Center" Text="{Binding Unit}" Style="{StaticResource Text.Eyebrow}" />
+                                        </DockPanel>
+                                        <UniformGrid Columns="2" Margin="0,5,0,0" Visibility="{Binding Visible, Converter={StaticResource IfPresent}}">
+                                            <TextBlock Style="{StaticResource Text.Eyebrow}" Text="{Binding Min, Converter={StaticResource StatMin}}" />
+                                            <TextBlock Style="{StaticResource Text.Eyebrow}" Text="{Binding Max, Converter={StaticResource StatMax}}" />
+                                            <TextBlock Style="{StaticResource Text.Eyebrow}" Text="{Binding Avg, Converter={StaticResource StatAvg}}" />
+                                            <TextBlock Style="{StaticResource Text.Eyebrow}" Text="{Binding Rms, Converter={StaticResource StatRms}}" />
+                                        </UniformGrid>
+                                    </StackPanel>
+                                </Border>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                    <Border Style="{StaticResource Separator}" />
+                    <TextBlock Text="录制与回放" Style="{StaticResource Text.Section}" />
+                    <StackPanel Margin="0,8,0,0">
+                        <Button Style="{StaticResource Button}" Margin="0,0,0,6" Content="开始录制" Command="{Binding StartRecordingCommand}" Visibility="{Binding IsRecording, Converter={StaticResource IfAbsent}}" />
+                        <Button Style="{StaticResource Button.Danger}" Margin="0,0,0,6" Content="停止录制" Command="{Binding StopRecordingCommand}" Visibility="{Binding IsRecording, Converter={StaticResource IfPresent}}" />
+                        <Button Style="{StaticResource Button.Ghost}" Margin="0,0,0,6" Content="载入 CSV 回放" Command="{Binding LoadCsvCommand}" />
+                        <Button Style="{StaticResource Button.Ghost}" Content="停止回放" Command="{Binding StopReplayCommand}" Visibility="{Binding IsReplaying, Converter={StaticResource IfPresent}}" />
+                        <TextBlock Margin="0,6,0,0" Style="{StaticResource Text.Eyebrow}" TextWrapping="Wrap" Text="{Binding RecordingPath}" />
+                        <TextBlock Margin="0,2,0,0" Style="{StaticResource Text.Eyebrow}" TextWrapping="Wrap" Text="{Binding ReplayFileName, StringFormat={}回放：{0}}" />
+                    </StackPanel>
+                </StackPanel>
+            </ScrollViewer>
+        </Border>
+    </Grid>
+</UserControl>

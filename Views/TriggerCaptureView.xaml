@@ -1,0 +1,290 @@
+<UserControl x:Class="PowerSupplyStudio.Views.TriggerCaptureView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="clr-namespace:PowerSupplyStudio.ViewModels"
+             xmlns:rec="clr-namespace:PowerSupplyStudio.Recording"
+             xmlns:ctl="clr-namespace:PowerSupplyStudio.Controls">
+    <UserControl.Resources>
+        <Style TargetType="ComboBox" BasedOn="{StaticResource ComboBox}">
+            <Setter Property="Margin" Value="0,4,0,0" />
+        </Style>
+        <Style x:Key="CaptureUpperThresholdEditor" TargetType="{x:Type ctl:ParameterEditor}">
+            <Setter Property="Visibility" Value="Collapsed" />
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding Comparison}" Value="{x:Static rec:CaptureComparison.InsideRange}">
+                    <Setter Property="Visibility" Value="Visible" />
+                </DataTrigger>
+                <DataTrigger Binding="{Binding Comparison}" Value="{x:Static rec:CaptureComparison.OutsideRange}">
+                    <Setter Property="Visibility" Value="Visible" />
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+    </UserControl.Resources>
+    <Grid Margin="0,0,8,0">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="12" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+        <Border Style="{StaticResource Panel.Lit}" Padding="18,14">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="4" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <Border Background="{StaticResource Brush.AccentGradient}" CornerRadius="2" />
+                <StackPanel Grid.Column="1" Margin="14,0">
+                    <TextBlock Text="智能触发 · 故障捕获" Style="{StaticResource Text.Title}" />
+                    <TextBlock Margin="0,4,0,0" Style="{StaticResource Text.Eyebrow}"
+                               Text="PRE-TRIGGER BUFFER / EDGE DETECTION / TRACE ARCHIVE" />
+                </StackPanel>
+                <StackPanel Grid.Column="2" VerticalAlignment="Center" HorizontalAlignment="Right">
+                    <Border Style="{StaticResource Chip}" HorizontalAlignment="Right">
+                        <StackPanel Orientation="Horizontal">
+                            <Ellipse Width="8" Height="8" Margin="0,0,8,0" Fill="{StaticResource Brush.Accent}" />
+                            <TextBlock Text="{Binding TriggerStatus}" Style="{StaticResource Text.Mono}" />
+                        </StackPanel>
+                    </Border>
+                    <TextBlock Margin="0,6,2,0" Text="仅观察遥测 · 不向设备下发控制指令"
+                               Style="{StaticResource Text.Eyebrow}" HorizontalAlignment="Right" />
+                </StackPanel>
+            </Grid>
+        </Border>
+        <Grid Grid.Row="2">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="1.15*" />
+                <ColumnDefinition Width="12" />
+                <ColumnDefinition Width="0.85*" />
+            </Grid.ColumnDefinitions>
+            <Border Style="{StaticResource Panel}" Padding="16">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                    <StackPanel Margin="0,0,5,0">
+                        <DockPanel>
+                            <TextBlock Text="TRIGGER LOGIC" Style="{StaticResource Text.Eyebrow}"
+                                       Foreground="{StaticResource Brush.Accent}" />
+                            <ComboBox DockPanel.Dock="Right" Width="120" SelectedValuePath="Value"
+                                      SelectedValue="{Binding TriggerMatchMode}"
+                                      ItemsSource="{Binding CaptureMatchModes}"
+                                      IsEnabled="{Binding CanEditTriggerConfiguration}">
+                                <ComboBox.ItemTemplate>
+                                    <DataTemplate><TextBlock Text="{Binding Label}" /></DataTemplate>
+                                </ComboBox.ItemTemplate>
+                            </ComboBox>
+                        </DockPanel>
+                        <TextBlock Margin="0,5,0,0" Text="触发规则" Style="{StaticResource Text.Section}" />
+                        <ItemsControl Margin="0,10,0,0" ItemsSource="{Binding TriggerConditions}">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                    <Border Style="{StaticResource Card}" Margin="0,0,0,8" Padding="12">
+                                        <Grid>
+                                            <Grid.RowDefinitions>
+                                                <RowDefinition Height="Auto" />
+                                                <RowDefinition Height="Auto" />
+                                            </Grid.RowDefinitions>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="1.15*" />
+                                                <ColumnDefinition Width="8" />
+                                                <ColumnDefinition Width="1.1*" />
+                                                <ColumnDefinition Width="Auto" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel>
+                                                <TextBlock Text="信号" Style="{StaticResource Text.Eyebrow}" />
+                                                <ComboBox ItemsSource="{Binding DataContext.CaptureSignals, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                                          SelectedValuePath="Value" SelectedValue="{Binding Signal, Mode=TwoWay}"
+                                                          IsEnabled="{Binding DataContext.CanEditTriggerConfiguration, RelativeSource={RelativeSource AncestorType=UserControl}}">
+                                                    <ComboBox.ItemTemplate>
+                                                        <DataTemplate><TextBlock Text="{Binding Label}" /></DataTemplate>
+                                                    </ComboBox.ItemTemplate>
+                                                </ComboBox>
+                                            </StackPanel>
+                                            <StackPanel Grid.Column="2">
+                                                <TextBlock Text="比较方式" Style="{StaticResource Text.Eyebrow}" />
+                                                <ComboBox ItemsSource="{Binding DataContext.CaptureComparisons, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                                          SelectedValuePath="Value" SelectedValue="{Binding Comparison, Mode=TwoWay}"
+                                                          IsEnabled="{Binding DataContext.CanEditTriggerConfiguration, RelativeSource={RelativeSource AncestorType=UserControl}}">
+                                                    <ComboBox.ItemTemplate>
+                                                        <DataTemplate><TextBlock Text="{Binding Label}" /></DataTemplate>
+                                                    </ComboBox.ItemTemplate>
+                                                </ComboBox>
+                                            </StackPanel>
+                                            <CheckBox Grid.Column="3" Margin="8,18,8,0" Style="{StaticResource CheckBox}"
+                                                      IsChecked="{Binding Enabled, Mode=TwoWay}" ToolTip="启用或禁用此条件"
+                                                      IsEnabled="{Binding DataContext.CanEditTriggerConfiguration, RelativeSource={RelativeSource AncestorType=UserControl}}" />
+                                            <Button Grid.Column="4" Margin="0,17,0,0" Width="34" Height="36"
+                                                    VerticalAlignment="Bottom" Style="{StaticResource Button.Icon}"
+                                                    ToolTip="删除此条件" AutomationProperties.Name="删除此条件"
+                                                    Command="{Binding DataContext.RemoveTriggerConditionCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                                    CommandParameter="{Binding}"
+                                                    IsEnabled="{Binding DataContext.CanEditTriggerConfiguration, RelativeSource={RelativeSource AncestorType=UserControl}}">
+                                                <Path Width="14" Height="16" Stretch="Uniform"
+                                                      Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                                      StrokeThickness="1.5" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                                      Data="M 1,4 L 15,4 M 6,4 L 6,1 L 10,1 L 10,4 M 3,4 L 4,17 L 12,17 L 13,4 M 6,7 L 6,14 M 10,7 L 10,14" />
+                                            </Button>
+                                            <WrapPanel Grid.Row="1" Grid.ColumnSpan="5" Margin="0,8,0,0">
+                                                <ctl:ParameterEditor Width="340" Margin="0,0,8,8" Label="阈值" Unit="{Binding Unit}"
+                                                                     Minimum="{Binding Minimum}" Maximum="{Binding Maximum}"
+                                                                     Step="{Binding Step}" Decimals="{Binding Decimals}"
+                                                                     Text="{Binding ThresholdText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                                     IsEnabled="{Binding DataContext.CanEditTriggerConfiguration, RelativeSource={RelativeSource AncestorType=UserControl}}" />
+                                                <ctl:ParameterEditor Width="340" Margin="0,0,8,8"
+                                                                     Style="{StaticResource CaptureUpperThresholdEditor}"
+                                                                     Label="上界" Unit="{Binding Unit}"
+                                                                     Minimum="{Binding Minimum}" Maximum="{Binding Maximum}"
+                                                                     Step="{Binding Step}" Decimals="{Binding Decimals}"
+                                                                     Text="{Binding UpperThresholdText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                                     IsEnabled="{Binding DataContext.CanEditTriggerConfiguration, RelativeSource={RelativeSource AncestorType=UserControl}}" />
+                                                <Border Width="160" Margin="0,0,0,8" VerticalAlignment="Top"
+                                                        Padding="8,5" Background="{StaticResource Brush.SurfaceRaised}"
+                                                        BorderBrush="{StaticResource Brush.Border}" BorderThickness="1" CornerRadius="10">
+                                                    <StackPanel>
+                                                        <TextBlock Text="保持时间 · 0–600000 ms" Style="{StaticResource Text.Eyebrow}" TextWrapping="Wrap" />
+                                                        <DockPanel Margin="0,4,0,0">
+                                                            <TextBlock DockPanel.Dock="Right" Text="ms" Margin="5,0,0,0"
+                                                                       Style="{StaticResource Text.Unit}" VerticalAlignment="Center" />
+                                                            <TextBox Style="{StaticResource TextBox}" Height="34" Padding="4,0"
+                                                                     FontSize="18" TextAlignment="Right"
+                                                                     Text="{Binding DurationMillisecondsText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                                     IsEnabled="{Binding DataContext.CanEditTriggerConfiguration, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                                                     IsReadOnly="{Binding AllowDuration, Converter={StaticResource Not}}" />
+                                                        </DockPanel>
+                                                    </StackPanel>
+                                                </Border>
+                                            </WrapPanel>
+                                        </Grid>
+                                    </Border>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                        <Button Margin="0,2,0,0" HorizontalAlignment="Left" Content="＋  添加另一条件"
+                                Command="{Binding AddTriggerConditionCommand}" Style="{StaticResource Button.Ghost}" />
+                        <Border Style="{StaticResource Separator}" />
+                        <TextBlock Text="预触发 / 后触发窗口" Style="{StaticResource Text.Section}" />
+                        <Grid Margin="0,10,0,0">
+                            <Grid.ColumnDefinitions><ColumnDefinition /><ColumnDefinition Width="10" /><ColumnDefinition /></Grid.ColumnDefinitions>
+                            <Border Style="{StaticResource Card}" Padding="14">
+                                <StackPanel>
+                                    <TextBlock Text="PRE-TRIGGER" Style="{StaticResource Text.Eyebrow}" Foreground="{StaticResource Brush.Accent}" />
+                                    <DockPanel Margin="0,7,0,0">
+                                        <TextBlock DockPanel.Dock="Right" Text="s" Style="{StaticResource Text.Unit}" />
+                                        <TextBlock Text="{Binding TriggerPreSeconds, StringFormat=F0}" Style="{StaticResource Text.BigNumber}" FontSize="28" />
+                                    </DockPanel>
+                                    <Slider Minimum="0" Maximum="300" TickFrequency="5" IsSnapToTickEnabled="True"
+                                            Value="{Binding TriggerPreSeconds, Mode=TwoWay}" IsEnabled="{Binding CanEditTriggerConfiguration}"
+                                            Style="{StaticResource Slider.Parameter}" />
+                                    <TextBlock Text="保留触发前已采集的真实历史点" Style="{StaticResource Text.Eyebrow}" />
+                                </StackPanel>
+                            </Border>
+                            <Border Grid.Column="2" Style="{StaticResource Card}" Padding="14">
+                                <StackPanel>
+                                    <TextBlock Text="POST-TRIGGER" Style="{StaticResource Text.Eyebrow}" Foreground="{StaticResource Brush.Accent2}" />
+                                    <DockPanel Margin="0,7,0,0">
+                                        <TextBlock DockPanel.Dock="Right" Text="s" Style="{StaticResource Text.Unit}" />
+                                        <TextBlock Text="{Binding TriggerPostSeconds, StringFormat=F0}" Style="{StaticResource Text.BigNumber}" FontSize="28" />
+                                    </DockPanel>
+                                    <Slider Minimum="0" Maximum="120" TickFrequency="5" IsSnapToTickEnabled="True"
+                                            Value="{Binding TriggerPostSeconds, Mode=TwoWay}" IsEnabled="{Binding CanEditTriggerConfiguration}"
+                                            Style="{StaticResource Slider.Parameter}" />
+                                    <TextBlock Text="等待后触发窗口真实采样完成" Style="{StaticResource Text.Eyebrow}" />
+                                </StackPanel>
+                            </Border>
+                        </Grid>
+                        <Border Margin="0,10,0,0" Style="{StaticResource Card}" Padding="14">
+                            <WrapPanel VerticalAlignment="Center">
+                                <CheckBox Style="{StaticResource CheckBox}" Content="单次捕获"
+                                          IsChecked="{Binding TriggerSingleShot, Mode=TwoWay}"
+                                          IsEnabled="{Binding CanEditTriggerConfiguration}" Margin="0,4,18,4" />
+                                <CheckBox Style="{StaticResource CheckBox}" Content="完成后自动保存"
+                                          IsChecked="{Binding TriggerAutoSave, Mode=TwoWay}"
+                                          IsEnabled="{Binding CanEditTriggerConfiguration}" Margin="0,4,0,4" />
+                            </WrapPanel>
+                        </Border>
+                        <Border Style="{StaticResource Separator}" />
+                        <Grid>
+                            <Grid.ColumnDefinitions><ColumnDefinition /><ColumnDefinition Width="Auto" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                            <StackPanel VerticalAlignment="Center">
+                                <TextBlock Text="捕获生命周期" Style="{StaticResource Text.Section}" />
+                                <TextBlock Margin="0,4,0,0" Text="{Binding TriggerCaptureStatus}" Style="{StaticResource Text.Mono}" TextWrapping="Wrap" />
+                                <TextBlock Margin="0,4,0,0" Text="{Binding TriggerSaveError}" Foreground="{StaticResource Brush.Fault}"
+                                           Style="{StaticResource Text.Eyebrow}" TextWrapping="Wrap" />
+                            </StackPanel>
+                            <Button Grid.Column="1" Margin="0,0,7,0" Content="停止监听" Command="{Binding DisarmTriggerCommand}"
+                                    Style="{StaticResource Button.Ghost}" />
+                                            <Button Grid.Column="2" Content="开始监听" Command="{Binding ArmTriggerCommand}"
+                                                    IsEnabled="{Binding CanArmTrigger}" Style="{StaticResource Button.Primary}" />
+                        </Grid>
+                        <ProgressBar Margin="0,12,0,0" Minimum="0" Maximum="1" Value="{Binding TriggerProgress, Mode=OneWay}"
+                                     Style="{StaticResource Progress}" />
+                    </StackPanel>
+                </ScrollViewer>
+            </Border>
+            <Border Grid.Column="2" Style="{StaticResource Panel.Lit}" Padding="14">
+                <Grid>
+                    <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="*" /></Grid.RowDefinitions>
+                    <DockPanel>
+                        <Border Style="{StaticResource Chip}" DockPanel.Dock="Right">
+                            <TextBlock Text="{Binding TriggerCaptures.Count, StringFormat={}{0} CAPTURES}" Style="{StaticResource Text.Mono}" />
+                        </Border>
+                        <TextBlock Text="捕获档案" Style="{StaticResource Text.Section}" />
+                    </DockPanel>
+                    <Border Grid.Row="1" Margin="0,10,0,12" Style="{StaticResource Card}" BorderBrush="#558B7CFF" Padding="12">
+                        <StackPanel>
+                            <TextBlock Text="预览 / 最近选择" Style="{StaticResource Text.Eyebrow}" Foreground="{StaticResource Brush.Accent}" />
+                            <TextBlock Margin="0,6,0,0" Text="{Binding TriggerPreview}" Style="{StaticResource Text.Section}" TextWrapping="Wrap" />
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="来源 · " Style="{StaticResource Text.Eyebrow}" />
+                                    <TextBlock Text="{Binding SelectedTriggerCapture.SourceKind}" Style="{StaticResource Text.Eyebrow}" />
+                                </StackPanel>
+                                <ctl:CaptureTrace Margin="0,8,0,0" Height="176" Capture="{Binding SelectedTriggerCapture}" />
+                            <DockPanel Margin="0,6,0,0">
+                                <Button DockPanel.Dock="Right" Content="保存 CSV" Command="{Binding SaveCaptureCommand}"
+                                        CommandParameter="{Binding SelectedTriggerCapture.Id}" Style="{StaticResource Button.Ghost}" />
+                                <TextBlock Text="{Binding SelectedTriggerCapture.Samples.Length, StringFormat={}{0:N0} 个采样点}"
+                                           Style="{StaticResource Text.Mono}" VerticalAlignment="Center" />
+                            </DockPanel>
+                            <TextBlock Margin="0,4,0,0" Text="{Binding SelectedTriggerCapture.IncompleteReason}"
+                                       Style="{StaticResource Text.Eyebrow}" TextWrapping="Wrap" />
+                        </StackPanel>
+                    </Border>
+                    <ListBox Grid.Row="2" ItemsSource="{Binding TriggerCaptures}" SelectedItem="{Binding SelectedTriggerCapture, Mode=OneWay}"
+                             SelectionChanged="OnCaptureSelectionChanged"
+                             Background="Transparent" BorderThickness="0" ItemContainerStyle="{StaticResource ListBoxItem}">
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <Border Style="{StaticResource Card}" Margin="0,0,0,7" Padding="12" Cursor="Hand">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions><ColumnDefinition Width="3" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                        <Border Background="{StaticResource Brush.AccentGradient}" CornerRadius="2" />
+                                        <StackPanel Grid.Column="1" Margin="10,0,8,0">
+                                            <TextBlock Text="{Binding Reason}" Foreground="{StaticResource Brush.TextPrimary}" TextWrapping="Wrap" />
+                                            <TextBlock Margin="0,4,0,0" Text="{Binding TriggeredAt, StringFormat={}{0:yyyy-MM-dd HH:mm:ss.fff zzz}}"
+                                                       Style="{StaticResource Text.Mono}" FontSize="11" />
+                                            <TextBlock Margin="0,4,0,0" Text="{Binding Samples.Length, StringFormat={}{0:N0} 点}"
+                                                       Style="{StaticResource Text.Eyebrow}" />
+                                        </StackPanel>
+                                        <Border Grid.Column="2" Style="{StaticResource Chip}" VerticalAlignment="Top">
+                                            <TextBlock>
+                                                <TextBlock.Style>
+                                                    <Style TargetType="TextBlock" BasedOn="{StaticResource Text.Eyebrow}">
+                                                        <Setter Property="Text" Value="部分" />
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding IsComplete}" Value="True">
+                                                                <Setter Property="Text" Value="完整" />
+                                                            </DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </TextBlock.Style>
+                                            </TextBlock>
+                                        </Border>
+                                    </Grid>
+                                </Border>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                </Grid>
+            </Border>
+        </Grid>
+    </Grid>
+</UserControl>

@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Backend-only compile check. Includes the data/control layer and excludes
+       the UI files, so the backend can be verified without the XAML being in a
+       consistent state. The shipping app is PowerSupplyStudio.csproj. -->
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <TargetFramework>net9.0-windows10.0.19041.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <AssemblyName>PowerSupplyStudio.BackendCheck</AssemblyName>
+    <RootNamespace>PowerSupplyStudio</RootNamespace>
+    <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Using Remove="System.Drawing" />
+    <Using Remove="System.Windows.Forms" />
+    <Compile Include="..\Core\**\*.cs" />
+    <Compile Include="..\Bluetooth\**\*.cs" />
+    <Compile Include="..\Automation\**\*.cs" />
+    <Compile Include="..\Recording\**\*.cs" />
+    <Compile Include="..\Storage\**\*.cs" />
+    <Compile Include="..\ViewModels\**\*.cs" />
+    <Compile Include="..\Api\ApiModels.cs" />
+  </ItemGroup>
+
+</Project>

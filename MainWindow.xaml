@@ -1,0 +1,148 @@
+<Window x:Class="PowerSupplyStudio.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:ctl="clr-namespace:PowerSupplyStudio.Controls"
+        xmlns:shell="clr-namespace:System.Windows.Shell;assembly=PresentationFramework"
+        xmlns:views="clr-namespace:PowerSupplyStudio.Views"
+        xmlns:vm="clr-namespace:PowerSupplyStudio.ViewModels"
+        xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+        xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+        d:DataContext="{d:DesignInstance Type=vm:IMainViewModel}"
+        mc:Ignorable="d"
+        Title="Power Supply Studio"
+        MinWidth="1180" MinHeight="760"
+        SizeToContent="Manual"
+        WindowStyle="None"
+        ResizeMode="CanResize"
+        AllowsTransparency="False"
+        WindowStartupLocation="CenterScreen"
+        Background="{StaticResource Brush.Bg}"
+        FontFamily="{StaticResource Font.Ui}"
+        UseLayoutRounding="True"
+        SnapsToDevicePixels="True"
+        TextOptions.TextFormattingMode="Display">
+
+    <!-- Custom caption with native behaviour: dragging, snapping, resize and a
+         maximised window that respects the taskbar all come from the OS. -->
+    <WindowChrome.WindowChrome>
+        <shell:WindowChrome CaptionHeight="46" ResizeBorderThickness="6"
+                             CornerRadius="0" GlassFrameThickness="0"
+                             UseAeroCaptionButtons="False" />
+    </WindowChrome.WindowChrome>
+
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="46" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="30" />
+        </Grid.RowDefinitions>
+
+        <!-- animated HUD backdrop, lowest layer -->
+        <ctl:HudBackdrop x:Name="Backdrop" Grid.RowSpan="3" Density="1" />
+
+        <!-- ================= title bar ================= -->
+        <Border Grid.Row="0" Background="#E60B0B0F" BorderBrush="{StaticResource Brush.Border}"
+                BorderThickness="0,0,0,1">
+            <Grid Margin="14,0">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Border Width="28" Height="28" CornerRadius="9" BorderBrush="{StaticResource Brush.Accent}"
+                            BorderThickness="1" Background="#268B7CFF">
+                        <TextBlock Text="PS" FontFamily="{StaticResource Font.Display}" FontSize="12"
+                                   FontWeight="Bold" Foreground="{StaticResource Brush.Accent}"
+                                   HorizontalAlignment="Center" VerticalAlignment="Center" />
+                    </Border>
+                    <TextBlock Margin="12,0,0,0" Text="POWER SUPPLY STUDIO" VerticalAlignment="Center"
+                               FontFamily="{StaticResource Font.Display}" FontSize="14" FontWeight="SemiBold"
+                               Foreground="{StaticResource Brush.TextPrimary}" />
+                    <TextBlock Margin="12,0,0,0" VerticalAlignment="Center" Style="{StaticResource Text.Eyebrow}"
+                               Text="BENCH CONSOLE" />
+                </StackPanel>
+
+                <!-- status chips -->
+                <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,12,0">
+                    <Border Style="{StaticResource Chip}">
+                        <StackPanel Orientation="Horizontal">
+                            <Ellipse Width="7" Height="7" VerticalAlignment="Center"
+                                     Fill="{Binding IsConnected, Converter={StaticResource LinkBrush}}" />
+                            <TextBlock Margin="7,0,0,0" Style="{StaticResource Text.Mono}"
+                                       Text="{Binding ConnectionStateText}" />
+                        </StackPanel>
+                    </Border>
+                    <Border Style="{StaticResource Chip}" Margin="8,0,0,0"
+                            Background="#26FFC857" BorderBrush="#59FFC857"
+                            Visibility="{Binding IsSimulated, Converter={StaticResource IfPresent}}">
+                        <TextBlock Text="仿真" Foreground="{StaticResource Brush.Warn}" FontSize="12"
+                                   FontWeight="SemiBold" />
+                    </Border>
+                    <Border Style="{StaticResource Chip}" Margin="8,0,0,0"
+                            Background="#26FF453A" BorderBrush="#66FF453A"
+                            Visibility="{Binding FaultText, Converter={StaticResource IfPresent}}">
+                        <TextBlock Text="{Binding FaultText}" Foreground="{StaticResource Brush.Fault}" FontSize="12" />
+                    </Border>
+                </StackPanel>
+
+                <!-- window buttons -->
+                <StackPanel Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Center"
+                            shell:WindowChrome.IsHitTestVisibleInChrome="True">
+                    <Button Style="{StaticResource Button.Caption}" Content="&#xE921;" Click="OnMinimizeClick" />
+                    <Button Style="{StaticResource Button.Caption}" Content="&#xE922;" Click="OnMaximizeClick" />
+                    <Button Style="{StaticResource Button.Caption}" Content="&#xE8BB;" Click="OnCloseClick" />
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <!-- ================= navigation + pages ================= -->
+        <TabControl Grid.Row="1" Style="{StaticResource Nav.TabControl}" Margin="14,12,14,10">
+            <TabItem Header="仪表盘" Tag="&#xE9D9;">
+                <views:DashboardView />
+            </TabItem>
+            <TabItem Header="示波器" Tag="&#xE9F9;">
+                <views:ScopeView />
+            </TabItem>
+            <TabItem Header="触发捕获" Tag="&#xE9E9;">
+                <views:TriggerCaptureView />
+            </TabItem>
+            <TabItem Header="自动化" Tag="&#xE7C3;">
+                <views:AutomationView />
+            </TabItem>
+            <TabItem Header="设备与协议" Tag="&#xE702;">
+                <views:DeviceView />
+            </TabItem>
+            <TabItem Header="系统" Tag="&#xE713;">
+                <views:SystemView />
+            </TabItem>
+        </TabControl>
+
+        <!-- ================= status bar ================= -->
+        <Border Grid.Row="2" Background="#E60B0B0F" BorderBrush="{StaticResource Brush.Border}"
+                BorderThickness="0,1,0,0">
+            <Grid Margin="14,0">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Grid.Column="0" VerticalAlignment="Center" Style="{StaticResource Text.Mono}"
+                           TextTrimming="CharacterEllipsis" Text="{Binding StatusText}" />
+                <TextBlock Grid.Column="1" Margin="16,0,0,0" VerticalAlignment="Center"
+                           Style="{StaticResource Text.Eyebrow}"
+                           Text="{Binding SampleRateHz, StringFormat={}遥测 {0:0.#} Hz}" />
+                <TextBlock Grid.Column="2" Margin="16,0,0,0" VerticalAlignment="Center"
+                           Style="{StaticResource Text.Eyebrow}"
+                           Text="{Binding RecordingPath, StringFormat={}录制 {0}}" />
+                <ctl:HudStatsControl Grid.Column="3" Margin="16,0,0,0" Width="150" Height="16"
+                                     VerticalAlignment="Center" />
+            </Grid>
+        </Border>
+
+        <ctl:HudAccentLine Grid.Row="0" Height="2" VerticalAlignment="Bottom" />
+    </Grid>
+</Window>

@@ -1,0 +1,32 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net9.0-windows10.0.19041.0</TargetFramework>
+    <WindowsSdkPackageVersion>10.0.26100.87</WindowsSdkPackageVersion>
+    <DefineConstants>$(DefineConstants);PSS_WINDOWS11_BLE_CONNECTION_PARAMS</DefineConstants>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+  </PropertyGroup>
+
+  <!-- Windows Runtime (BLE/GATT) projections come from the Windows 10 target
+       framework reference pack resolved by the SDK for net9.0-windows10.0.19041.0. -->
+
+  <ItemGroup>
+    <Using Remove="System.Drawing" />
+    <Using Remove="System.Windows.Forms" />
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <EmbeddedResource Include="Api/openapi.json" LogicalName="PowerSupplyStudio.Api.openapi.json" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- backend-check is a standalone verification project; it must not be swept
+         into the app by the default **/*.cs and **/*.xaml globs, otherwise its
+         generated obj/ sources collide with the app's. -->
+    <Compile Remove="backend-check/**" />
+    <Page Remove="backend-check/**" />
+  </ItemGroup>
+
+</Project>

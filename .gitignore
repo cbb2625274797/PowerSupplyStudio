@@ -1,0 +1,34 @@
+# .NET build output
+bin/
+obj/
+[Bb]in/
+[Oo]bj/
+
+# Local build/test artifacts
+TempPowerSupplyStudio-*/
+*.user
+*.suo
+.vs/
+
+# Local runtime data and logs
+recordings/
+captures/
+logs/
+*.log
+
+# Local secrets and environment overrides
+.env
+.env.*
+!.env.example
+
+# Electron dependencies and build output
+electron/node_modules/
+electron/dist/
+electron/out/
+electron/.vite/
+
+# OS/editor metadata
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

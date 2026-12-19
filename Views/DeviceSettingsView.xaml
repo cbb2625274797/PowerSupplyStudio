@@ -1,0 +1,163 @@
+<UserControl x:Class="PowerSupplyStudio.Views.DeviceSettingsView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:ctl="clr-namespace:PowerSupplyStudio.Controls"
+             xmlns:vm="clr-namespace:PowerSupplyStudio.ViewModels">
+    <UserControl.Resources>
+        <Style TargetType="TextBlock" BasedOn="{StaticResource Text.Muted}">
+            <Setter Property="VerticalAlignment" Value="Center" />
+        </Style>
+        <Style TargetType="ComboBox" BasedOn="{StaticResource ComboBox}">
+            <Setter Property="Margin" Value="0,4,0,0" />
+        </Style>
+        <Style TargetType="ctl:ParameterEditor">
+            <Setter Property="IsCompact" Value="True" />
+        </Style>
+        <DataTemplate x:Key="SettingsChoiceTemplate">
+            <TextBlock Text="{Binding}" FontFamily="{StaticResource Font.Mono}" FontSize="12"
+                       Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ListBoxItem}}"
+                       TextAlignment="Center" />
+        </DataTemplate>
+        <ItemsPanelTemplate x:Key="SettingsChoicePanel">
+            <WrapPanel Orientation="Horizontal" />
+        </ItemsPanelTemplate>
+        <Style TargetType="Button" BasedOn="{StaticResource Button.Ghost}">
+            <Setter Property="Padding" Value="10,6" />
+        </Style>
+    </UserControl.Resources>
+    <StackPanel Margin="0,12,0,0">
+        <DockPanel>
+            <Button DockPanel.Dock="Right" Content="读取设备" Command="{Binding ReadHardwareCommand}"
+                    ToolTip="读取系统和 10 组预设，保留未保存的编辑。不会改变输出。" />
+            <Button DockPanel.Dock="Right" Margin="0,0,6,0" Content="还原草稿"
+                    Command="{Binding ResetHardwareDraftCommand}"
+                    ToolTip="还原系统设置和当前所选组至最近读数，不下发。其他组的草稿不变。" />
+            <TextBlock Text="设备设置" Style="{StaticResource Text.Section}" VerticalAlignment="Center" />
+        </DockPanel>
+        <TextBlock Margin="0,4,0,0" Text="{Binding SettingsStatus}" TextWrapping="Wrap"
+                   Foreground="{StaticResource Brush.Accent}" />
+        <TextBlock Margin="0,3,0,8" Text="{Binding ProtectionHint}" TextWrapping="Wrap" />
+
+        <DockPanel>
+            <Button DockPanel.Dock="Right" Content="保存该组" Command="{Binding SaveHardwareCommand}"
+                    CommandParameter="group" />
+            <TextBlock Text="硬件预设与保护" Foreground="{StaticResource Brush.TextPrimary}" />
+        </DockPanel>
+        <StackPanel Margin="0,4,0,0">
+            <TextBlock Text="设备组" />
+            <ComboBox ItemsSource="{x:Static vm:MainViewModel.HardwareGroups}"
+                      SelectedIndex="{Binding HardwareGroup, Mode=TwoWay}"
+                      IsEnabled="{Binding CanViewGroups}"
+                      ToolTip="仅浏览，不切换输出；各组未保存的草稿独立保留。" />
+        </StackPanel>
+        <StackPanel IsEnabled="{Binding CanEditGroup}" Margin="0,4,0,0">
+            <ctl:ParameterEditor Label="过压 OVP" Unit="V" Minimum="0" Maximum="30"
+                                 Step="0.001" Decimals="3" IsCompact="True"
+                                 Text="{Binding HardwareOvp, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                 ToolTip="新设 0–30 V，步长 0.001 V；设备原有的 30.500 V 可保留。" />
+            <ctl:ParameterEditor Label="过流 OCP" Unit="A" Minimum="0" Maximum="10"
+                                 Step="0.001" Decimals="3" IsCompact="True" Margin="0,4,0,0"
+                                 Text="{Binding HardwareOcp, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                 ToolTip="0–10 A，步长 0.001 A。" />
+        </StackPanel>
+        <StackPanel IsEnabled="{Binding CanEditGroupValues}" Margin="0,6,0,0">
+            <ctl:ParameterEditor Label="预设电压" Unit="V" Minimum="0" Maximum="30"
+                                 Step="0.001" Decimals="3"
+                                 Text="{Binding GroupVoltage, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+            <ctl:ParameterEditor Label="预设电流" Unit="A" Minimum="0" Maximum="10"
+                                 Step="0.001" Decimals="3" Margin="0,6,0,0"
+                                 Text="{Binding GroupCurrent, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+        </StackPanel>
+        <TextBlock Text="{Binding GroupSetpoints}" Margin="0,5,0,0" />
+
+        <Border Style="{StaticResource Separator}" />
+        <DockPanel>
+            <Button DockPanel.Dock="Right" Content="保存全局保护" Command="{Binding SaveHardwareCommand}"
+                    CommandParameter="protection" />
+            <TextBlock Text="全局保护" Foreground="{StaticResource Brush.TextPrimary}" />
+        </DockPanel>
+        <StackPanel IsEnabled="{Binding CanEditHardware}" Margin="0,4,0,0">
+            <ctl:ParameterEditor Label="过功率 OPP" Unit="W" Minimum="10" Maximum="215"
+                                 Step="0.1" Decimals="1"
+                                 Text="{Binding HardwareOpp, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                 ToolTip="10.0–215.0 W，步长 0.1 W。" />
+            <ctl:ParameterEditor Label="过热 OTP" Unit="°C" Minimum="50" Maximum="80"
+                                 Step="1" Decimals="0" Margin="0,6,0,0"
+                                 Text="{Binding HardwareOtp, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                 ToolTip="50–80 °C，步长 1 °C。" />
+            <CheckBox Margin="0,8,0,0" VerticalAlignment="Center" Style="{StaticResource CheckBox}"
+                      Content="反接保护" IsChecked="{Binding ReverseProtection}" />
+        </StackPanel>
+
+        <Border Style="{StaticResource Separator}" />
+        <DockPanel>
+            <Button DockPanel.Dock="Right" Content="保存显示与声音" Command="{Binding SaveHardwareCommand}"
+                    CommandParameter="display" />
+            <TextBlock Text="显示与声音" Foreground="{StaticResource Brush.TextPrimary}" />
+        </DockPanel>
+        <StackPanel IsEnabled="{Binding CanEditHardware}" Margin="0,5,0,0">
+            <DockPanel>
+                <TextBlock DockPanel.Dock="Right" Text="{Binding BrightnessIndex, Converter={StaticResource BrightnessPercent}}"
+                           FontFamily="{StaticResource Font.Mono}" FontSize="20" FontWeight="SemiBold"
+                           Foreground="{StaticResource Brush.Accent}" />
+                <TextBlock Text="背光强度" VerticalAlignment="Center" />
+            </DockPanel>
+            <Slider x:Name="BrightnessSlider" Margin="2,3,2,0"
+                    TickFrequency="1" SmallChange="1" LargeChange="1" IsSnapToTickEnabled="True"
+                    Value="{Binding BrightnessIndex, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                    ToolTip="10–100%，每格 5%；设备索引 0–18。"
+                    AutomationProperties.Name="背光强度" >
+                <Slider.Style>
+                    <Style TargetType="Slider" BasedOn="{StaticResource Slider.Parameter}">
+                        <Setter Property="Minimum" Value="0" />
+                        <Setter Property="Maximum" Value="18" />
+                        <Style.Triggers>
+                            <DataTrigger Binding="{Binding BrightnessIndex}" Value="-1">
+                                <Setter Property="Minimum" Value="-1" />
+                            </DataTrigger>
+                        </Style.Triggers>
+                    </Style>
+                </Slider.Style>
+            </Slider>
+            <DockPanel Margin="2,0,2,0">
+                <TextBlock Text="10%" FontFamily="{StaticResource Font.Mono}" FontSize="10"
+                           Foreground="{StaticResource Brush.TextTertiary}" />
+                <TextBlock DockPanel.Dock="Right" Text="100%" FontFamily="{StaticResource Font.Mono}"
+                           FontSize="10" Foreground="{StaticResource Brush.TextTertiary}" />
+            </DockPanel>
+
+            <TextBlock Margin="0,10,0,2" Text="暗屏时间 · 无操作后" Foreground="{StaticResource Brush.TextPrimary}" />
+            <ListBox x:Name="ScreenOffTimeline" Style="{StaticResource ListBox.TimeLine}"
+                     ItemsSource="{x:Static vm:MainViewModel.ScreenOffOptions}"
+                     SelectedIndex="{Binding ScreenOffIndex, Mode=TwoWay}"
+                     ItemContainerStyle="{StaticResource ListBoxItem.TimeOption}"
+                     ItemTemplate="{StaticResource SettingsChoiceTemplate}"
+                     ItemsPanel="{StaticResource SettingsChoicePanel}"
+                     AutomationProperties.Name="暗屏时间选择" />
+
+            <TextBlock Margin="0,6,0,4" Text="提示音量" Foreground="{StaticResource Brush.TextPrimary}" />
+            <ListBox x:Name="VolumeSelector" Style="{StaticResource ListBox.TimeLine}"
+                     ItemsSource="{x:Static vm:MainViewModel.VolumeOptions}"
+                     SelectedIndex="{Binding VolumeIndex, Mode=TwoWay}"
+                     ItemContainerStyle="{StaticResource ListBoxItem.TimeOption}"
+                     ItemTemplate="{StaticResource SettingsChoiceTemplate}"
+                     ItemsPanel="{StaticResource SettingsChoicePanel}"
+                     AutomationProperties.Name="提示音量选择" />
+        </StackPanel>
+
+        <Border Style="{StaticResource Separator}" />
+        <DockPanel IsEnabled="{Binding CanEditHardware}">
+            <Button DockPanel.Dock="Right" Content="保存开机设置" Command="{Binding SaveHardwareCommand}"
+                    CommandParameter="startup" />
+            <CheckBox Style="{StaticResource CheckBox}" VerticalAlignment="Center" Content="开机自动输出"
+                      IsChecked="{Binding AutoOutput}" />
+        </DockPanel>
+        <TextBlock Text="开启后，下次上电可能自动向负载供电。" TextWrapping="Wrap" Margin="0,4,0,8" />
+        <DockPanel IsEnabled="{Binding CanEditHardware}">
+            <Button DockPanel.Dock="Right" Content="保存面板锁定" Command="{Binding SaveHardwareCommand}"
+                    CommandParameter="panel" />
+            <CheckBox Style="{StaticResource CheckBox}" VerticalAlignment="Center" Content="面板锁定"
+                      IsChecked="{Binding LockPanel}" />
+        </DockPanel>
+    </StackPanel>
+</UserControl>

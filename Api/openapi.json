@@ -1,0 +1,3875 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Power Supply Studio Local API",
+    "version": "1.2.0",
+    "description": "Process-local control/observation API. It listens only on 127.0.0.1 at a dynamic port and requires a per-process random Bearer token. Use the System tab to copy the token to the clipboard. Every mutating request requires application/json and a JSON object body whose declared required properties are all present; an omitted property is rejected with 422 instead of defaulting to zero. Telemetry is paged with a bounded cursor (max limit 2000). Operation responses are correlated to a sessionId; stale session IDs are rejected. The API never retries device writes. DP200 edits are confirmed only after the existing ACK and readback transaction; ClearCapacity remains zero. No raw BLE commands or arbitrary file paths are accepted. Every mutating request requires a unique Idempotency-Key (16-128 ASCII alphanumeric, dot, underscore or hyphen). Consumed keys are never replayed, including failed or unknown operations. State.limits is simulation-only; explicit DP200 settings and preset reads are separate transactions. The DP200 settings and presets endpoints never switch output, apply presets or clear capacity. With valid live telemetry, the UI automatically reads these resources once on first display. Editing a draft, switching groups and reading back never send device writes. Trigger capture rules observe live telemetry only; configuration, arming/disarming and saving do not issue device commands. Trigger records use a fixed LocalApplicationData directory and retain at most 32 recent captures / 500000 samples in memory. A server deadline returns 504 operation_unknown; clients must not retry writes automatically."
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:{port}",
+      "variables": {
+        "port": {
+          "default": "49152",
+          "description": "Actual dynamically assigned port is displayed in the System tab."
+        }
+      }
+    }
+  ],
+  "components": {
+    "securitySchemes": {
+      "BearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "opaque 256-bit process token"
+      }
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "required": [
+          "code",
+          "message",
+          "requestId"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          }
+        }
+      },
+      "State": {
+        "type": "object",
+        "required": [
+          "sourceKind",
+          "controlSurface",
+          "isConnected",
+          "isSimulated",
+          "isReplaying",
+          "canControl",
+          "hasTelemetry",
+          "sampleRateHz"
+        ],
+        "properties": {
+          "sessionId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sourceKind": {
+            "enum": [
+              "none",
+              "hardware",
+              "simulation",
+              "replay"
+            ]
+          },
+          "controlSurface": {
+            "enum": [
+              "none",
+              "simulation-generic",
+              "dp200-dedicated-edit"
+            ]
+          },
+          "isConnected": {
+            "type": "boolean"
+          },
+          "isSimulated": {
+            "type": "boolean"
+          },
+          "isReplaying": {
+            "type": "boolean"
+          },
+          "canControl": {
+            "type": "boolean"
+          },
+          "hasTelemetry": {
+            "type": "boolean"
+          },
+          "isScanning": {
+            "type": "boolean"
+          },
+          "isBusy": {
+            "type": "boolean"
+          },
+          "isRecording": {
+            "type": "boolean"
+          },
+          "isAutomationRunning": {
+            "type": "boolean"
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "transport": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "maskedSerial": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "fault": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outputOn": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "voltageSetpoint": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "currentSetpoint": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "limits": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Null for hardware, replay or no session. Only simulation exposes generic limits. DP200 device settings and preset thresholds are separate resources.",
+            "properties": {
+              "ovp": {
+                "type": "number"
+              },
+              "ocp": {
+                "type": "number"
+              },
+              "opp": {
+                "type": "number"
+              }
+            }
+          },
+          "sampleRateHz": {
+            "type": "number"
+          },
+          "automationStatus": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "automationProgress": {
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        }
+      },
+      "SessionRequest": {
+        "type": "object",
+        "required": [
+          "expectedSessionId"
+        ],
+        "properties": {
+          "expectedSessionId": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "OutputRequest": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/SessionRequest"
+          },
+          {
+            "type": "object",
+            "required": [
+              "enabled"
+            ],
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              }
+            }
+          }
+        ]
+      },
+      "SetpointsRequest": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/SessionRequest"
+          },
+          {
+            "type": "object",
+            "required": [
+              "voltage",
+              "current"
+            ],
+            "properties": {
+              "voltage": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 30,
+                "multipleOf": 0.001,
+                "description": "At most three decimals; the server rejects finer values with 422."
+              },
+              "current": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 10,
+                "multipleOf": 0.001,
+                "description": "At most three decimals; the server rejects finer values with 422."
+              }
+            }
+          }
+        ]
+      },
+      "LimitsRequest": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/SessionRequest"
+          },
+          {
+            "type": "object",
+            "required": [
+              "ovp",
+              "ocp",
+              "opp"
+            ],
+            "properties": {
+              "ovp": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "ocp": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
+              "opp": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              }
+            }
+          }
+        ]
+      },
+      "Operation": {
+        "type": "object",
+        "required": [
+          "operationId",
+          "sessionId",
+          "outcome",
+          "state"
+        ],
+        "properties": {
+          "operationId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "sessionId": {
+            "type": "string"
+          },
+          "outcome": {
+            "enum": [
+              "confirmed"
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/State"
+          }
+        }
+      },
+      "TelemetryBatch": {
+        "type": "object",
+        "required": [
+          "sourceKind",
+          "epoch",
+          "requestedCursor",
+          "nextCursor",
+          "oldestCursor",
+          "lostSamples",
+          "samples"
+        ],
+        "properties": {
+          "sourceKind": {
+            "type": "string"
+          },
+          "epoch": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "requestedCursor": {
+            "type": "integer"
+          },
+          "nextCursor": {
+            "type": "integer"
+          },
+          "oldestCursor": {
+            "type": "integer"
+          },
+          "lostSamples": {
+            "type": "integer"
+          },
+          "samples": {
+            "type": "array",
+            "maxItems": 2000,
+            "items": {
+              "type": "object"
+            }
+          }
+        }
+      },
+      "Dp200Settings": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "overpowerDeciwatts",
+          "overheatCelsius",
+          "reverseProtectionEnabled",
+          "backlightLevel",
+          "screenOffLevel",
+          "volumeLevel",
+          "autoOutputEnabled",
+          "panelLocked"
+        ],
+        "properties": {
+          "overpowerDeciwatts": {
+            "type": "integer",
+            "minimum": 100,
+            "maximum": 2150,
+            "description": "0.1 W per unit; 10.0 to 215.0 W."
+          },
+          "overheatCelsius": {
+            "type": "integer",
+            "minimum": 50,
+            "maximum": 80,
+            "description": "Degrees Celsius."
+          },
+          "reverseProtectionEnabled": {
+            "type": "boolean"
+          },
+          "backlightLevel": {
+            "type": "integer",
+            "minimum": 2,
+            "maximum": 20
+          },
+          "screenOffLevel": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 6,
+            "description": "Never, 30, 60, 300, 600, 1800 or 3600 seconds, respectively."
+          },
+          "volumeLevel": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 3,
+            "description": "Off, low, medium or high, respectively."
+          },
+          "autoOutputEnabled": {
+            "type": "boolean",
+            "description": "Power-on output behavior; may energize a load at next power-up. Explicit separate authorization required."
+          },
+          "panelLocked": {
+            "type": "boolean",
+            "description": "Panel lock; separate explicit request only."
+          }
+        }
+      },
+      "Dp200Group": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "index",
+          "setMillivolts",
+          "setMilliamps",
+          "ovpMillivolts",
+          "ocpMilliamps"
+        ],
+        "properties": {
+          "index": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9
+          },
+          "setMillivolts": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 30000
+          },
+          "setMilliamps": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000
+          },
+          "ovpMillivolts": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 30500,
+            "description": "Readback in mV. Existing OVP may exceed the 30000 mV edit limit; zero is not an off switch."
+          },
+          "ocpMilliamps": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10000,
+            "description": "mA; zero is not an off switch."
+          }
+        }
+      },
+      "Dp200SettingsSnapshot": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "sessionId",
+          "revision",
+          "settings"
+        ],
+        "properties": {
+          "sessionId": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{32}$"
+          },
+          "revision": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{32}$"
+          },
+          "settings": {
+            "$ref": "#/components/schemas/Dp200Settings"
+          }
+        }
+      },
+      "Dp200SettingsRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "expectedSessionId",
+          "expectedRevision",
+          "patch"
+        ],
+        "properties": {
+          "expectedSessionId": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{32}$"
+          },
+          "expectedRevision": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{32}$"
+          },
+          "patch": {
+            "type": "object",
+            "additionalProperties": false,
+            "minProperties": 1,
+            "properties": {
+              "overpowerDeciwatts": {
+                "type": "integer",
+                "minimum": 100,
+                "maximum": 2150,
+                "description": "0.1 W per unit; 10.0 to 215.0 W."
+              },
+              "overheatCelsius": {
+                "type": "integer",
+                "minimum": 50,
+                "maximum": 80,
+                "description": "Degrees Celsius."
+              },
+              "reverseProtectionEnabled": {
+                "type": "boolean"
+              },
+              "backlightLevel": {
+                "type": "integer",
+                "minimum": 2,
+                "maximum": 20
+              },
+              "screenOffLevel": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 6,
+                "description": "Never, 30, 60, 300, 600, 1800 or 3600 seconds, respectively."
+              },
+              "volumeLevel": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 3,
+                "description": "Off, low, medium or high, respectively."
+              },
+              "autoOutputEnabled": {
+                "type": "boolean",
+                "description": "Power-on output behavior; may energize a load at next power-up. Explicit separate authorization required."
+              },
+              "panelLocked": {
+                "type": "boolean",
+                "description": "Panel lock; separate explicit request only."
+              }
+            },
+            "allOf": [
+              {
+                "if": {
+                  "required": [
+                    "autoOutputEnabled"
+                  ]
+                },
+                "then": {
+                  "maxProperties": 1
+                }
+              },
+              {
+                "if": {
+                  "required": [
+                    "panelLocked"
+                  ]
+                },
+                "then": {
+                  "maxProperties": 1
+                }
+              }
+            ]
+          }
+        }
+      },
+      "Dp200SettingsOperation": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "operationId",
+          "sessionId",
+          "outcome",
+          "state",
+          "settings"
+        ],
+        "properties": {
+          "operationId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "sessionId": {
+            "type": "string"
+          },
+          "outcome": {
+            "enum": [
+              "confirmed"
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/State"
+          },
+          "settings": {
+            "$ref": "#/components/schemas/Dp200Settings"
+          }
+        }
+      },
+      "Dp200PresetsSnapshot": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "sessionId",
+          "revision",
+          "groups",
+          "activeIndex"
+        ],
+        "properties": {
+          "sessionId": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{32}$"
+          },
+          "revision": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{32}$"
+          },
+          "groups": {
+            "type": "array",
+            "minItems": 10,
+            "maxItems": 10,
+            "items": {
+              "$ref": "#/components/schemas/Dp200Group"
+            }
+          },
+          "activeIndex": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 9,
+            "description": "Null when the device omits the active group. No voltage or current edits then."
+          }
+        }
+      },
+      "Dp200PresetsRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "expectedSessionId",
+          "expectedRevision",
+          "index",
+          "patch"
+        ],
+        "properties": {
+          "expectedSessionId": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{32}$"
+          },
+          "expectedRevision": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{32}$"
+          },
+          "index": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9
+          },
+          "patch": {
+            "type": "object",
+            "additionalProperties": false,
+            "minProperties": 1,
+            "properties": {
+              "ovpMillivolts": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 30000,
+                "description": "mV; zero is not an off switch."
+              },
+              "ocpMilliamps": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 10000,
+                "description": "mA; zero is not an off switch."
+              },
+              "setMillivolts": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 30000,
+                "description": "Known inactive group only. Never changes the current output or selects a group."
+              },
+              "setMilliamps": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 10000,
+                "description": "Known inactive group only. Never changes the current output or selects a group."
+              }
+            }
+          }
+        }
+      },
+      "Dp200PresetsOperation": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "operationId",
+          "sessionId",
+          "outcome",
+          "state",
+          "groups",
+          "activeIndex"
+        ],
+        "properties": {
+          "operationId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "sessionId": {
+            "type": "string"
+          },
+          "outcome": {
+            "enum": [
+              "confirmed"
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/State"
+          },
+          "groups": {
+            "type": "array",
+            "minItems": 10,
+            "maxItems": 10,
+            "items": {
+              "$ref": "#/components/schemas/Dp200Group"
+            }
+          },
+          "activeIndex": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 9,
+            "description": "Null when the device omits the active group. No voltage or current edits then."
+          }
+        }
+      },
+      "CaptureCondition": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "signal",
+          "comparison",
+          "threshold",
+          "upperThreshold",
+          "durationMilliseconds",
+          "enabled"
+        ],
+        "properties": {
+          "signal": {
+            "type": "string",
+            "enum": [
+              "Voltage",
+              "Current",
+              "Power",
+              "CurrentSlewRate",
+              "Temperature",
+              "Protection",
+              "OperatingMode",
+              "Output",
+              "ConnectionLoss",
+              "SampleGap"
+            ]
+          },
+          "comparison": {
+            "type": "string",
+            "enum": [
+              "GreaterThan",
+              "GreaterThanOrEqual",
+              "LessThan",
+              "LessThanOrEqual",
+              "Equal",
+              "NotEqual",
+              "InsideRange",
+              "OutsideRange",
+              "RisingEdge",
+              "FallingEdge",
+              "Changed"
+            ]
+          },
+          "threshold": {
+            "type": "number",
+            "minimum": -10000,
+            "maximum": 60000,
+            "description": "Finite; each signal has a signal-specific lower and upper bound. Only CurrentSlewRate accepts negative thresholds."
+          },
+          "upperThreshold": {
+            "type": "number",
+            "minimum": -10000,
+            "maximum": 60000,
+            "description": "Always required even when unused. InsideRange/OutsideRange require this to be greater than threshold; bounds match the signal-specific threshold range."
+          },
+          "durationMilliseconds": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 600000,
+            "description": "Must be 0 for ConnectionLoss (an instantaneous event), RisingEdge, FallingEdge and Changed."
+          },
+          "enabled": {
+            "type": "boolean"
+          }
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": { "signal": { "const": "Voltage" } }
+            },
+            "then": {
+              "properties": {
+                "threshold": { "minimum": 0, "maximum": 30 },
+                "upperThreshold": { "minimum": 0, "maximum": 30 }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": { "signal": { "const": "Current" } }
+            },
+            "then": {
+              "properties": {
+                "threshold": { "minimum": 0, "maximum": 10 },
+                "upperThreshold": { "minimum": 0, "maximum": 10 }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": { "signal": { "const": "Power" } }
+            },
+            "then": {
+              "properties": {
+                "threshold": { "minimum": 0, "maximum": 300 },
+                "upperThreshold": { "minimum": 0, "maximum": 300 }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": { "signal": { "const": "CurrentSlewRate" } }
+            },
+            "then": {
+              "properties": {
+                "threshold": { "minimum": -10000, "maximum": 10000 },
+                "upperThreshold": { "minimum": -10000, "maximum": 10000 }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": { "signal": { "const": "Temperature" } }
+            },
+            "then": {
+              "properties": {
+                "threshold": { "minimum": 0, "maximum": 200 },
+                "upperThreshold": { "minimum": 0, "maximum": 200 }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": { "signal": { "const": "Protection" } }
+            },
+            "then": {
+              "properties": {
+                "threshold": { "minimum": 0, "maximum": 6 },
+                "upperThreshold": { "minimum": 0, "maximum": 6 }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": { "signal": { "const": "OperatingMode" } }
+            },
+            "then": {
+              "properties": {
+                "threshold": { "minimum": 0, "maximum": 3 },
+                "upperThreshold": { "minimum": 0, "maximum": 3 }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": { "signal": { "enum": ["Output", "ConnectionLoss"] } }
+            },
+            "then": {
+              "properties": {
+                "threshold": { "minimum": 0, "maximum": 1 },
+                "upperThreshold": { "minimum": 0, "maximum": 1 }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": { "signal": { "const": "SampleGap" } }
+            },
+            "then": {
+              "properties": {
+                "threshold": { "minimum": 0, "maximum": 60000 },
+                "upperThreshold": { "minimum": 0, "maximum": 60000 }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": { "signal": { "enum": ["ConnectionLoss", "SampleGap"] } }
+            },
+            "then": {
+              "properties": {
+                "comparison": {
+                  "not": { "enum": ["Equal", "NotEqual", "InsideRange", "OutsideRange"] }
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": { "comparison": { "enum": ["RisingEdge", "FallingEdge", "Changed"] } }
+            },
+            "then": {
+              "properties": { "durationMilliseconds": { "const": 0 } }
+            }
+          },
+          {
+            "if": {
+              "properties": { "signal": { "const": "ConnectionLoss" } }
+            },
+            "then": {
+              "properties": { "durationMilliseconds": { "const": 0 } }
+            }
+          }
+        ],
+        "description": "ConnectionLoss is an instantaneous disconnect event and requires durationMilliseconds=0. ConnectionLoss and SampleGap do not support Equal, NotEqual, InsideRange or OutsideRange. InsideRange and OutsideRange require upperThreshold greater than threshold. Only CurrentSlewRate accepts negative thresholds."
+      },
+      "CaptureRuleSet": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "matchMode",
+          "conditions",
+          "preTriggerSeconds",
+          "postTriggerSeconds",
+          "singleShot",
+          "autoSave"
+        ],
+        "properties": {
+          "matchMode": {
+            "type": "string",
+            "enum": [
+              "All",
+              "Any"
+            ]
+          },
+          "conditions": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 8,
+            "items": {
+              "$ref": "#/components/schemas/CaptureCondition"
+            },
+            "description": "At least one condition must be enabled."
+          },
+          "preTriggerSeconds": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 300
+          },
+          "postTriggerSeconds": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 120
+          },
+          "singleShot": {
+            "type": "boolean"
+          },
+          "autoSave": {
+            "type": "boolean"
+          }
+        }
+      },
+      "TriggerStatus": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "isArmed",
+          "isCapturing",
+          "progress",
+          "status",
+          "activeCaptureId",
+          "canArm",
+          "saveError"
+        ],
+        "properties": {
+          "isArmed": {
+            "type": "boolean"
+          },
+          "isCapturing": {
+            "type": "boolean"
+          },
+          "progress": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "status": {
+            "type": "string"
+          },
+          "activeCaptureId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "canArm": {
+            "type": "boolean"
+          },
+          "saveError": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "TelemetryCaptureMetadata": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "sessionId",
+          "sourceKind",
+          "reason",
+          "triggeredAt",
+          "completedAt",
+          "triggerIndex",
+          "preTriggerComplete",
+          "postTriggerComplete",
+          "isComplete",
+          "incompleteReason",
+          "csvFileName",
+          "sampleCount",
+          "configuration"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "sessionId": {
+            "type": "string"
+          },
+          "sourceKind": {
+            "type": "string",
+            "enum": [
+              "hardware",
+              "simulation"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "triggeredAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "completedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "triggerIndex": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "preTriggerComplete": {
+            "type": "boolean"
+          },
+          "postTriggerComplete": {
+            "type": "boolean"
+          },
+          "isComplete": {
+            "type": "boolean"
+          },
+          "incompleteReason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "csvFileName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sampleCount": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 500000,
+            "description": "Capture samples retained in memory, subject to the 500000-sample total retention cap."
+          },
+          "configuration": {
+            "$ref": "#/components/schemas/CaptureRuleSet"
+          }
+        }
+      },
+      "TriggerSamples": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "captureId",
+          "nextCursor",
+          "total",
+          "samples"
+        ],
+        "properties": {
+          "captureId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "nextCursor": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 500000
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 500000,
+            "description": "Capture samples retained in memory, subject to the 500000-sample total retention cap."
+          },
+          "samples": {
+            "type": "array",
+            "maxItems": 2000,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "timestamp",
+                "voltage",
+                "current",
+                "power",
+                "temperature",
+                "energyWh",
+                "capacityAh",
+                "outputOn",
+                "mode"
+              ],
+              "properties": {
+                "timestamp": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "voltage": {
+                  "type": "number"
+                },
+                "current": {
+                  "type": "number"
+                },
+                "power": {
+                  "type": "number"
+                },
+                "temperature": {
+                  "type": "number"
+                },
+                "energyWh": {
+                  "type": "number"
+                },
+                "capacityAh": {
+                  "type": "number"
+                },
+                "outputOn": {
+                  "type": "boolean"
+                },
+                "mode": {
+                  "type": "integer",
+                  "enum": [
+                    0,
+                    1,
+                    2,
+                    3
+                  ],
+                  "description": "OperatingMode enum numeric value: Off=0, Cv=1, Cc=2, Fault=3."
+                }
+              }
+            }
+          }
+        }
+      },
+      "TriggerSessionRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "expectedSessionId"
+        ],
+        "properties": {
+          "expectedSessionId": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{32}$",
+            "description": "Current live non-replay telemetry session ID from GET /api/v1/state."
+          }
+        }
+      },
+      "TriggerSaveRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "captureId"
+        ],
+        "properties": {
+          "captureId": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      }
+    },
+    "parameters": {
+      "IdempotencyKey": {
+        "name": "Idempotency-Key",
+        "in": "header",
+        "required": true,
+        "description": "Unique per mutating request; reuse is rejected (409), never replayed. After an unknown result inspect state instead of retrying.",
+        "schema": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9._-]{16,128}$"
+        }
+      }
+    }
+  },
+  "security": [
+    {
+      "BearerAuth": []
+    }
+  ],
+  "paths": {
+    "/openapi.json": {
+      "get": {
+        "operationId": "getOpenApiContract",
+        "responses": {
+          "200": {
+            "description": "This OpenAPI document"
+          },
+          "401": {
+            "description": "Missing/invalid Bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Loopback/Host/Origin/Cookie policy refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Concurrent request or retained operation-key capacity exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Application not initialized, dispatcher unavailable or stopping",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "operation_unknown: server deadline elapsed; do not retry writes automatically",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/state": {
+      "get": {
+        "operationId": "getState",
+        "responses": {
+          "200": {
+            "description": "Consistent session/status snapshot",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/State"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid or missing Bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Loopback/Host/Origin/Cookie policy refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Concurrent request or retained operation-key capacity exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Application not initialized, dispatcher unavailable or stopping",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "operation_unknown: server deadline elapsed; do not retry writes automatically",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/telemetry/latest": {
+      "get": {
+        "operationId": "getLatestTelemetry",
+        "responses": {
+          "200": {
+            "description": "Latest valid telemetry; null sample if unavailable"
+          },
+          "401": {
+            "description": "Missing/invalid Bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Loopback/Host/Origin/Cookie policy refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Concurrent request or retained operation-key capacity exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Application not initialized, dispatcher unavailable or stopping",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "operation_unknown: server deadline elapsed; do not retry writes automatically",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/telemetry/samples": {
+      "get": {
+        "operationId": "getTelemetrySamples",
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "default": 0
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2000,
+              "default": 200
+            }
+          },
+          {
+            "name": "epoch",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Bounded incremental samples. Missing/different epoch starts at current oldestCursor; no stale-epoch 409. For the current epoch, overwritten cursor gaps appear as lostSamples. nextCursor resumes within that epoch; a cursor beyond the newest is clamped.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TelemetryBatch"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing/invalid Bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Loopback/Host/Origin/Cookie policy refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Concurrent request or retained operation-key capacity exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Application not initialized, dispatcher unavailable or stopping",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "operation_unknown: server deadline elapsed; do not retry writes automatically",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "invalid_request: cursor/limit out of range or epoch is not a GUID"
+          }
+        }
+      }
+    },
+    "/api/v1/settings": {
+      "get": {
+        "operationId": "getSettings",
+        "responses": {
+          "200": {
+            "description": "Settings and preset snapshot"
+          },
+          "401": {
+            "description": "Missing/invalid Bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Loopback/Host/Origin/Cookie policy refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Concurrent request or retained operation-key capacity exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Application not initialized, dispatcher unavailable or stopping",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "operation_unknown: server deadline elapsed; do not retry writes automatically",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/automation": {
+      "get": {
+        "operationId": "getAutomationState",
+        "responses": {
+          "200": {
+            "description": "Automation status and bounded event snapshot"
+          },
+          "401": {
+            "description": "Missing/invalid Bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Loopback/Host/Origin/Cookie policy refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Concurrent request or retained operation-key capacity exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Application not initialized, dispatcher unavailable or stopping",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "operation_unknown: server deadline elapsed; do not retry writes automatically",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/ble/devices": {
+      "get": {
+        "operationId": "getScannedBleDevices",
+        "responses": {
+          "200": {
+            "description": "Current scan snapshot. Scanning does not auto-connect."
+          },
+          "401": {
+            "description": "Missing/invalid Bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Loopback/Host/Origin/Cookie policy refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Concurrent request or retained operation-key capacity exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Application not initialized, dispatcher unavailable or stopping",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "operation_unknown: server deadline elapsed; do not retry writes automatically",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/logs": {
+      "get": {
+        "operationId": "getLogs",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 100
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Bounded and path/address-scrubbed logs"
+          },
+          "401": {
+            "description": "Missing/invalid Bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Loopback/Host/Origin/Cookie policy refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Concurrent request or retained operation-key capacity exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Application not initialized, dispatcher unavailable or stopping",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "operation_unknown: server deadline elapsed; do not retry writes automatically",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/simulation/start": {
+      "post": {
+        "operationId": "startSimulation",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "maxProperties": 0,
+                "description": "Must be an empty JSON object; the server rejects any property with 422."
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Simulation session created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Session busy or already active"
+          },
+          "401": {
+            "description": "Missing/invalid Bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Loopback/Host/Origin/Cookie policy refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Concurrent request or retained operation-key capacity exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Application not initialized, dispatcher unavailable or stopping",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "operation_unknown: server deadline elapsed; do not retry writes automatically",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid JSON or missing/invalid Idempotency-Key"
+          },
+          "413": {
+            "description": "Request body exceeds 64 KiB"
+          },
+          "415": {
+            "description": "application/json required"
+          },
+          "422": {
+            "description": "Body is not an empty JSON object or a required property is missing",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ]
+      }
+    },
+    "/api/v1/control/output": {
+      "put": {
+        "operationId": "setOutput",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OutputRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Output was confirmed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Manual control is blocked during automation (busy). Other conflicts: no device, stale session, protection lock or unconfirmed operation."
+          },
+          "401": {
+            "description": "Missing/invalid Bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Loopback/Host/Origin/Cookie policy refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Concurrent request or retained operation-key capacity exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Application not initialized, dispatcher unavailable or stopping",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "operation_unknown: server deadline elapsed; do not retry writes automatically",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid JSON or missing/invalid Idempotency-Key"
+          },
+          "413": {
+            "description": "Request body exceeds 64 KiB"
+          },
+          "415": {
+            "description": "application/json required"
+          },
+          "422": {
+            "description": "Body is not a JSON object or a required property is missing",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ]
+      }
+    },
+    "/api/v1/control/setpoints": {
+      "put": {
+        "operationId": "setSetpoints",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetpointsRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Setpoints confirmed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Manual control is blocked during automation (busy). Other conflicts: no device, stale session, protection lock or unconfirmed operation."
+          },
+          "422": {
+            "description": "Range invalid"
+          },
+          "401": {
+            "description": "Missing/invalid Bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Loopback/Host/Origin/Cookie policy refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Concurrent request or retained operation-key capacity exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Application not initialized, dispatcher unavailable or stopping",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "operation_unknown: server deadline elapsed; do not retry writes automatically",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid JSON or missing/invalid Idempotency-Key"
+          },
+          "413": {
+            "description": "Request body exceeds 64 KiB"
+          },
+          "415": {
+            "description": "application/json required"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ]
+      }
+    },
+    "/api/v1/control/limits": {
+      "put": {
+        "operationId": "setProtectionLimits",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LimitsRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Simulation protection limits confirmed"
+          },
+          "409": {
+            "description": "Only simulation generic limits are exposed"
+          },
+          "401": {
+            "description": "Missing/invalid Bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Loopback/Host/Origin/Cookie policy refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Concurrent request or retained operation-key capacity exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Application not initialized, dispatcher unavailable or stopping",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "operation_unknown: server deadline elapsed; do not retry writes automatically",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid JSON or missing/invalid Idempotency-Key"
+          },
+          "413": {
+            "description": "Request body exceeds 64 KiB"
+          },
+          "415": {
+            "description": "application/json required"
+          },
+          "422": {
+            "description": "Body is not a JSON object or a required property is missing",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ]
+      }
+    },
+    "/api/v1/control/fault/clear": {
+      "post": {
+        "operationId": "clearSimulationFault",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Simulation fault latch cleared; output remains off"
+          },
+          "409": {
+            "description": "Only supported by simulation"
+          },
+          "401": {
+            "description": "Missing/invalid Bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Loopback/Host/Origin/Cookie policy refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Concurrent request or retained operation-key capacity exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Application not initialized, dispatcher unavailable or stopping",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "operation_unknown: server deadline elapsed; do not retry writes automatically",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid JSON or missing/invalid Idempotency-Key"
+          },
+          "413": {
+            "description": "Request body exceeds 64 KiB"
+          },
+          "415": {
+            "description": "application/json required"
+          },
+          "422": {
+            "description": "Body is not a JSON object or a required property is missing",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ]
+      }
+    },
+    "/api/v1/ble/scan/start": {
+      "post": {
+        "operationId": "startBleScanOnly",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "maxProperties": 0,
+                "description": "Must be an empty JSON object; the server rejects any property with 422."
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Active BLE scan started without auto-connect"
+          },
+          "401": {
+            "description": "Missing/invalid Bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Loopback/Host/Origin/Cookie policy refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Concurrent request or retained operation-key capacity exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Application not initialized, dispatcher unavailable or stopping",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "operation_unknown: server deadline elapsed; do not retry writes automatically",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid JSON or missing/invalid Idempotency-Key"
+          },
+          "409": {
+            "description": "busy, duplicate_operation, idempotency_conflict or business state conflict"
+          },
+          "413": {
+            "description": "Request body exceeds 64 KiB"
+          },
+          "415": {
+            "description": "application/json required"
+          },
+          "422": {
+            "description": "Body is not an empty JSON object or a required property is missing",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ]
+      }
+    },
+    "/api/v1/ble/scan/stop": {
+      "post": {
+        "operationId": "stopBleScan",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "maxProperties": 0,
+                "description": "Must be an empty JSON object; the server rejects any property with 422."
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "BLE scan stopped"
+          },
+          "401": {
+            "description": "Missing/invalid Bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Loopback/Host/Origin/Cookie policy refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Concurrent request or retained operation-key capacity exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Application not initialized, dispatcher unavailable or stopping",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "operation_unknown: server deadline elapsed; do not retry writes automatically",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid JSON or missing/invalid Idempotency-Key"
+          },
+          "409": {
+            "description": "busy, duplicate_operation, idempotency_conflict or operation_unconfirmed if stop fails/still active"
+          },
+          "413": {
+            "description": "Request body exceeds 64 KiB"
+          },
+          "415": {
+            "description": "application/json required"
+          },
+          "422": {
+            "description": "Body is not an empty JSON object or a required property is missing",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ]
+      }
+    },
+    "/api/v1/recording/start": {
+      "post": {
+        "operationId": "startRecording",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Starts in the application-owned recordings directory; no path accepted"
+          },
+          "409": {
+            "description": "No live telemetry or operation conflict"
+          },
+          "401": {
+            "description": "Missing/invalid Bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Loopback/Host/Origin/Cookie policy refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Concurrent request or retained operation-key capacity exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Application not initialized, dispatcher unavailable or stopping",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "operation_unknown: server deadline elapsed; do not retry writes automatically",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid JSON or missing/invalid Idempotency-Key"
+          },
+          "413": {
+            "description": "Request body exceeds 64 KiB"
+          },
+          "415": {
+            "description": "application/json required"
+          },
+          "422": {
+            "description": "Body is not a JSON object or a required property is missing",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ]
+      }
+    },
+    "/api/v1/recording/stop": {
+      "post": {
+        "operationId": "stopRecording",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Recording flushed and stopped"
+          },
+          "401": {
+            "description": "Missing/invalid Bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Loopback/Host/Origin/Cookie policy refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Concurrent request or retained operation-key capacity exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Application not initialized, dispatcher unavailable or stopping",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "operation_unknown: server deadline elapsed; do not retry writes automatically",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid JSON or missing/invalid Idempotency-Key"
+          },
+          "409": {
+            "description": "busy, duplicate_operation, idempotency_conflict or business state conflict"
+          },
+          "413": {
+            "description": "Request body exceeds 64 KiB"
+          },
+          "415": {
+            "description": "application/json required"
+          },
+          "422": {
+            "description": "Body is not a JSON object or a required property is missing",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ]
+      }
+    },
+    "/api/v1/settings/refresh": {
+      "put": {
+        "operationId": "setRefreshRates",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "meterIndex",
+                  "waveIndex"
+                ],
+                "properties": {
+                  "meterIndex": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 2
+                  },
+                  "waveIndex": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 2
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Refresh settings applied and saved"
+          },
+          "422": {
+            "description": "Index out of range"
+          },
+          "401": {
+            "description": "Missing/invalid Bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Loopback/Host/Origin/Cookie policy refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Concurrent request or retained operation-key capacity exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Application not initialized, dispatcher unavailable or stopping",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "operation_unknown: server deadline elapsed; do not retry writes automatically",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid JSON or missing/invalid Idempotency-Key"
+          },
+          "409": {
+            "description": "busy, duplicate_operation, idempotency_conflict or business state conflict"
+          },
+          "413": {
+            "description": "Request body exceeds 64 KiB"
+          },
+          "415": {
+            "description": "application/json required"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ]
+      }
+    },
+    "/api/v1/settings/presets/{index}": {
+      "put": {
+        "operationId": "updatePreset",
+        "parameters": [
+          {
+            "name": "index",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9
+            }
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "name",
+                  "voltage",
+                  "current",
+                  "enabled"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "maxLength": 64
+                  },
+                  "voltage": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 30
+                  },
+                  "current": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 10
+                  },
+                  "enabled": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Preset saved"
+          },
+          "422": {
+            "description": "Preset invalid"
+          },
+          "401": {
+            "description": "Missing/invalid Bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Loopback/Host/Origin/Cookie policy refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Concurrent request or retained operation-key capacity exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Application not initialized, dispatcher unavailable or stopping",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "operation_unknown: server deadline elapsed; do not retry writes automatically",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid JSON or missing/invalid Idempotency-Key"
+          },
+          "409": {
+            "description": "busy, duplicate_operation, idempotency_conflict or business state conflict"
+          },
+          "413": {
+            "description": "Request body exceeds 64 KiB"
+          },
+          "415": {
+            "description": "application/json required"
+          }
+        }
+      }
+    },
+    "/api/v1/settings/presets/{index}/apply": {
+      "post": {
+        "operationId": "applyPreset",
+        "parameters": [
+          {
+            "name": "index",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9
+            }
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Applies an enabled preset to simulation only"
+          },
+          "409": {
+            "description": "busy during automation/manual write, unsupported/stale session, disabled preset or unconfirmed readback"
+          },
+          "401": {
+            "description": "Missing/invalid Bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Loopback/Host/Origin/Cookie policy refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Concurrent request or retained operation-key capacity exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Application not initialized, dispatcher unavailable or stopping",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "operation_unknown: server deadline elapsed; do not retry writes automatically",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid JSON or missing/invalid Idempotency-Key"
+          },
+          "413": {
+            "description": "Request body exceeds 64 KiB"
+          },
+          "415": {
+            "description": "application/json required"
+          },
+          "422": {
+            "description": "Body is not a JSON object or a required property is missing",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/settings/save": {
+      "post": {
+        "operationId": "saveSettings",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "maxProperties": 0,
+                "description": "Must be an empty JSON object; the server rejects any property with 422."
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Saves current app settings under its fixed application data path"
+          },
+          "401": {
+            "description": "Missing/invalid Bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Loopback/Host/Origin/Cookie policy refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Concurrent request or retained operation-key capacity exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Application not initialized, dispatcher unavailable or stopping",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "operation_unknown: server deadline elapsed; do not retry writes automatically",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid JSON or missing/invalid Idempotency-Key"
+          },
+          "409": {
+            "description": "busy, duplicate_operation, idempotency_conflict or business state conflict"
+          },
+          "413": {
+            "description": "Request body exceeds 64 KiB"
+          },
+          "415": {
+            "description": "application/json required"
+          },
+          "422": {
+            "description": "Body is not an empty JSON object or a required property is missing",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ]
+      }
+    },
+    "/api/v1/dp200/settings": {
+      "get": {
+        "operationId": "readDp200Settings",
+        "description": "Live DP200 hardware read. Allowed during automation (isAutomationRunning=true). Access is serialized per transaction with automation; emergency shutdown or a busy transaction may still block access. Each API GET replaces the previous API revision for this resource, even if values are unchanged. It never populates or overwrites the UI draft. An unchanged API read preserves the UI snapshot; an unchanged UI read preserves the API revision. A write attempt, changed values or a session change invalidates the baseline.",
+        "parameters": [
+          {
+            "name": "expectedSessionId",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-fA-F]{32}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Fresh device snapshot with a single-use revision for this resource and session.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Dp200SettingsSnapshot"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No device, stale session, replay, busy, unavailable DP200 measurement channel or unconfirmed transaction.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Exactly one expectedSessionId is required.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing/invalid Bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Loopback/Host/Origin/Cookie policy refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Concurrent request or retained operation-key capacity exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Application not initialized, dispatcher unavailable or stopping",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "operation_unknown: server deadline elapsed; do not retry writes automatically",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "operationId": "writeDp200Settings",
+        "description": "Live DP200 hardware only. Allowed during automation (isAutomationRunning=true). Access is serialized per transaction with automation; emergency shutdown or a busy transaction may still block access. Supply the latest API GET revision for this session and resource and a nonempty patch that changes a value. A write attempt consumes the revision even if unconfirmed; value or session changes invalidate it. No fault permitted. Protection changes (including reverse protection), panel lock and power-on output behavior require output already off. Panel lock and power-on output behavior each require a separate single-field patch. Backlight, screen-off and volume alone may change while output is on. Requires unchanged fresh baseline, device ACK and readback. Do not retry. Read again before any further change.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Dp200SettingsRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Confirmed by device ACK and matching readback.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Dp200SettingsOperation"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No device, stale session, replay, busy, unavailable DP200 measurement channel or unconfirmed transaction. Also stale_revision, fault_latched, output_active or duplicate operation key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Unexpected, missing, duplicate, null, invalid, out-of-range or unchanged fields.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing/invalid Bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Loopback/Host/Origin/Cookie policy refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Concurrent request or retained operation-key capacity exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Application not initialized, dispatcher unavailable or stopping",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "operation_unknown: server deadline elapsed; do not retry writes automatically",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid JSON or missing/invalid Idempotency-Key"
+          },
+          "413": {
+            "description": "Request body exceeds 64 KiB"
+          },
+          "415": {
+            "description": "application/json required"
+          }
+        }
+      }
+    },
+    "/api/v1/dp200/presets": {
+      "get": {
+        "operationId": "readDp200Presets",
+        "description": "Live DP200 hardware read. Allowed during automation (isAutomationRunning=true). Access is serialized per transaction with automation; emergency shutdown or a busy transaction may still block access. Each API GET replaces the previous API revision for this resource, even if values are unchanged. It never populates or overwrites the UI draft. An unchanged API read preserves the UI snapshot; an unchanged UI read preserves the API revision. A write attempt, changed values or a session change invalidates the baseline.",
+        "parameters": [
+          {
+            "name": "expectedSessionId",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-fA-F]{32}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Fresh device snapshot with a single-use revision for this resource and session.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Dp200PresetsSnapshot"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No device, stale session, replay, busy, unavailable DP200 measurement channel or unconfirmed transaction.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Exactly one expectedSessionId is required.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing/invalid Bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Loopback/Host/Origin/Cookie policy refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Concurrent request or retained operation-key capacity exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Application not initialized, dispatcher unavailable or stopping",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "operation_unknown: server deadline elapsed; do not retry writes automatically",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "operationId": "writeDp200Presets",
+        "description": "Live DP200 hardware only. Allowed during automation (isAutomationRunning=true). Access is serialized per transaction with automation; emergency shutdown or a busy transaction may still block access. Supply the latest API GET revision for this session and resource and a nonempty patch that changes a value. A write attempt consumes the revision even if unconfirmed; value or session changes invalidate it. No fault permitted. Output must already be off. Only the indexed group is updated. Voltage/current edits require a known inactive group. No group is selected or applied. Requires unchanged fresh baseline, device ACK and readback. Do not retry. Read again before any further change.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Dp200PresetsRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Confirmed by device ACK and matching readback.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Dp200PresetsOperation"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No device, stale session, replay, busy, unavailable DP200 measurement channel or unconfirmed transaction. Also stale_revision, fault_latched, output_active or duplicate operation key. preset_not_inactive when active index is unknown or matches the target of a voltage/current edit.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Unexpected, missing, duplicate, null, invalid, out-of-range or unchanged fields.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing/invalid Bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Loopback/Host/Origin/Cookie policy refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Concurrent request or retained operation-key capacity exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Application not initialized, dispatcher unavailable or stopping",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "operation_unknown: server deadline elapsed; do not retry writes automatically",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid JSON or missing/invalid Idempotency-Key"
+          },
+          "413": {
+            "description": "Request body exceeds 64 KiB"
+          },
+          "415": {
+            "description": "application/json required"
+          }
+        }
+      }
+    },
+    "/api/v1/trigger/config": {
+      "get": {
+        "operationId": "getTriggerConfig",
+        "description": "Returns the persisted full CaptureRuleSet. No query parameters are accepted.",
+        "responses": {
+          "200": {
+            "description": "Complete persisted trigger rule set.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CaptureRuleSet"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "invalid_request: unexpected query parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "operationId": "updateTriggerConfig",
+        "description": "Body is the complete CaptureRuleSet itself (not wrapped). All fields, including defaults, are required. Persisted locally; cannot be changed while trigger monitoring/capture is active. Observes telemetry only and sends no device command.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CaptureRuleSet"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Confirmed local configuration persistence.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "trigger_armed or busy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "invalid_request: incomplete fields, invalid values or unexpected query parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/trigger/status": {
+      "get": {
+        "operationId": "getTriggerStatus",
+        "description": "Current trigger state. No query parameters are accepted.",
+        "responses": {
+          "200": {
+            "description": "Current trigger listening/capture status.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TriggerStatus"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "invalid_request: unexpected query parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/trigger/arm": {
+      "post": {
+        "operationId": "armTrigger",
+        "description": "Arms observation for the specified current live non-replay telemetry session. Allowed during automation. Does not check canControl and does not send device commands. No query parameters are accepted.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TriggerSessionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Confirmed trigger arm.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "trigger_armed, no_live_telemetry, stale_session or busy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "invalid_request: invalid session body or unexpected query parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/trigger/disarm": {
+      "post": {
+        "operationId": "disarmTrigger",
+        "description": "Disarms observation for the specified current live non-replay telemetry session. Allowed during automation. Does not check canControl and does not send device commands. No query parameters are accepted.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TriggerSessionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Confirmed trigger disarm.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "trigger_not_armed, no_live_telemetry, stale_session or busy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "invalid_request: invalid session body or unexpected query parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/trigger/captures": {
+      "get": {
+        "operationId": "getTriggerCaptures",
+        "description": "Recent capture metadata, newest first. No query parameters are accepted. Retains at most 32 recent records and 500000 in-memory samples.",
+        "responses": {
+          "200": {
+            "description": "Latest capture metadata first.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/TelemetryCaptureMetadata"
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "invalid_request: unexpected query parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/trigger/samples": {
+      "get": {
+        "operationId": "getTriggerSamples",
+        "description": "Returns one page of retained samples. Only captureId, cursor and limit query parameters are allowed; all other or duplicate parameters are rejected. Cursor is in the inclusive range 0..total; nextCursor selects the following page.",
+        "parameters": [
+          {
+            "name": "captureId",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+          "name": "cursor",
+          "in": "query",
+          "required": false,
+          "schema": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 500000,
+            "default": 0
+          }
+
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2000,
+              "default": 200
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Capture page; at end of data nextCursor equals total.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TriggerSamples"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "capture_not_found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "invalid_request: unexpected/duplicate query parameter, invalid GUID, cursor or limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/trigger/save": {
+      "post": {
+        "operationId": "saveTriggerCapture",
+        "description": "Saves one capture under the application's fixed %LOCALAPPDATA%/PowerSupplyStudio/captures directory. No client-selected path or query parameters are accepted. This records observed data only; no device command is sent.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TriggerSaveRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Confirmed save operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "capture_not_found, save_failed or busy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "invalid_request: invalid body or unexpected query parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
