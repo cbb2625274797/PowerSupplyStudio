@@ -361,7 +361,81 @@ public sealed class ApiHost : IAsyncDisposable
         });
         app.MapGet("/api/v1/settings", async (CancellationToken ct) => await ReplyAsync(_backend.GetSettingsAsync(ct), ct));
         app.MapGet("/api/v1/automation", async (CancellationToken ct) => await ReplyAsync(_backend.GetAutomationAsync(ct), ct));
+        app.MapGet("/api/v1/automation/programs", async (HttpRequest request, CancellationToken ct) =>
+        {
+            RequireNoQuery(request);
+            return await ReplyAsync(_backend.GetAutomationProgramsAsync(ct), ct);
+        });
+        app.MapPut("/api/v1/automation/programs/sequence", async (HttpContext context, CancellationToken ct) =>
+        {
+            RequireNoQuery(context.Request);
+            return await ReplyAsync(_backend.UpdateSequenceProgramAsync(ParseSequenceProgram(RequireBody(context)), ct), ct);
+        });
+        app.MapPut("/api/v1/automation/programs/sweep", async (HttpContext context, CancellationToken ct) =>
+        {
+            RequireNoQuery(context.Request);
+            return await ReplyAsync(_backend.UpdateSweepProgramAsync(ParseSweepProgram(RequireBody(context)), ct), ct);
+        });
+        app.MapPut("/api/v1/automation/programs/timer", async (HttpContext context, CancellationToken ct) =>
+        {
+            RequireNoQuery(context.Request);
+            return await ReplyAsync(_backend.UpdateTimerProgramAsync(ParseTimerProgram(RequireBody(context)), ct), ct);
+        });
+        app.MapPost("/api/v1/automation/run", async (HttpContext context, CancellationToken ct) =>
+        {
+            RequireNoQuery(context.Request);
+            var body = RequireExactBody(context, "expectedSessionId", "program");
+            var sessionId = RequiredString(body, "expectedSessionId");
+            ValidateSessionId(sessionId);
+            var program = RequiredString(body, "program");
+            if (program is not ("sequence" or "sweep" or "timer"))
+                throw ApiRequestException.Invalid("program must be 'sequence', 'sweep' or 'timer'.");
+            return await ReplyAsync(_backend.StartAutomationAsync(Guid.NewGuid(), sessionId, program, ct), ct);
+        });
+        app.MapPost("/api/v1/automation/stop", async (HttpContext context, CancellationToken ct) =>
+        {
+            RequireNoQuery(context.Request);
+            var body = RequireExactBody(context, "expectedSessionId");
+            var sessionId = RequiredString(body, "expectedSessionId");
+            ValidateSessionId(sessionId);
+            return await ReplyAsync(_backend.StopAutomationAsync(Guid.NewGuid(), sessionId, ct), ct);
+        });
+        app.MapGet("/api/v1/replay/files", async (HttpRequest request, CancellationToken ct) =>
+        {
+            RequireNoQuery(request);
+            return await ReplyAsync(_backend.GetReplayFilesAsync(ct), ct);
+        });
+        app.MapPost("/api/v1/replay/start", async (HttpContext context, CancellationToken ct) =>
+        {
+            RequireNoQuery(context.Request);
+            var body = RequireExactBody(context, "fileName");
+            return await ReplyAsync(_backend.StartReplayAsync(Guid.NewGuid(), RequiredString(body, "fileName"), ct), ct);
+        });
+        app.MapPost("/api/v1/replay/stop", async (HttpContext context, CancellationToken ct) =>
+        {
+            RequireNoQuery(context.Request);
+            RequireEmptyObject(context);
+            return await ReplyAsync(_backend.StopReplayAsync(Guid.NewGuid(), ct), ct);
+        });
         app.MapGet("/api/v1/ble/devices", async (CancellationToken ct) => await ReplyAsync(_backend.GetDevicesAsync(ct), ct));
+        app.MapPost("/api/v1/ble/connect", async (HttpContext context, CancellationToken ct) =>
+        {
+            RequireNoQuery(context.Request);
+            var body = RequireExactBody(context, "address");
+            var address = RequiredString(body, "address");
+            if (address.Length != 12 || address.Any(character =>
+                character is not (>= '0' and <= '9') and not (>= 'A' and <= 'F')))
+                throw ApiRequestException.Invalid("address must be a 12-character uppercase hexadecimal BLE address from /api/v1/ble/devices.");
+            return await ReplyAsync(_backend.ConnectDeviceAsync(Guid.NewGuid(), address, ct), ct);
+        });
+        app.MapPost("/api/v1/ble/disconnect", async (HttpContext context, CancellationToken ct) =>
+        {
+            RequireNoQuery(context.Request);
+            var body = RequireExactBody(context, "expectedSessionId");
+            var sessionId = RequiredString(body, "expectedSessionId");
+            ValidateSessionId(sessionId);
+            return await ReplyAsync(_backend.DisconnectSessionAsync(Guid.NewGuid(), sessionId, ct), ct);
+        });
         app.MapGet("/api/v1/logs", async (HttpRequest request, CancellationToken ct) =>
         {
             var limit = (int)ParseLong(request.Query["limit"], 1, 200, "limit", 100);
@@ -379,6 +453,14 @@ public sealed class ApiHost : IAsyncDisposable
             var body = RequireObject(context, "expectedSessionId", "enabled");
             return await ReplyAsync(_backend.SetOutputAsync(Guid.NewGuid(),
                 RequiredString(body, "expectedSessionId"), RequiredBoolean(body, "enabled"), ct), ct);
+        });
+        app.MapPost("/api/v1/control/emergency-stop", async (HttpContext context, CancellationToken ct) =>
+        {
+            RequireNoQuery(context.Request);
+            var body = RequireExactBody(context, "expectedSessionId");
+            var sessionId = RequiredString(body, "expectedSessionId");
+            ValidateSessionId(sessionId);
+            return await ReplyAsync(_backend.EmergencyStopAsync(Guid.NewGuid(), sessionId, ct), ct);
         });
         app.MapPut("/api/v1/control/setpoints", async (HttpContext context, CancellationToken ct) =>
         {
@@ -550,6 +632,81 @@ public sealed class ApiHost : IAsyncDisposable
         catch (Exception exception) when (exception is ArgumentException or InvalidOperationException)
         { throw ApiRequestException.Invalid("CaptureRuleSet contains an invalid value."); }
         return rules;
+    }
+
+    private static ApiSequenceProgram ParseSequenceProgram(JsonElement body)
+    {
+        var root = RequireExactObject(body, "loop", "loopCount", "outputOffAtEnd", "groups");
+        var groupsElement = root.GetProperty("groups");
+        if (groupsElement.ValueKind != JsonValueKind.Array || groupsElement.GetArrayLength() > 1_000)
+            throw ApiRequestException.Invalid("groups must be an array containing at most 1000 groups.");
+        var groups = new List<ApiSequenceGroup>();
+        var stepCount = 0;
+        foreach (var groupElement in groupsElement.EnumerateArray())
+        {
+            var group = RequireExactObject(groupElement, "name", "repeatCount", "steps");
+            var stepsElement = group.GetProperty("steps");
+            if (stepsElement.ValueKind != JsonValueKind.Array)
+                throw ApiRequestException.Invalid("group.steps must be an array.");
+            stepCount = checked(stepCount + stepsElement.GetArrayLength());
+            if (stepCount > 10_000) throw ApiRequestException.Invalid("Sequence contains more than 10000 authored steps.");
+            var steps = new List<ApiSequenceStep>();
+            foreach (var stepElement in stepsElement.EnumerateArray())
+            {
+                var step = RequireExactObjectAllowNull(stepElement, "name", "voltage", "current", "output", "dwellSeconds");
+                steps.Add(new ApiSequenceStep(RequiredString(step, "name"), RequiredNullableNumber(step, "voltage"),
+                    RequiredNullableNumber(step, "current"), RequiredNullableBoolean(step, "output"),
+                    RequiredNumber(step, "dwellSeconds")));
+            }
+            groups.Add(new ApiSequenceGroup(RequiredString(group, "name"), RequiredInteger(group, "repeatCount"), steps));
+        }
+        return new ApiSequenceProgram(RequiredBoolean(root, "loop"), RequiredInteger(root, "loopCount"),
+            RequiredBoolean(root, "outputOffAtEnd"), groups);
+    }
+
+    private static ApiSweepProgram ParseSweepProgram(JsonElement body)
+    {
+        var root = RequireExactObject(body, "target", "start", "stop", "step", "dwellSeconds", "outputOffAtEnd");
+        return new ApiSweepProgram(RequiredString(root, "target"), RequiredNumber(root, "start"),
+            RequiredNumber(root, "stop"), RequiredNumber(root, "step"), RequiredNumber(root, "dwellSeconds"),
+            RequiredBoolean(root, "outputOffAtEnd"));
+    }
+
+    private static ApiTimerProgram ParseTimerProgram(JsonElement body)
+    {
+        var root = RequireExactObject(body, "totalSeconds", "outputOffAtEnd");
+        return new ApiTimerProgram(RequiredNumber(root, "totalSeconds"), RequiredBoolean(root, "outputOffAtEnd"));
+    }
+
+    private static JsonElement RequireExactObjectAllowNull(JsonElement value, params string[] properties)
+    {
+        if (value.ValueKind != JsonValueKind.Object) throw ApiRequestException.Invalid("Expected a JSON object.");
+        var allowed = new HashSet<string>(properties, StringComparer.Ordinal);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var item in value.EnumerateObject())
+            if (!allowed.Contains(item.Name) || !seen.Add(item.Name))
+                throw ApiRequestException.Invalid("Unexpected or duplicate property.");
+        foreach (var property in properties)
+            if (!seen.Contains(property)) throw ApiRequestException.Invalid($"Missing required property '{property}'.");
+        return value;
+    }
+
+    private static double? RequiredNullableNumber(JsonElement body, string property)
+    {
+        var value = body.GetProperty(property);
+        if (value.ValueKind == JsonValueKind.Null) return null;
+        if (value.ValueKind != JsonValueKind.Number || !value.TryGetDouble(out var number) || !double.IsFinite(number))
+            throw ApiRequestException.Invalid($"Property '{property}' must be null or a finite number.");
+        return number;
+    }
+
+    private static bool? RequiredNullableBoolean(JsonElement body, string property)
+    {
+        var value = body.GetProperty(property);
+        if (value.ValueKind == JsonValueKind.Null) return null;
+        if (value.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            throw ApiRequestException.Invalid($"Property '{property}' must be null or a boolean.");
+        return value.GetBoolean();
     }
 
     private static TEnum RequiredEnum<TEnum>(JsonElement body, string property) where TEnum : struct, Enum

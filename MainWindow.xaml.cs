@@ -12,17 +12,23 @@ public partial class MainWindow : Window
 {
     private readonly MainViewModel _viewModel = new();
     private readonly Api.ApiHost _apiHost;
+    private readonly bool _electronHost;
     private bool _closing;
 
-    public MainWindow()
+    public MainWindow(bool electronHost = false)
     {
+        _electronHost = electronHost;
         InitializeComponent();
-        _apiHost = new Api.ApiHost(new Api.MainViewModelApiBackend(_viewModel));
+        var hardwareEnabled = Application.Current is not App { SkipHardwareStartup: true };
+        _apiHost = new Api.ApiHost(new Api.MainViewModelApiBackend(_viewModel, hardwareEnabled));
         DataContext = _viewModel;
         ScopeChannels = BuildChannels();
         Loaded += OnLoaded;
         Closing += OnClosing;
-        SourceInitialized += (_, _) => ApplyWorkAreaSize();
+        SourceInitialized += (_, _) =>
+        {
+            if (!_electronHost) ApplyWorkAreaSize();
+        };
     }
 
     /// <summary>
@@ -105,15 +111,34 @@ public partial class MainWindow : Window
         {
             await _viewModel.InitializeAsync();
             if (_closing) return;
-            await _viewModel.StartStartupScanAsync();
+            if (Application.Current is not App { SkipHardwareStartup: true })
+                await _viewModel.StartStartupScanAsync();
             if (_closing) return;
             _viewModel.ApiMarkInitialized(true);
             await _apiHost.StartAsync();
-            if (!_closing && _apiHost.Endpoint is { } endpoint)
+            if (_closing || _apiHost.Endpoint is not { } endpoint) return;
+
+            if (_electronHost)
+            {
+                ElectronHostBootstrap.PublishReady(endpoint, _apiHost.Token);
+                _ = Task.Run(() => ElectronHostBootstrap.WaitForParentShutdownAsync(this));
+            }
+            else
+            {
                 _viewModel.ApiControl.SetStarted(endpoint, _apiHost.Token);
+            }
         }
         catch (Exception ex)
         {
+            if (_electronHost)
+            {
+                ElectronHostBootstrap.PublishFailure(ex.GetType().Name);
+                try { await _apiHost.StopAsync(); } catch { }
+                try { await _viewModel.DisposeAsync(); } catch { }
+                Application.Current?.Shutdown(2);
+                return;
+            }
+
             // never let start-up state loading take the window down
             MessageBox.Show(this, $"初始化失败：{ex.Message}", "Power Supply Studio",
                 MessageBoxButton.OK, MessageBoxImage.Warning);

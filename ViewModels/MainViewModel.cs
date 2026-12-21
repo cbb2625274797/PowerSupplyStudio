@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
 using Microsoft.Win32;
+using PowerSupplyStudio.Api;
 using PowerSupplyStudio.Automation;
 using PowerSupplyStudio.Bluetooth;
 using PowerSupplyStudio.Core;
@@ -111,7 +112,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
         Ring = new TelemetryRing();
         _discovery = CreateDiscoveryService();
         _automation = new AutomationEngine(() => IsReplaying ? null : Volatile.Read(ref _session),
-            () => !IsBusy && !_sending && !_apiUiOperationScheduler.IsBusy && !IsReplaying &&
+            () => !IsBusy && !_sending && (!_apiUiOperationScheduler.IsBusy || _apiAutomationStartLease) && !IsReplaying &&
                 ReferenceEquals(TelemetrySource, _session) && Volatile.Read(ref _disposed) == 0);
         _automation.PropertyChanged += (_, e) =>
         {
@@ -544,80 +545,104 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
 
         await RunBusyAsync(async () =>
         {
-            await _sessionGate.WaitAsync();
             try
             {
-                await _automation.StopAsync();
-                StopScan();
-                await StopPlayerCoreAsync(clearSource: true);
-                await RemoveCurrentSessionAsync();
-                RawWriteUnlocked = false;
-                var session = new BleSession(selected.Address, BleSession.Dp200ThroughputExperimentEnabled);
-                AttachSession(session);
-                await session.ConnectAsync(_lifetime.Token);
-                await UiDispatcher.InvokeAsync(() =>
-                {
-                    var availableServices = session.Services;
-                    Services.Clear();
-                    foreach (var service in availableServices)
-                    {
-                        Services.Add(service);
-                    }
-
-                    SelectedService = Services.FirstOrDefault();
-                    UpdateSessionState(session);
-                    AddLog("INFO", session.StatusText);
-                });
-                if (parameter is "MonitorDp200" && BleSession.IsDp200Name(selected.Name))
-                {
-                    try { await session.ConnectMonitorAsync(_lifetime.Token); }
-                    catch (Exception ex)
-                    {
-                        StatusText = $"DP200 采集未确认，连接已清理：{ex.Message}";
-                        AddLog("ERROR", StatusText);
-                        throw;
-                    }
-                }
+                await ConnectCoreAsync(selected, parameter is "MonitorDp200", _lifetime.Token, requireScanStopped: false);
             }
-            catch (Exception exception)
+            catch
             {
-                await RemoveCurrentSessionAsync();
-                await UiDispatcher.InvokeAsync(() =>
-                {
-                    ResetDisconnectedState();
-                    StatusText = $"连接失败：{exception.Message}";
-                    AddLog("ERROR", StatusText);
-                });
-            }
-            finally
-            {
-                _sessionGate.Release();
+                // ConnectCoreAsync has already recorded the connection failure in the UI state.
             }
         });
     }
 
+    private async Task ConnectCoreAsync(BleDeviceItem selected, bool monitorDp200, CancellationToken cancellationToken,
+        bool requireScanStopped)
+    {
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime.Token);
+        var token = linked.Token;
+        await _sessionGate.WaitAsync(token);
+        try
+        {
+            await _automation.StopAsync();
+            if (requireScanStopped)
+            {
+                if (!TryStopScan())
+                    throw ApiRequestException.Conflict("operation_unconfirmed", "BLE scan could not be stopped before connecting.");
+            }
+            else
+            {
+                StopScan();
+            }
+
+            await StopPlayerCoreAsync(clearSource: true);
+            await RemoveCurrentSessionAsync();
+            RawWriteUnlocked = false;
+            var session = new BleSession(selected.Address, BleSession.Dp200ThroughputExperimentEnabled);
+            AttachSession(session);
+            await session.ConnectAsync(token);
+            await UiDispatcher.InvokeAsync(() =>
+            {
+                var availableServices = session.Services;
+                Services.Clear();
+                foreach (var service in availableServices)
+                {
+                    Services.Add(service);
+                }
+
+                SelectedService = Services.FirstOrDefault();
+                UpdateSessionState(session);
+                AddLog("INFO", session.StatusText);
+            });
+            if (monitorDp200 && BleSession.IsDp200Name(selected.Name))
+            {
+                await session.ConnectMonitorAsync(token);
+                await UiDispatcher.InvokeAsync(() => UpdateSessionState(session));
+            }
+        }
+        catch (Exception exception)
+        {
+            await RemoveCurrentSessionAsync();
+            await UiDispatcher.InvokeAsync(() =>
+            {
+                ResetDisconnectedState();
+                StatusText = $"连接失败：{exception.Message}";
+                AddLog("ERROR", StatusText);
+            });
+            throw;
+        }
+        finally
+        {
+            _sessionGate.Release();
+        }
+    }
+
     private async Task DisconnectAsync(object? _)
     {
-        await RunBusyAsync(async () =>
+        await RunBusyAsync(() => DisconnectCoreAsync(expectedSession: null, _lifetime.Token));
+    }
+
+    private async Task DisconnectCoreAsync(IDeviceSession? expectedSession, CancellationToken cancellationToken)
+    {
+        TriggerEngine.Disarm("用户主动断开设备");
+        await _automation.StopAsync();
+        await _sessionGate.WaitAsync(cancellationToken);
+        try
         {
-            TriggerEngine.Disarm("用户主动断开设备");
-            await _automation.StopAsync();
-            await _sessionGate.WaitAsync();
-            try
+            if (expectedSession is not null && !ReferenceEquals(_session, expectedSession))
+                throw ApiRequestException.Conflict("stale_session", "Session changed before disconnect could begin.");
+            await RemoveCurrentSessionAsync();
+            await UiDispatcher.InvokeAsync(() =>
             {
-                await RemoveCurrentSessionAsync();
-                await UiDispatcher.InvokeAsync(() =>
-                {
-                    ResetDisconnectedState();
-                    StatusText = "未连接";
-                    AddLog("INFO", "设备会话已断开。");
-                });
-            }
-            finally
-            {
-                _sessionGate.Release();
-            }
-        });
+                ResetDisconnectedState();
+                StatusText = "未连接";
+                AddLog("INFO", "设备会话已断开。");
+            });
+        }
+        finally
+        {
+            _sessionGate.Release();
+        }
     }
 
     private async Task StartSimulationAsync(object? _)

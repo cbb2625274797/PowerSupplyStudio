@@ -104,6 +104,13 @@ public sealed record ApiDeviceResponse(string Address, string Name, short Rssi, 
 public sealed record ApiLogResponse(DateTimeOffset Timestamp, string Level, string Message);
 public sealed record ApiAutomationResponse(bool IsRunning, double Progress, string Status, string? CurrentStep,
     IReadOnlyList<PowerSupplyStudio.Automation.AutomationEvent> Events);
+public sealed record ApiAutomationProgramsResponse(ApiSequenceProgram Sequence, ApiSweepProgram Sweep, ApiTimerProgram Timer);
+public sealed record ApiSequenceProgram(bool Loop, int LoopCount, bool OutputOffAtEnd, IReadOnlyList<ApiSequenceGroup> Groups);
+public sealed record ApiSequenceGroup(string Name, int RepeatCount, IReadOnlyList<ApiSequenceStep> Steps);
+public sealed record ApiSequenceStep(string Name, double? Voltage, double? Current, bool? Output, double DwellSeconds);
+public sealed record ApiSweepProgram(string Target, double Start, double Stop, double Step, double DwellSeconds, bool OutputOffAtEnd);
+public sealed record ApiTimerProgram(double TotalSeconds, bool OutputOffAtEnd);
+public sealed record ApiReplayFileResponse(string FileName, long SizeBytes, DateTimeOffset LastWriteUtc);
 public sealed record ApiPresetUpdateRequest(string Name, double Voltage, double Current, bool Enabled);
 public sealed record ApiRefreshRequest(int MeterIndex, int WaveIndex);
 
@@ -151,10 +158,22 @@ public interface IApiBackend
         string expectedRevision, int index, ApiDp200PresetPatch patch, CancellationToken token);
     Task<ApiSettingsResponse> GetSettingsAsync(CancellationToken cancellationToken);
     Task<ApiAutomationResponse> GetAutomationAsync(CancellationToken cancellationToken);
+    Task<ApiAutomationProgramsResponse> GetAutomationProgramsAsync(CancellationToken cancellationToken);
+    Task<ApiAutomationProgramsResponse> UpdateSequenceProgramAsync(ApiSequenceProgram program, CancellationToken cancellationToken);
+    Task<ApiAutomationProgramsResponse> UpdateSweepProgramAsync(ApiSweepProgram program, CancellationToken cancellationToken);
+    Task<ApiAutomationProgramsResponse> UpdateTimerProgramAsync(ApiTimerProgram program, CancellationToken cancellationToken);
     Task<IReadOnlyList<ApiDeviceResponse>> GetDevicesAsync(CancellationToken cancellationToken);
+    Task<ApiOperationResponse> ConnectDeviceAsync(Guid operationId, string address, CancellationToken cancellationToken);
+    Task<ApiOperationResponse> DisconnectSessionAsync(Guid operationId, string expectedSessionId, CancellationToken cancellationToken);
     Task<IReadOnlyList<ApiLogResponse>> GetLogsAsync(int limit, CancellationToken cancellationToken);
+    Task<ApiOperationResponse> StartAutomationAsync(Guid operationId, string expectedSessionId, string program, CancellationToken cancellationToken);
+    Task<ApiOperationResponse> StopAutomationAsync(Guid operationId, string expectedSessionId, CancellationToken cancellationToken);
+    Task<IReadOnlyList<ApiReplayFileResponse>> GetReplayFilesAsync(CancellationToken cancellationToken);
+    Task<ApiOperationResponse> StartReplayAsync(Guid operationId, string fileName, CancellationToken cancellationToken);
+    Task<ApiOperationResponse> StopReplayAsync(Guid operationId, CancellationToken cancellationToken);
     Task<ApiOperationResponse> StartSimulationAsync(Guid operationId, CancellationToken cancellationToken);
     Task<ApiOperationResponse> SetOutputAsync(Guid operationId, string expectedSessionId, bool enabled, CancellationToken cancellationToken);
+    Task<ApiOperationResponse> EmergencyStopAsync(Guid operationId, string expectedSessionId, CancellationToken cancellationToken);
     Task<ApiOperationResponse> SetSetpointsAsync(Guid operationId, string expectedSessionId, double voltage, double current, CancellationToken cancellationToken);
     Task<ApiOperationResponse> SetLimitsAsync(Guid operationId, string expectedSessionId, double ovp, double ocp, double opp, CancellationToken cancellationToken);
     Task<ApiOperationResponse> ClearFaultAsync(Guid operationId, string expectedSessionId, CancellationToken cancellationToken);

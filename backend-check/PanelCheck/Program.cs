@@ -180,7 +180,7 @@ internal static partial class Program
                 bytes[^2] = (byte)(code << 5);
                 bytes[^1] = unchecked((byte)-bytes[..^1].Sum(x => (int)x));
                 var decoded = decoder.Feed(bytes).Single();
-                await (Task)publish.Invoke(ble, [decoded, lifetime.Token, null])!;
+                await (Task)publish.Invoke(ble, [decoded, lifetime.Token, null, 0L])!;
                 await Dispatcher.Yield(DispatcherPriority.ContextIdle);
             }
             foreach (var (code, label) in new[] { (1, "OVP 过压"), (2, "OCP 过流") })

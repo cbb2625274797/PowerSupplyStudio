@@ -895,6 +895,25 @@ public sealed class AutomationEngine : ObservableObject, IAutomationEngine, IAsy
         }
     }
 
+    internal async Task StopRunAsync(CancellationToken cancellationToken)
+    {
+        Task? runCompletion;
+        lock (_cancellationGate)
+        {
+            _runCancellation?.Cancel();
+            runCompletion = _runCompletion?.Task;
+        }
+
+        if (runCompletion is null) return;
+        try { await runCompletion.WaitAsync(AutomationCommandTimeout, cancellationToken).ConfigureAwait(false); }
+        catch (TimeoutException exception)
+        {
+            const string message = "等待自动化安全停止超过 10 秒；请检查设备状态，不会重发任何写操作。";
+            Publish(new AutomationEvent(DateTimeOffset.UtcNow, "WARN", message));
+            throw new TimeoutException(message, exception);
+        }
+    }
+
     public async ValueTask DisposeAsync()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
@@ -912,11 +931,37 @@ public sealed class AutomationEngine : ObservableObject, IAutomationEngine, IAsy
         // Keep it valid for late device completions that still own a write lease.
     }
 
+    internal async Task<bool> StartApiRunAsync(string program, CancellationToken cancellationToken)
+    {
+        Func<IDeviceSession, CancellationToken, Task<RunPolicy>> action = program switch
+        {
+            "sequence" => RunSequenceCoreAsync,
+            "sweep" => RunSweepCoreAsync,
+            "timer" => RunTimerCoreAsync,
+            _ => throw new ArgumentOutOfRangeException(nameof(program))
+        };
+        var accepted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var run = RunAsync(action, accepted);
+        _ = ObserveApiRunAsync(run, accepted);
+        return await accepted.Task.WaitAsync(cancellationToken);
+    }
+
+    private async Task ObserveApiRunAsync(Task run, TaskCompletionSource<bool> accepted)
+    {
+        try { await run.ConfigureAwait(false); }
+        catch (Exception exception)
+        {
+            accepted.TrySetResult(false);
+            Publish(new AutomationEvent(DateTimeOffset.UtcNow, "ERROR", $"自动化启动异常：{exception.GetType().Name}"));
+        }
+    }
+
     private Task RunSequenceAsync() => RunAsync(RunSequenceCoreAsync);
     private Task RunSweepAsync() => RunAsync(RunSweepCoreAsync);
     private Task RunTimerAsync() => RunAsync(RunTimerCoreAsync);
 
-    private async Task RunAsync(Func<IDeviceSession, CancellationToken, Task<RunPolicy>> action)
+    private async Task RunAsync(Func<IDeviceSession, CancellationToken, Task<RunPolicy>> action,
+        TaskCompletionSource<bool>? accepted = null)
     {
         using var cancellation = new CancellationTokenSource();
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -924,11 +969,13 @@ public sealed class AutomationEngine : ObservableObject, IAutomationEngine, IAsy
         {
             if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _emergencyRequested) != 0)
             {
+                accepted?.TrySetResult(false);
                 return;
             }
 
             if (_runClaimed != 0 || _manualCompletion != null || _writeGate.CurrentCount == 0 || !_canStart())
             {
+                accepted?.TrySetResult(false);
                 Publish(new AutomationEvent(DateTimeOffset.UtcNow, "WARN", "设备忙或未就绪，未启动程序。"));
                 return;
             }
@@ -941,6 +988,7 @@ public sealed class AutomationEngine : ObservableObject, IAutomationEngine, IAsy
         var session = _sessionProvider();
         if (session is null || !CanUseControl(session) || session.FaultText != null)
         {
+            accepted?.TrySetResult(false);
             try
             {
                 await SetRunStateAsync("拒绝运行：当前会话不可控", 0, null, false).ConfigureAwait(false);
@@ -980,6 +1028,7 @@ public sealed class AutomationEngine : ObservableObject, IAutomationEngine, IAsy
         try
         {
             await SetRunStateAsync("运行中", 0, "准备中", true).ConfigureAwait(false);
+            accepted?.TrySetResult(true);
             var policy = await action(session, cancellation.Token).ConfigureAwait(false);
             cancellation.Token.ThrowIfCancellationRequested();
             EnsureSessionHealthy(session);
@@ -1166,10 +1215,7 @@ public sealed class AutomationEngine : ObservableObject, IAutomationEngine, IAsy
     private async Task<RunPolicy> RunTimerCoreAsync(IDeviceSession session, CancellationToken token)
     {
         var snapshot = _timer.CreateSnapshot();
-        if (!double.IsFinite(snapshot.TotalSeconds) || snapshot.TotalSeconds <= 0 || snapshot.TotalSeconds > 7 * 24 * 60 * 60)
-        {
-            throw new InvalidOperationException("定时总时长必须在 (0, 604800] 秒范围内。");
-        }
+        ValidateTimer(snapshot);
 
         ReportPoint(session, $"定时 {snapshot.TotalSeconds:0.###} s");
         var stopwatch = System.Diagnostics.Stopwatch.StartNew();
@@ -1424,7 +1470,7 @@ public sealed class AutomationEngine : ObservableObject, IAutomationEngine, IAsy
         }
     }
 
-    private static void ValidateSweep(SweepSnapshot snapshot, out int stepCount)
+    internal static void ValidateSweep(SweepSnapshot snapshot, out int stepCount)
     {
         if (!double.IsFinite(snapshot.Start) || !double.IsFinite(snapshot.Stop) || !double.IsFinite(snapshot.Step)
             || !double.IsFinite(snapshot.DwellSeconds))
@@ -1460,6 +1506,12 @@ public sealed class AutomationEngine : ObservableObject, IAutomationEngine, IAsy
         }
 
         ValidateDwell(snapshot.DwellSeconds);
+    }
+
+    internal static void ValidateTimer(TimerSnapshot snapshot)
+    {
+        if (!double.IsFinite(snapshot.TotalSeconds) || snapshot.TotalSeconds <= 0 || snapshot.TotalSeconds > 7 * 24 * 60 * 60)
+            throw new InvalidOperationException("定时总时长必须在 (0, 604800] 秒范围内。");
     }
 
     private sealed class OutputPlan(BleSession session)

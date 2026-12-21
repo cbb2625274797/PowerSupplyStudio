@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Collections.ObjectModel;
 using System.IO;
 using System.Text.RegularExpressions;
@@ -11,11 +12,12 @@ using PowerSupplyStudio.ViewModels;
 namespace PowerSupplyStudio.Api;
 
 /// <summary>WPF-thread adapter. Call methods from the dispatcher; never returns mutable WPF objects.</summary>
-public sealed class MainViewModelApiBackend(MainViewModel viewModel) : IApiBackend
+public sealed class MainViewModelApiBackend(MainViewModel viewModel, bool hardwareEnabled = true) : IApiBackend
 {
     private object? _lastSession;
     private string? _sessionId;
     private readonly MainViewModel _vm = viewModel ?? throw new ArgumentNullException(nameof(viewModel));
+    private readonly bool _hardwareEnabled = hardwareEnabled;
     private readonly SemaphoreSlim _triggerConfigurationGate = new(1, 1);
 
     public Task<ApiStateResponse> GetStateAsync(CancellationToken cancellationToken) =>
@@ -150,9 +152,121 @@ public sealed class MainViewModelApiBackend(MainViewModel viewModel) : IApiBacke
             _vm.Automation.StatusText, _vm.Automation.CurrentStepText,
             _vm.AutomationEvents.TakeLast(100).ToArray()), cancellationToken);
 
+    public Task<ApiAutomationProgramsResponse> GetAutomationProgramsAsync(CancellationToken cancellationToken) =>
+        ExecuteReadAsync(SnapshotAutomationPrograms, cancellationToken);
+
+    public Task<ApiAutomationProgramsResponse> UpdateSequenceProgramAsync(ApiSequenceProgram program, CancellationToken cancellationToken) =>
+        ExecuteMutationAsync(() =>
+        {
+            if (_vm.ApiAutomationEngine.IsRunning)
+                throw ApiRequestException.Conflict("busy", "Stop automation before editing its programs.");
+            var snapshot = SequenceSnapshotOf(program);
+            try { SequenceProgram.ValidateSnapshot(snapshot, requireSteps: false); }
+            catch (Exception exception) when (exception is InvalidOperationException or OverflowException)
+            { throw ApiRequestException.Invalid("Sequence program exceeds the supported ranges or size limits."); }
+
+            var sequence = _vm.ApiAutomationEngine.Sequence;
+            sequence.Groups.Clear();
+            foreach (var group in program.Groups)
+            {
+                var target = new OutputSequenceGroup { Name = group.Name, RepeatCount = group.RepeatCount };
+                foreach (var step in group.Steps)
+                    target.Steps.Add(new SequenceStep
+                    {
+                        Name = step.Name, Voltage = step.Voltage, Current = step.Current,
+                        Output = step.Output, DwellSeconds = step.DwellSeconds
+                    });
+                sequence.Groups.Add(target);
+            }
+            sequence.Loop = program.Loop;
+            sequence.LoopCount = program.LoopCount;
+            sequence.OutputOffAtEnd = program.OutputOffAtEnd;
+            return Task.FromResult(SnapshotAutomationPrograms());
+        }, cancellationToken);
+
+    public Task<ApiAutomationProgramsResponse> UpdateSweepProgramAsync(ApiSweepProgram program, CancellationToken cancellationToken) =>
+        ExecuteMutationAsync(() =>
+        {
+            if (_vm.ApiAutomationEngine.IsRunning)
+                throw ApiRequestException.Conflict("busy", "Stop automation before editing its programs.");
+            if (program.Target is not ("Voltage" or "Current")
+                || !Enum.TryParse<SweepTarget>(program.Target, ignoreCase: false, out var target))
+                throw ApiRequestException.Invalid("Sweep target must be 'Voltage' or 'Current'.");
+            try { AutomationEngine.ValidateSweep(new SweepSnapshot(target, program.Start, program.Stop, program.Step,
+                program.DwellSeconds, program.OutputOffAtEnd), out _); }
+            catch (InvalidOperationException)
+            { throw ApiRequestException.Invalid("Sweep program contains an unsupported value or direction."); }
+
+            var sweep = _vm.ApiAutomationEngine.Sweep;
+            sweep.Target = target;
+            sweep.Start = program.Start;
+            sweep.Stop = program.Stop;
+            sweep.Step = program.Step;
+            sweep.DwellSeconds = program.DwellSeconds;
+            sweep.OutputOffAtEnd = program.OutputOffAtEnd;
+            return Task.FromResult(SnapshotAutomationPrograms());
+        }, cancellationToken);
+
+    public Task<ApiAutomationProgramsResponse> UpdateTimerProgramAsync(ApiTimerProgram program, CancellationToken cancellationToken) =>
+        ExecuteMutationAsync(() =>
+        {
+            if (_vm.ApiAutomationEngine.IsRunning)
+                throw ApiRequestException.Conflict("busy", "Stop automation before editing its programs.");
+            try { AutomationEngine.ValidateTimer(new TimerSnapshot(program.TotalSeconds, program.OutputOffAtEnd)); }
+            catch (InvalidOperationException)
+            { throw ApiRequestException.Invalid("Timer duration must be finite and within (0, 604800] seconds."); }
+
+            var timer = _vm.ApiAutomationEngine.Timer;
+            timer.TotalSeconds = program.TotalSeconds;
+            timer.OutputOffAtEnd = program.OutputOffAtEnd;
+            return Task.FromResult(SnapshotAutomationPrograms());
+        }, cancellationToken);
+
     public Task<IReadOnlyList<ApiDeviceResponse>> GetDevicesAsync(CancellationToken cancellationToken) =>
         ExecuteReadAsync<IReadOnlyList<ApiDeviceResponse>>(() => _vm.Devices
             .Select(device => new ApiDeviceResponse(device.AddressText, device.DisplayName, device.Rssi, device.LastSeenUtc)).ToArray(), cancellationToken);
+
+    private void EnsureHardwareEnabled()
+    {
+        if (!_hardwareEnabled)
+            throw ApiRequestException.Conflict("hardware_disabled", "BLE scan and connection are disabled for this no-hardware host.");
+    }
+
+    public Task<ApiOperationResponse> ConnectDeviceAsync(Guid operationId, string address, CancellationToken cancellationToken) =>
+        ExecuteMutationAsync(async () =>
+        {
+            EnsureHardwareEnabled();
+            try
+            {
+                await _vm.ApiConnectDeviceAsync(address, cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+            catch (ApiRequestException) { throw; }
+            catch (Exception)
+            {
+                throw ApiRequestException.Conflict("operation_unconfirmed",
+                    "BLE connection did not reach a confirmed state. Inspect current state before attempting another connection.");
+            }
+
+            var state = await SnapshotStateAsync();
+            if (!state.IsConnected || state.SessionId is null or "none")
+                throw ApiRequestException.Conflict("operation_unconfirmed", "BLE connection did not produce a connected session.");
+            return new ApiOperationResponse(operationId, state.SessionId, "confirmed", state);
+        }, cancellationToken);
+
+    public Task<ApiOperationResponse> DisconnectSessionAsync(Guid operationId, string expectedSessionId, CancellationToken cancellationToken) =>
+        ExecuteMutationAsync(async () =>
+        {
+            EnsureHardwareEnabled();
+            var session = RequireSession(expectedSessionId);
+            if (session is not BleSession)
+                throw ApiRequestException.Conflict("not_ble_session", "BLE disconnect requires a connected BLE session.");
+            await _vm.ApiDisconnectSessionAsync(session, cancellationToken);
+            var state = await SnapshotStateAsync();
+            if (state.IsConnected || state.SessionId is not null and not "none")
+                throw ApiRequestException.Conflict("operation_unconfirmed", "Session disconnect did not reach a confirmed state.");
+            return new ApiOperationResponse(operationId, expectedSessionId, "confirmed", state);
+        }, cancellationToken);
 
     public Task<IReadOnlyList<ApiLogResponse>> GetLogsAsync(int limit, CancellationToken cancellationToken) =>
         ExecuteReadAsync<IReadOnlyList<ApiLogResponse>>(() => _vm.Logs.TakeLast(limit)
@@ -190,6 +304,35 @@ public sealed class MainViewModelApiBackend(MainViewModel viewModel) : IApiBacke
             var state = await SnapshotStateAsync();
             if (state.SessionId != expectedSessionId || state.OutputOn != enabled)
                 throw ApiRequestException.Conflict("operation_unconfirmed", "Output state did not match the requested state after the operation.");
+            return new ApiOperationResponse(operationId, expectedSessionId, "confirmed", state);
+        }, cancellationToken);
+
+    public Task<ApiOperationResponse> EmergencyStopAsync(Guid operationId, string expectedSessionId, CancellationToken cancellationToken) =>
+        ExecuteEmergencyMutationAsync(async () =>
+        {
+            var session = RequireSession(expectedSessionId, allowDuringReplay: true);
+            try
+            {
+                // EmergencyOffAsync deliberately owns its cancellation and write lease after
+                // dispatch. A client disconnect or the HTTP deadline must not release the
+                // safety transaction while a normal write may still be in flight.
+                await _vm.ApiEmergencyOffAsync(session, CancellationToken.None);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+            catch (TimeoutException) { throw; }
+            catch (ApiRequestException) { throw; }
+            catch (AutomationBusyException exception)
+            {
+                throw ApiRequestException.Conflict("busy", exception.Message);
+            }
+            catch (Exception)
+            {
+                throw ApiRequestException.Conflict("operation_unconfirmed", "Emergency output shutdown was not confirmed. Inspect device state; no retry was sent.");
+            }
+
+            var state = await SnapshotStateAsync();
+            if (state.SessionId != expectedSessionId || state.OutputOn != false)
+                throw ApiRequestException.Conflict("operation_unconfirmed", "Emergency shutdown did not reach a confirmed output-off state.");
             return new ApiOperationResponse(operationId, expectedSessionId, "confirmed", state);
         }, cancellationToken);
 
@@ -262,6 +405,7 @@ public sealed class MainViewModelApiBackend(MainViewModel viewModel) : IApiBacke
     public Task<ApiOperationResponse> StartScanAsync(Guid operationId, CancellationToken cancellationToken) =>
         ExecuteMutationAsync(async () =>
         {
+            EnsureHardwareEnabled();
             _vm.ApiStartScanOnly();
             var state = await SnapshotStateAsync();
             if (!state.IsScanning) throw ApiRequestException.Conflict("operation_unconfirmed", "BLE scan did not start.");
@@ -271,10 +415,91 @@ public sealed class MainViewModelApiBackend(MainViewModel viewModel) : IApiBacke
     public Task<ApiOperationResponse> StopScanAsync(Guid operationId, CancellationToken cancellationToken) =>
         ExecuteMutationAsync(async () =>
         {
+            EnsureHardwareEnabled();
             _vm.ApiStopScanOnly();
             var state = await SnapshotStateAsync();
             if (state.IsScanning)
                 throw ApiRequestException.Conflict("operation_unconfirmed", "BLE scan still reports active; stop operation was not confirmed.");
+            return new ApiOperationResponse(operationId, state.SessionId ?? "none", "confirmed", state);
+        }, cancellationToken);
+
+    public Task<ApiOperationResponse> StartAutomationAsync(Guid operationId, string expectedSessionId,
+        string program, CancellationToken cancellationToken) => ExecuteAutomationStartAsync(async () =>
+    {
+        var session = RequireSession(expectedSessionId);
+        if (!(session.CanControl || session is IDp200AutomationChannel { CanEditOutput: true })
+            || !_vm.HasTelemetry || !ReferenceEquals(_vm.TelemetrySource, session)
+            || session.FaultText is not null || session is BleSession { IsMeasuring: false })
+            throw ApiRequestException.Conflict("not_controllable", "A healthy live control session is required to run automation.");
+
+        try
+        {
+            switch (program)
+            {
+                case "sequence":
+                    var sequence = (SequenceProgram)_vm.ApiAutomationEngine.Sequence;
+                    SequenceProgram.ValidateSnapshot(await sequence.CreateSnapshotAsync(), requireSteps: true);
+                    break;
+                case "sweep":
+                    var sweep = _vm.ApiAutomationEngine.Sweep;
+                    AutomationEngine.ValidateSweep(new SweepSnapshot(sweep.Target, sweep.Start, sweep.Stop,
+                        sweep.Step, sweep.DwellSeconds, sweep.OutputOffAtEnd), out _);
+                    break;
+                case "timer":
+                    var timer = _vm.ApiAutomationEngine.Timer;
+                    AutomationEngine.ValidateTimer(new TimerSnapshot(timer.TotalSeconds, timer.OutputOffAtEnd));
+                    break;
+                default:
+                    throw ApiRequestException.Invalid("program must be 'sequence', 'sweep' or 'timer'.");
+            }
+        }
+        catch (ApiRequestException) { throw; }
+        catch (InvalidOperationException)
+        { throw ApiRequestException.Invalid("The selected automation program is invalid and was not started."); }
+
+        if (!await _vm.ApiAutomationEngine.StartApiRunAsync(program, cancellationToken))
+            throw ApiRequestException.Conflict("busy", "Automation was not started because the device is busy or no longer ready.");
+        var state = await SnapshotStateAsync();
+        return new ApiOperationResponse(operationId, expectedSessionId, "confirmed", state);
+    }, cancellationToken);
+
+    public Task<ApiOperationResponse> StopAutomationAsync(Guid operationId, string expectedSessionId,
+        CancellationToken cancellationToken) => ExecuteMutationAsync(async () =>
+    {
+        RequireSession(expectedSessionId);
+        try { await _vm.ApiAutomationEngine.StopRunAsync(cancellationToken); }
+        catch (TimeoutException)
+        { throw ApiRequestException.Conflict("operation_unconfirmed", "Automation stop or its existing safety shutdown did not finish; inspect device state."); }
+        var state = await SnapshotStateAsync();
+        if (state.IsAutomationRunning)
+            throw ApiRequestException.Conflict("operation_unconfirmed", "Automation is still active after the stop request.");
+        return new ApiOperationResponse(operationId, expectedSessionId, "confirmed", state);
+    }, cancellationToken);
+
+    public Task<IReadOnlyList<ApiReplayFileResponse>> GetReplayFilesAsync(CancellationToken cancellationToken) =>
+        ExecuteReadAsync(_vm.ApiGetReplayFiles, cancellationToken);
+
+    public Task<ApiOperationResponse> StartReplayAsync(Guid operationId, string fileName, CancellationToken cancellationToken) =>
+        ExecuteMutationAsync(async () =>
+        {
+            try { await _vm.ApiStartReplayAsync(fileName, cancellationToken); }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+            catch (ApiRequestException) { throw; }
+            catch (Exception)
+            { throw ApiRequestException.Conflict("replay_load_failed", "CSV replay could not be loaded from the application recordings directory."); }
+            var state = await SnapshotStateAsync();
+            if (!state.IsReplaying || !state.HasTelemetry)
+                throw ApiRequestException.Conflict("operation_unconfirmed", "CSV replay did not produce a telemetry source.");
+            return new ApiOperationResponse(operationId, state.SessionId ?? "none", "confirmed", state);
+        }, cancellationToken);
+
+    public Task<ApiOperationResponse> StopReplayAsync(Guid operationId, CancellationToken cancellationToken) =>
+        ExecuteMutationAsync(async () =>
+        {
+            await _vm.ApiStopReplayAsync();
+            var state = await SnapshotStateAsync();
+            if (state.IsReplaying)
+                throw ApiRequestException.Conflict("operation_unconfirmed", "CSV replay is still active after the stop request.");
             return new ApiOperationResponse(operationId, state.SessionId ?? "none", "confirmed", state);
         }, cancellationToken);
 
@@ -511,6 +736,43 @@ public sealed class MainViewModelApiBackend(MainViewModel viewModel) : IApiBacke
 
     private Task<ApiStateResponse> SnapshotStateAsync() => Task.FromResult(CreateState());
 
+    private ApiAutomationProgramsResponse SnapshotAutomationPrograms()
+    {
+        var sequence = _vm.ApiAutomationEngine.Sequence;
+        var groups = sequence.Groups.Select(group => new ApiSequenceGroup(group.Name, group.RepeatCount,
+            group.Steps.Select(step => new ApiSequenceStep(step.Name, step.Voltage, step.Current,
+                step.Output, step.DwellSeconds)).ToArray())).ToArray();
+        var sweep = _vm.ApiAutomationEngine.Sweep;
+        var timer = _vm.ApiAutomationEngine.Timer;
+        return new ApiAutomationProgramsResponse(
+            new ApiSequenceProgram(sequence.Loop, sequence.LoopCount, sequence.OutputOffAtEnd, groups),
+            new ApiSweepProgram(sweep.Target.ToString(), sweep.Start, sweep.Stop, sweep.Step,
+                sweep.DwellSeconds, sweep.OutputOffAtEnd),
+            new ApiTimerProgram(timer.TotalSeconds, timer.OutputOffAtEnd));
+    }
+
+    private static SequenceSnapshot SequenceSnapshotOf(ApiSequenceProgram program)
+    {
+        if (program.Groups is null || program.Groups.Count > 1_000)
+            throw ApiRequestException.Invalid("Sequence groups must be a list of at most 1000 groups.");
+        var groups = ImmutableArray.CreateBuilder<SequenceGroupSnapshot>(program.Groups.Count);
+        foreach (var group in program.Groups)
+        {
+            if (group is null || string.IsNullOrWhiteSpace(group.Name) || group.Name.Length > 64
+                || group.Steps is null || group.Steps.Count > 10_000)
+                throw ApiRequestException.Invalid("Sequence group name or steps are invalid.");
+            var steps = ImmutableArray.CreateBuilder<SequenceStepSnapshot>(group.Steps.Count);
+            foreach (var step in group.Steps)
+            {
+                if (step is null || string.IsNullOrWhiteSpace(step.Name) || step.Name.Length > 64)
+                    throw ApiRequestException.Invalid("Sequence step name is invalid.");
+                steps.Add(new SequenceStepSnapshot(step.Name, step.Voltage, step.Current, step.Output, step.DwellSeconds));
+            }
+            groups.Add(new SequenceGroupSnapshot(group.Name, group.RepeatCount, steps.MoveToImmutable()));
+        }
+        return new SequenceSnapshot(groups.MoveToImmutable(), program.Loop, program.LoopCount, program.OutputOffAtEnd);
+    }
+
     private ApiStateResponse CreateState()
     {
         var session = _vm.ApiSession;
@@ -544,6 +806,51 @@ public sealed class MainViewModelApiBackend(MainViewModel viewModel) : IApiBacke
 
     private Task<T> ExecuteDeviceOperationAsync<T>(Func<Task<T>> action, CancellationToken token) =>
         ExecuteMutationAsync(action, token, hardware: true);
+
+    private async Task<T> ExecuteAutomationStartAsync<T>(Func<Task<T>> action, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        try
+        {
+            return await OnDispatcherAsync(async () =>
+            {
+                EnsureAvailable();
+                return await _vm.ApiExecuteExclusiveAsync(async () =>
+                {
+                    if (_vm.IsBusy) throw ApiRequestException.Conflict("busy", "A UI operation is in progress.");
+                    _vm.ApiSetAutomationStartLease(true);
+                    try { return await action(); }
+                    finally { _vm.ApiSetAutomationStartLease(false); }
+                }, cancellationToken);
+            }, cancellationToken);
+        }
+        catch (OperationBusyException exception)
+        { throw ApiRequestException.Conflict("busy", exception.Message); }
+        catch (AutomationBusyException exception)
+        { throw ApiRequestException.Conflict("busy", exception.Message); }
+    }
+
+    private async Task<T> ExecuteEmergencyMutationAsync<T>(Func<Task<T>> action, CancellationToken cancellationToken)
+    {
+        // Use the request token only to avoid starting a request that was already
+        // cancelled. Once dispatched, the emergency transaction must retain the
+        // AutomationEngine cancellation and write leases until it is safe to report.
+        cancellationToken.ThrowIfCancellationRequested();
+        try
+        {
+            return await OnDispatcherAsync(async () =>
+            {
+                EnsureAvailable();
+                return await action();
+            }, CancellationToken.None);
+        }
+        catch (AutomationBusyException exception)
+        {
+            // A second emergency is a real conflict; ordinary UI/API scheduler
+            // occupancy is intentionally not observed by this path.
+            throw ApiRequestException.Conflict("busy", exception.Message);
+        }
+    }
 
     private async Task<T> ExecuteMutationAsync<T>(Func<Task<T>> action, CancellationToken cancellationToken, bool hardware = false)
     {
@@ -589,13 +896,13 @@ public sealed class MainViewModelApiBackend(MainViewModel viewModel) : IApiBacke
         if (!_vm.ApiIsInitialized) throw ApiRequestException.Unavailable("Application is not initialized.");
     }
 
-    private IDeviceSession RequireSession(string expectedSessionId)
+    private IDeviceSession RequireSession(string expectedSessionId, bool allowDuringReplay = false)
     {
         var session = _vm.ApiSession;
         if (session is null || !session.IsConnected) throw ApiRequestException.Conflict("no_device", "No connected device or simulation session.");
         if (!StringComparer.Ordinal.Equals(GetSessionId(session), expectedSessionId))
             throw ApiRequestException.Conflict("stale_session", "Session identifier is stale; read state and retry with the current session id.");
-        if (_vm.IsReplaying) throw ApiRequestException.Conflict("replay_read_only", "Control is disabled while replaying.");
+        if (_vm.IsReplaying && !allowDuringReplay) throw ApiRequestException.Conflict("replay_read_only", "Control is disabled while replaying.");
         return session;
     }
 

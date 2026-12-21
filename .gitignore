@@ -26,6 +26,9 @@ electron/node_modules/
 electron/dist/
 electron/out/
 electron/.vite/
+electron/release/
+electron/artifacts/
+bin/Release/publish/
 
 # OS/editor metadata
 .DS_Store

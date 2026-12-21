@@ -129,9 +129,13 @@ internal static partial class Program
             Check(http.BaseAddress.Host == "127.0.0.1" && http.BaseAddress.Port > 0, "loopback dynamic endpoint");
             await Error(http, "GET", "/api/v1/state", null, 503, "unavailable");
             vm.ApiMarkInitialized(true);
+            await NoHardwareChecks(vm);
             await Error(http, "PUT", "/api/v1/control/output", new { expectedSessionId = "none", enabled = true }, 409, "no_device");
             var state = await Send(http, "GET", "/api/v1/state");
             Check(state.GetProperty("sourceKind").GetString() == "none" && state.GetProperty("limits").ValueKind == JsonValueKind.Null, "empty state limits");
+            await Error(http, "POST", "/api/v1/ble/connect", new { address = "00000000000a" }, 422, "invalid_request");
+            await Error(http, "POST", "/api/v1/ble/connect", new { address = "000000000001" }, 409, "stale_device");
+            await Error(http, "POST", "/api/v1/ble/disconnect", new { expectedSessionId = Guid.NewGuid().ToString("N") }, 409, "no_device");
             Check((await Send(http, "GET", "/api/v1/telemetry/latest")).GetProperty("sample").ValueKind == JsonValueKind.Null, "no invented telemetry");
             var noSessionId = Guid.NewGuid().ToString("N");
             await Error(http, "POST", "/api/v1/trigger/arm", new { expectedSessionId = noSessionId }, 409, "no_live_telemetry");
@@ -141,6 +145,7 @@ internal static partial class Program
             await SimulationChecks(vm, http, directory.FullName);
             await TriggerApiChecks(vm, http, directory.FullName);
             await BodyValidationChecks(vm, http);
+            await WorkflowApiChecks(vm, http, directory.FullName);
             await ScanChecks(vm, http, () => discovery!);
             await BusyChecks(vm, http);
             await LogChecks(vm, http);
@@ -157,8 +162,8 @@ internal static partial class Program
             Check(!host.IsRunning && host.Endpoint is null, "idempotent host stop");
             using var released = new System.Net.Sockets.TcpListener(IPAddress.Loopback, http.BaseAddress.Port);
             released.Start(); released.Stop();
-            Check(Visited.Count == 33, $"33 operations exercised, got {Visited.Count}");
-            Pass("real HTTP 33-operation coverage, isolated trigger storage, no-device refusal, host stop and released port");
+            Check(Visited.Count == 43, $"43 operations exercised, got {Visited.Count}");
+            Pass("real HTTP 43-operation success coverage plus BLE refusal paths, isolated storage, host stop and released port");
         }
         finally
         {

@@ -55,6 +55,10 @@ internal static partial class Program
         await Rejected("POST", "/api/v1/ble/scan/start", "{\"unexpected\":1}", 422, "invalid_request");
         await Rejected("POST", "/api/v1/simulation/start", "{\"unexpected\":1}", 422, "invalid_request");
         await Rejected("POST", "/api/v1/settings/save", "null", 422, "invalid_request");
+        await Rejected("POST", "/api/v1/ble/connect", "{}", 422, "invalid_request");
+        await Rejected("POST", "/api/v1/ble/connect", "{\"address\":\"00000000000a\"}", 422, "invalid_request");
+        await Rejected("POST", "/api/v1/ble/connect", "{\"address\":\"000000000001\",\"extra\":true}", 422, "invalid_request");
+        await Rejected("POST", "/api/v1/ble/disconnect", "{\"expectedSessionId\":\"none\"}", 422, "invalid_request");
         Check(vm.IsScanning == scanning && vm.IsSimulated == simulations, "a refused body must not start scanning or simulation");
 
         // Contract-valid precision is rejected at runtime; the contract must say so.

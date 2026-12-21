@@ -54,7 +54,7 @@ internal static partial class Program
         var expected = host.RegisteredRoutes.Where(pair => pair.Key != "/openapi.json")
             .ToDictionary(pair => pair.Key.Replace("{index:int}", "{index}"), pair => pair.Value, StringComparer.OrdinalIgnoreCase);
         var contractRoutes = paths.EnumerateObject().Where(property => property.Name != "/openapi.json").ToArray();
-        Check(contractRoutes.Sum(route => route.Value.EnumerateObject().Count()) == 32, "OpenAPI exposes exactly 32 API operations");
+        Check(contractRoutes.Sum(route => route.Value.EnumerateObject().Count()) == 44, "OpenAPI exposes exactly 44 API operations");
         foreach (var route in contractRoutes)
         {
             Check(expected.TryGetValue(route.Name, out var methods), $"contract route missing at runtime: {route.Name}");
@@ -69,7 +69,7 @@ internal static partial class Program
             "sample contract does not promise stale cursor 409");
         Check(document.GetProperty("components").GetProperty("schemas").GetProperty("State").GetProperty("properties")
             .GetProperty("limits").GetProperty("description").GetString()!.Contains("Null for hardware"), "hardware limits nullable contract");
-        Check(document.GetProperty("info").GetProperty("version").GetString() == "1.2.0", "API contract version");
+        Check(document.GetProperty("info").GetProperty("version").GetString() == "1.4.0", "API contract version");
         foreach (var path in new[] { DeviceSettingsPath, DevicePresetsPath })
         {
             var route = paths.GetProperty(path);
@@ -82,6 +82,18 @@ internal static partial class Program
             Check(!schema.GetProperty("additionalProperties").GetBoolean() && !patch.GetProperty("additionalProperties").GetBoolean()
                 && patch.GetProperty("minProperties").GetInt32() == 1, "closed DP200 patch schema");
         }
+        var emergencyStop = paths.GetProperty("/api/v1/control/emergency-stop").GetProperty("post");
+        Check(emergencyStop.GetProperty("requestBody").GetProperty("content").GetProperty("application/json")
+            .GetProperty("schema").GetProperty("$ref").GetString() == "#/components/schemas/EmergencyStopRequest",
+            "emergency stop uses its closed session request contract");
+        var bleConnect = document.GetProperty("components").GetProperty("schemas").GetProperty("BleConnectRequest");
+        Check(!bleConnect.GetProperty("additionalProperties").GetBoolean()
+            && bleConnect.GetProperty("properties").GetProperty("address").GetProperty("pattern").GetString() == "^[0-9A-F]{12}$",
+            "BLE connect contract requires a closed canonical address object");
+        var bleDisconnect = document.GetProperty("components").GetProperty("schemas").GetProperty("BleDisconnectRequest");
+        Check(!bleDisconnect.GetProperty("additionalProperties").GetBoolean()
+            && bleDisconnect.GetProperty("properties").GetProperty("expectedSessionId").GetProperty("pattern").GetString() == "^[0-9a-fA-F]{32}$",
+            "BLE disconnect contract requires a closed current-session object");
         Pass("OpenAPI routes match runtime methods and mutating operations declare Idempotency-Key");
     }
 
@@ -89,6 +101,8 @@ internal static partial class Program
     {
         var state = await Send(http, "GET", "/api/v1/state");
         var id = state.GetProperty("sessionId").GetString()!;
+        await Error(http, "POST", "/api/v1/ble/disconnect", new { expectedSessionId = id }, 409, "not_ble_session");
+        Check(vm.ApiSession is SimulatedSession { IsConnected: true }, "BLE disconnect refuses simulation without changing its session");
         await Error(http, "PUT", "/api/v1/control/setpoints", new { expectedSessionId = id, voltage = 31, current = 1 }, 422, "invalid_request");
         await DeviceRequestChecks(http, id);
         var settings = await Send(http, "GET", "/api/v1/settings");
@@ -107,6 +121,12 @@ internal static partial class Program
             && set.GetProperty("state").GetProperty("currentSetpoint").GetDouble() == 0.25, "simulation setpoint write/readback");
         var on = await Send(http, "PUT", "/api/v1/control/output", new { expectedSessionId = id, enabled = true });
         Check(on.GetProperty("state").GetProperty("outputOn").GetBoolean(), "simulation output confirmed");
+        await Error(http, "POST", "/api/v1/control/emergency-stop", new { expectedSessionId = "malformed" }, 422, "invalid_request");
+        await Error(http, "POST", "/api/v1/control/emergency-stop", new { expectedSessionId = Guid.NewGuid().ToString("N") }, 409, "stale_session");
+        Check(vm.ApiSession is { OutputEnabled: true }, "malformed and stale emergency requests do not change output");
+        var emergency = await Send(http, "POST", "/api/v1/control/emergency-stop", new { expectedSessionId = id });
+        Check(emergency.GetProperty("outcome").GetString() == "confirmed"
+            && !emergency.GetProperty("state").GetProperty("outputOn").GetBoolean(), "emergency shutdown cancels the current write path and confirms output off");
         var batch = await Send(http, "GET", "/api/v1/telemetry/samples?limit=32");
         Check(batch.GetProperty("samples").GetArrayLength() <= 32 && batch.GetProperty("sourceKind").GetString() == "simulation", "bounded simulated wave sample read");
         var epoch = batch.GetProperty("epoch").GetString();
@@ -187,7 +207,59 @@ internal static partial class Program
         }
         finally { release.TrySetResult(); await held; }
         await Send(http, "POST", "/api/v1/settings/save", new { });
-        Pass("preset/automation write-gate and shared UI/API scheduler conflicts return 409 busy without writes");
+
+        await Send(http, "PUT", "/api/v1/control/output", new { expectedSessionId = id, enabled = true });
+        var emergencyEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var emergencyRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var normalLease = vm.ApiExecuteExclusiveAsync(async () =>
+        {
+            emergencyEntered.TrySetResult();
+            await emergencyRelease.Task;
+            return true;
+        }, CancellationToken.None);
+        await emergencyEntered.Task;
+        try
+        {
+            var emergency = await Send(http, "POST", "/api/v1/control/emergency-stop", new { expectedSessionId = id });
+            Check(emergency.GetProperty("outcome").GetString() == "confirmed"
+                && !emergency.GetProperty("state").GetProperty("outputOn").GetBoolean(),
+                "emergency bypasses a normal UI/API scheduler lease and confirms output off");
+        }
+        finally
+        {
+            emergencyRelease.TrySetResult();
+            await normalLease;
+        }
+
+        await Send(http, "PUT", "/api/v1/control/output", new { expectedSessionId = id, enabled = true });
+        var manualEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var manualSession = vm.ApiSession ?? throw new InvalidDataException("simulation session disappeared before manual cancellation check");
+        var manual = vm.ApiAutomationEngine.ExecuteManualAsync(manualSession, async token =>
+        {
+            manualEntered.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+        });
+        await manualEntered.Task;
+        var manualCancelled = false;
+        try
+        {
+            var emergency = await Send(http, "POST", "/api/v1/control/emergency-stop", new { expectedSessionId = id });
+            try { await manual; }
+            catch (OperationCanceledException) { manualCancelled = true; }
+            Check(emergency.GetProperty("outcome").GetString() == "confirmed"
+                && !emergency.GetProperty("state").GetProperty("outputOn").GetBoolean()
+                && manualCancelled, "emergency cancels a pending manual transaction before its serialized output-off write");
+        }
+        finally
+        {
+            if (!manual.IsCompleted)
+            {
+                try { await manual; }
+                catch (OperationCanceledException) { manualCancelled = true; }
+            }
+        }
+
+        Pass("preset/automation write-gate and shared UI/API scheduler conflicts return 409 busy without writes; emergency remains out of band");
     }
 
     private static async Task LogChecks(PowerSupplyStudio.ViewModels.MainViewModel vm, HttpClient http)

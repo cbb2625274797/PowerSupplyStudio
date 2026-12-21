@@ -860,9 +860,54 @@ internal static partial class Program
             int initial = writes.Count;
             await RunAndPump(vm.Automation.RunSweepCommand, "ACK timeout");
             Check(writes.Count == initial + 1 && vm.Automation.StatusText.StartsWith("失败："), "timeout must not retry");
+            await SetReading(11000, 500, true);
+            vm.Automation.RunTimerCommand.Execute(null);
+            await Eventually(() => vm.Automation.IsRunning, "timer before API emergency off");
+            var apiEmergencyRequest = Send(http, "POST", "/api/v1/control/emergency-stop",
+                new { expectedSessionId = sessionId });
+            await Eventually(() => PendingEdit() is not null, "API emergency did not take the serialized DP200 slot");
+            await PumpEdit(PendingEdit()!);
+            var apiEmergency = await apiEmergencyRequest;
+            Check(apiEmergency.GetProperty("outcome").GetString() == "confirmed"
+                && !apiEmergency.GetProperty("state").GetProperty("outputOn").GetBoolean()
+                && writes.Last() == (false, 11000, 500),
+                "API emergency cancels automation, bypasses its normal scheduler lease and confirms one output-off edit");
+            await PumpToIdle();
+
+            // A protocol refusal is a known unconfirmed conflict, while a command
+            // timeout is operation_unknown because the output state is not known.
+            await SetReading(11000, 500, true);
+            nextAck = 1;
+            var emergencyRefusal = Error(http, "POST", "/api/v1/control/emergency-stop",
+                new { expectedSessionId = sessionId }, 409, "operation_unconfirmed");
+            await Eventually(() => PendingEdit() is not null, "API emergency refusal did not queue an edit");
+            await PumpEdit(PendingEdit()!);
+            await emergencyRefusal;
+
+            await SetReading(11000, 500, true);
+            timeoutNext = true;
+            int emergencyWriteStart = writes.Count;
+            var emergencyTimeout = Error(http, "POST", "/api/v1/control/emergency-stop",
+                new { expectedSessionId = sessionId }, 504, "operation_unknown");
+            await Eventually(() => PendingEdit() is not null, "API emergency timeout did not queue an edit");
+            await PumpEdit(PendingEdit()!);
+            await emergencyTimeout;
+            Check(writes.Count == emergencyWriteStart + 1 && current.Meter!.Value.OutputOn,
+                "timed-out emergency sends once and leaves state explicitly unconfirmed");
+
+            // Restore the synthetic fixture to a safe off state before the
+            // following settings handoff checks.
+            var emergencyRecovery = Send(http, "POST", "/api/v1/control/emergency-stop",
+                new { expectedSessionId = sessionId });
+            await Eventually(() => PendingEdit() is not null, "API emergency recovery did not queue an edit");
+            await PumpEdit(PendingEdit()!);
+            await emergencyRecovery;
+            await SetReading(11000, 500, true);
+
             vm.Automation.RunTimerCommand.Execute(null);
             await Eventually(() => vm.Automation.IsRunning, "timer before emergency off");
             // An emergency cancels a queued settings change before the worker can send it.
+            int settingsEmergencyStart = writes.Count;
             object Volume(string revision) => new { expectedSessionId = sessionId, expectedRevision = revision, patch = new { volumeLevel = 1 } };
             var cancelled = Error(http, "PUT", DeviceSettingsPath, Volume(configRevision), 409, "operation_unconfirmed");
             await Eventually(PendingSettings, "display change not queued during timer");
@@ -873,12 +918,13 @@ internal static partial class Program
             await Eventually(() => PendingEdit() != null, "emergency did not take the released slot");
             await PumpToIdle();
             await emergency.WaitAsync(TimeSpan.FromSeconds(2));
-            Check(configFrames.Count == 1 && writes.Count == initial + 2 && writes.Last() == (false, 11000, 500),
+            Check(configFrames.Count == 1 && writes.Count == settingsEmergencyStart + 1 && writes.Last() == (false, 11000, 500),
                 "emergency off sent once, no cancelled settings frames");
             await Error(http, "PUT", DeviceSettingsPath, Volume(configRevision), 409, "stale_revision");
 
             // Once a setting has been sent, the worker must finish its ACK and readback
             // before handing the transport to shutdown, even if cancellation arrives.
+            int lateEmergencyStart = writes.Count;
             await SetReading(11000, 500, true);
             var again = Send(http, "GET", settingsUrl);
             await Eventually(PendingSettings, "missing fresh settings read");
@@ -908,13 +954,13 @@ internal static partial class Program
                 (await update).GetProperty("outcome").GetString() == "confirmed", "confirmed in-flight update, exactly once");
             await PumpToIdle();
             await lateEmergency.WaitAsync(TimeSpan.FromSeconds(2));
-            Check(writes.Count == initial + 3 && writes.Last() == (false, 11000, 500), "one shutdown after ACK/readback");
+            Check(writes.Count == lateEmergencyStart + 1 && writes.Last() == (false, 11000, 500), "one shutdown after ACK/readback");
             Pass("DP200 settings: emergency cancels unsent writes and waits for dispatched ACK/readback, no overlap");
             vm.Automation.RunTimerCommand.Execute(null);
             await Eventually(() => vm.Automation.IsRunning, "timer before disconnect");
             Put(ble, "_isConnected", false);
             await PumpToIdle(2000);
-            Check(writes.Count == initial + 3 && vm.Automation.StatusText != "已完成", "disconnect stops without writing");
+            Check(writes.Count == lateEmergencyStart + 1 && vm.Automation.StatusText != "已完成", "disconnect stops without writing");
             Pass("DP200 descending current, hardware preset, timeout, emergency and disconnect");
             Pass("DP200 automation: dedicated readiness, atomic loop/sweep/timer, busy API, invalid input, ACK/readback, stop/fault off-only");
         }
