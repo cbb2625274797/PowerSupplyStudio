@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="shell" x1="72" y1="36" x2="446" y2="486" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#28233A"/>
+      <stop offset=".48" stop-color="#13121D"/>
+      <stop offset="1" stop-color="#0A0A10"/>
+    </linearGradient>
+    <linearGradient id="trace" x1="88" y1="256" x2="424" y2="256" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#9C8BFF"/>
+      <stop offset=".48" stop-color="#B697FF"/>
+      <stop offset="1" stop-color="#FF79B5"/>
+    </linearGradient>
+    <radialGradient id="violetGlow" cx="0" cy="0" r="1" gradientTransform="matrix(0 218 -222 0 198 183)" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#8B7CFF" stop-opacity=".24"/>
+      <stop offset="1" stop-color="#8B7CFF" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="roseGlow" cx="0" cy="0" r="1" gradientTransform="matrix(0 170 -172 0 365 324)" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FF6FAE" stop-opacity=".13"/>
+      <stop offset="1" stop-color="#FF6FAE" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="sheen" x1="256" y1="27" x2="256" y2="230" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFF" stop-opacity=".12"/>
+      <stop offset="1" stop-color="#FFF" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="softGlow" x="45" y="130" width="422" height="255" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse">
+      <feGaussianBlur stdDeviation="13"/>
+    </filter>
+    <clipPath id="shellClip"><rect x="24" y="24" width="464" height="464" rx="126"/></clipPath>
+  </defs>
+  <g clip-path="url(#shellClip)">
+    <rect x="24" y="24" width="464" height="464" rx="126" fill="url(#shell)"/>
+    <rect x="24" y="24" width="464" height="464" fill="url(#violetGlow)"/>
+    <rect x="24" y="24" width="464" height="464" fill="url(#roseGlow)"/>
+    <path d="M24 150C126 92 355 80 488 158V24H24v126Z" fill="url(#sheen)"/>
+    <rect x="44" y="44" width="424" height="424" rx="108" stroke="#D8D0FF" stroke-opacity=".13" stroke-width="2"/>
+    <rect x="64" y="139" width="384" height="234" rx="42" fill="#090910" fill-opacity=".36" stroke="#DDD7FF" stroke-opacity=".105" stroke-width="2"/>
+    <path d="M91 256H421M177 158V354M256 158V354M335 158V354" stroke="#D8D0FF" stroke-opacity=".075" stroke-width="2"/>
+    <path d="M87 277H163L205 235L239 317L286 190L325 277H425" stroke="url(#trace)" stroke-opacity=".68" stroke-width="34" stroke-linecap="round" stroke-linejoin="round" filter="url(#softGlow)"/>
+    <path d="M87 277H163L205 235L239 317L286 190L325 277H425" stroke="url(#trace)" stroke-width="23" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="87" cy="277" r="12" fill="#B8A5FF"/>
+    <circle cx="425" cy="277" r="12" fill="#FF91C2"/>
+    <circle cx="87" cy="277" r="4" fill="#FFF" fill-opacity=".92"/>
+    <circle cx="425" cy="277" r="4" fill="#FFF" fill-opacity=".92"/>
+    <path d="M173 417H339" stroke="#C9BFFF" stroke-opacity=".24" stroke-width="4" stroke-linecap="round"/>
+    <circle cx="256" cy="417" r="7" fill="#C7B7FF" fill-opacity=".88"/>
+  </g>
+  <rect x="24" y="24" width="464" height="464" rx="126" stroke="#E9E4FF" stroke-opacity=".18" stroke-width="2"/>
+</svg>

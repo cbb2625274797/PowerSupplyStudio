@@ -16,6 +16,7 @@ const api: PssApi = {
   getTriggerConfig: () => ipcRenderer.invoke(IPC_CHANNELS.getTriggerConfig),
   getTriggerStatus: () => ipcRenderer.invoke(IPC_CHANNELS.getTriggerStatus),
   getTriggerCaptures: () => ipcRenderer.invoke(IPC_CHANNELS.getTriggerCaptures),
+  restartHost: () => ipcRenderer.invoke(IPC_CHANNELS.restartHost),
   setOutput: (enabled) => invokeAction({ type: 'set-output', enabled }),
   emergencyStop: () => invokeAction({ type: 'emergency-stop' }),
   setSetpoint: (setpoint) => invokeAction({ type: 'set-setpoint', setpoint }),

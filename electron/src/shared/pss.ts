@@ -14,6 +14,9 @@ export interface Telemetry {
   powerW: number | null;
   temperatureC: number | null;
   sampledAt: number | null;
+  energyWh?: number | null;
+  capacityAh?: number | null;
+  outputOn?: boolean | null;
 }
 
 export interface TelemetrySample extends Telemetry {
@@ -240,6 +243,7 @@ export interface PssApi {
   getTriggerConfig(): Promise<TriggerConfig | null>;
   getTriggerStatus(): Promise<TriggerStatus>;
   getTriggerCaptures(): Promise<TriggerCapture[]>;
+  restartHost(): Promise<void>;
   setOutput(enabled: boolean): Promise<ActionResult>;
   emergencyStop(): Promise<ActionResult>;
   setSetpoint(setpoint: OutputSetpoint): Promise<ActionResult>;
@@ -272,6 +276,7 @@ export const IPC_CHANNELS = {
   getTriggerConfig: 'pss:get-trigger-config',
   getTriggerStatus: 'pss:get-trigger-status',
   getTriggerCaptures: 'pss:get-trigger-captures',
+  restartHost: 'pss:restart-host',
   action: 'pss:action',
 } as const;
 

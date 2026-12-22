@@ -118,6 +118,9 @@ function mapTelemetry(value: unknown): Telemetry | null {
     powerW: typeof sample.power === 'number' ? sample.power : null,
     temperatureC: typeof sample.temperature === 'number' ? sample.temperature : null,
     sampledAt: timestamp(sample.timestamp),
+    energyWh: typeof sample.energyWh === 'number' && Number.isFinite(sample.energyWh) ? sample.energyWh : null,
+    capacityAh: typeof sample.capacityAh === 'number' && Number.isFinite(sample.capacityAh) ? sample.capacityAh : null,
+    outputOn: typeof sample.outputOn === 'boolean' ? sample.outputOn : null,
   };
 }
 
@@ -340,6 +343,10 @@ class HostController {
   private bridge: HostBridge | null;
   private statusDetail = '宿主桥接尚未配置。';
   private processExited = false;
+  private shuttingDown = false;
+  private restartTimer: ReturnType<typeof setTimeout> | null = null;
+  private autoRestartAttempts = 0;
+  private restartInProgress: Promise<void> | null = null;
 
   constructor(bridge: HostBridge | null, private readonly bootstrapRequested: boolean) {
     this.bridge = bridge;
@@ -352,7 +359,8 @@ class HostController {
   }
 
   start(): void {
-    if (!this.bootstrapRequested) return;
+    if (!this.bootstrapRequested || this.shuttingDown || this.child) return;
+    this.clearRestartTimer();
     const executable = resolveBackendExecutable();
     if (!executable) {
       this.processExited = true;
@@ -363,15 +371,23 @@ class HostController {
     this.processExited = false;
     const backendArguments = ['--electron-host'];
     if (process.argv.includes('--no-hardware')) backendArguments.push('--no-hardware');
-    const child = spawn(executable, backendArguments, {
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(executable, backendArguments, {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+    } catch {
+      this.processExited = true;
+      this.statusDetail = '宿主进程启动失败。';
+      return;
+    }
     this.child = child;
     this.statusDetail = '宿主进程正在启动，等待初始化信息。';
 
     let stdoutBuffer = '';
     child.stdout?.on('data', (chunk: Buffer) => {
+      if (this.child !== child) return;
       stdoutBuffer += chunk.toString('utf8');
       const lines = stdoutBuffer.split(/\r?\n/);
       stdoutBuffer = lines.pop() ?? '';
@@ -380,23 +396,61 @@ class HostController {
     // Drain stderr without forwarding it to renderer or logs.
     child.stderr?.on('data', () => undefined);
     child.once('spawn', () => {
+      if (this.child !== child) return;
       this.statusDetail = '宿主进程已启动，等待初始化信息。';
     });
     child.once('error', () => {
-      this.bootstrap = null;
-      this.bridge = null;
-      this.processExited = true;
-      this.child = null;
-      this.statusDetail = '宿主进程启动失败或意外退出。';
+      if (this.child !== child) return;
+      this.handleUnexpectedExit(child, '宿主进程启动失败或意外退出。');
     });
     child.once('exit', () => {
+      if (this.child !== child) return;
       if (stdoutBuffer) this.consumeBootstrapLine(stdoutBuffer);
-      this.bootstrap = null;
-      this.bridge = null;
-      this.processExited = true;
-      this.child = null;
-      this.statusDetail = '宿主进程已退出；请重启应用以重新连接。';
+      this.handleUnexpectedExit(child, '宿主进程已退出，正在自动重启…');
     });
+  }
+
+  private handleUnexpectedExit(child: ReturnType<typeof spawn>, detail: string): void {
+    if (this.child !== child) return;
+    this.child = null;
+    this.bootstrap = null;
+    this.bridge = null;
+    if (this.shuttingDown) {
+      this.processExited = true;
+      this.statusDetail = detail;
+      return;
+    }
+    this.statusDetail = detail;
+    if (!this.bootstrapRequested) {
+      this.processExited = true;
+      return;
+    }
+    if (this.autoRestartAttempts >= 3) {
+      this.processExited = true;
+      this.statusDetail = '宿主进程多次退出；请点击“重新启动宿主”。';
+      return;
+    }
+    // Report bootstrap-requested while waiting so the renderer keeps polling and recovers automatically.
+    this.processExited = false;
+    this.scheduleAutoRestart();
+  }
+
+  private scheduleAutoRestart(): void {
+    if (this.shuttingDown || this.restartTimer) return;
+    this.autoRestartAttempts += 1;
+    const delay = this.autoRestartAttempts === 1 ? 700 : this.autoRestartAttempts === 2 ? 1500 : 3000;
+    this.statusDetail = `宿主进程已退出，正在自动重启（第 ${this.autoRestartAttempts} 次）…`;
+    this.restartTimer = setTimeout(() => {
+      this.restartTimer = null;
+      if (!this.shuttingDown) this.start();
+    }, delay);
+  }
+
+  private clearRestartTimer(): void {
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer);
+      this.restartTimer = null;
+    }
   }
 
   private consumeBootstrapLine(line: string): void {
@@ -412,17 +466,16 @@ class HostController {
         || endpoint.pathname !== '/' || endpoint.search !== '' || endpoint.hash !== '' || endpoint.username !== '' || endpoint.password !== '') return;
       this.bootstrap = { endpoint: endpoint.toString(), token: record.token };
       this.bridge = new HttpHostBridge(this.bootstrap);
+      this.autoRestartAttempts = 0;
+      this.processExited = false;
       this.statusDetail = '本地宿主桥接已就绪。';
     } catch {
       // Ignore malformed or incomplete bootstrap lines without exposing their content.
     }
   }
 
-  async shutdown(): Promise<void> {
-    const child = this.child;
-    if (!child) return;
-    this.statusDetail = '正在请求宿主进程正常关闭。';
-
+  private async stopChild(child: ReturnType<typeof spawn>, timeoutMs = 15000): Promise<void> {
+    if (!child || child.exitCode !== null) return;
     await new Promise<void>((resolve) => {
       let settled = false;
       const finish = () => {
@@ -432,23 +485,58 @@ class HostController {
         resolve();
       };
       const forceCloseTimer = globalThis.setTimeout(() => {
-        child.kill();
+        try { child.kill(); } catch { /* already gone */ }
         finish();
-      }, 15000);
+      }, timeoutMs);
       child.once('exit', finish);
       child.once('error', finish);
       try {
         child.stdin?.write('\n');
         child.stdin?.end();
       } catch {
-        child.kill();
+        try { child.kill(); } catch { /* already gone */ }
         finish();
       }
     });
+  }
 
+  async restart(): Promise<void> {
+    if (!this.bootstrapRequested) throw new Error('当前启动方式未配置本地宿主程序。');
+    if (this.shuttingDown) throw new Error('应用正在退出，无法重新启动宿主。');
+    if (this.restartInProgress) return this.restartInProgress;
+    this.restartInProgress = (async () => {
+      this.clearRestartTimer();
+      this.autoRestartAttempts = 0;
+      const existing = this.child;
+      if (existing) {
+        this.child = null;
+        this.bootstrap = null;
+        this.bridge = null;
+        await this.stopChild(existing, 8000);
+      }
+      if (this.shuttingDown) return;
+      this.processExited = false;
+      this.statusDetail = '正在重新启动宿主进程…';
+      this.start();
+    })().finally(() => {
+      this.restartInProgress = null;
+    });
+    return this.restartInProgress;
+  }
+
+  async shutdown(): Promise<void> {
+    this.shuttingDown = true;
+    this.clearRestartTimer();
+    const child = this.child;
     this.child = null;
     this.bootstrap = null;
     this.bridge = null;
+    if (!child) {
+      this.processExited = true;
+      return;
+    }
+    this.statusDetail = '正在请求宿主进程正常关闭。';
+    await this.stopChild(child, 15000);
     this.processExited = true;
   }
 
@@ -655,6 +743,7 @@ function registerIpcHandlers(): void {
   on(IPC_CHANNELS.getTriggerConfig, () => hostController.getTriggerConfig());
   on(IPC_CHANNELS.getTriggerStatus, () => hostController.getTriggerStatus());
   on(IPC_CHANNELS.getTriggerCaptures, () => hostController.getTriggerCaptures());
+  on(IPC_CHANNELS.restartHost, () => hostController.restart());
   on(IPC_CHANNELS.action, (action: unknown) => hostController.action(validateHostAction(action)));
 }
 
@@ -713,6 +802,7 @@ function createWindow(): BrowserWindow {
     minWidth: 1120,
     minHeight: 720,
     title: 'Power Supply Studio',
+    icon: path.join(__dirname, '../../build/icon.ico'),
     backgroundColor: '#0b0b0f',
     autoHideMenuBar: true,
     show: false,
@@ -778,5 +868,6 @@ app.on('will-quit', () => {
   ipcMain.removeHandler(IPC_CHANNELS.getTriggerConfig);
   ipcMain.removeHandler(IPC_CHANNELS.getTriggerStatus);
   ipcMain.removeHandler(IPC_CHANNELS.getTriggerCaptures);
+  ipcMain.removeHandler(IPC_CHANNELS.restartHost);
   ipcMain.removeHandler(IPC_CHANNELS.action);
 });

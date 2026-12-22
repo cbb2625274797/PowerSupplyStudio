@@ -18,15 +18,22 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
     private const int MaximumFrames = 2_000;
     private const int MaximumLogs = 1_000;
     private const int MaximumAutomationEvents = 500;
+    private static readonly TimeSpan DefaultScanAutoStopTimeout = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan DefaultScanStopConfirmationTimeout = TimeSpan.FromSeconds(3);
 
     private IBleDiscoveryService _discovery;
     private readonly Func<IBleDiscoveryService> _discoveryFactory;
+    private readonly TimeSpan _scanAutoStopTimeout;
+    private readonly TimeSpan _scanStopConfirmationTimeout;
+    private int _scanGeneration;
+    private bool _scanAutoStopPending;
     private readonly SettingsStore _settingsStore;
     private readonly Func<CancellationToken, Task<SettingsLoadResult>> _loadSettingsAsync;
     private int _settingsApplied;
     private int _settingsSaveRequested;
     private readonly AutomationEngine _automation;
     private readonly SemaphoreSlim _sessionGate = new(1, 1);
+    private readonly SemaphoreSlim _recordingGate = new(1, 1);
     private readonly object _sampleRateGate = new();
     private readonly Queue<DateTimeOffset> _sampleArrivals = new();
     private readonly object _initializeGate = new();
@@ -95,10 +102,15 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
     // before initialization, so a test cannot touch real settings or a BLE watcher.
     internal MainViewModel(SettingsStore settingsStore, Func<IBleDiscoveryService> discoveryFactory,
         Func<TelemetryCapture, CancellationToken, Task<string>>? saveCaptureAsync = null,
-        Func<CancellationToken, Task<SettingsLoadResult>>? loadSettingsAsync = null)
+        Func<CancellationToken, Task<SettingsLoadResult>>? loadSettingsAsync = null,
+        TimeSpan? scanAutoStopTimeout = null, TimeSpan? scanStopConfirmationTimeout = null)
     {
         _settingsStore = settingsStore ?? throw new ArgumentNullException(nameof(settingsStore));
         _loadSettingsAsync = loadSettingsAsync ?? _settingsStore.LoadAsync;
+        _scanAutoStopTimeout = scanAutoStopTimeout ?? DefaultScanAutoStopTimeout;
+        _scanStopConfirmationTimeout = scanStopConfirmationTimeout ?? DefaultScanStopConfirmationTimeout;
+        if (_scanAutoStopTimeout < TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(scanAutoStopTimeout));
+        if (_scanStopConfirmationTimeout <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(scanStopConfirmationTimeout));
         _captureStore = new TelemetryCaptureStore(System.IO.Path.Combine(_settingsStore.DirectoryPath, "captures"));
         _saveCaptureAsync = saveCaptureAsync ?? _captureStore.SaveAsync;
         _discoveryFactory = discoveryFactory ?? throw new ArgumentNullException(nameof(discoveryFactory));
@@ -121,7 +133,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
         _automation.Event += OnAutomationEvent;
 
         StartScanCommand = CreateAsyncCommand(StartScanAsync, () => !IsBusy && !IsScanning);
-        StopScanCommand = new RelayCommand(StopScan, () => IsScanning);
+        StopScanCommand = CreateAsyncCommand(StopScanAsync, () => IsScanning);
         ConnectCommand = CreateAsyncCommand(ConnectAsync, parameter => !IsBusy && (parameter is BleDeviceItem || SelectedDevice is not null));
         DisconnectCommand = CreateAsyncCommand(DisconnectAsync, () => !IsBusy && (_session is not null || IsConnected));
         StartSimulationCommand = CreateAsyncCommand(StartSimulationAsync, () => !IsBusy);
@@ -458,6 +470,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
     {
         EnsureNotDisposed();
         CancelAutomaticConnection();
+        CancelScanAutoStop();
         try
         {
             await UiDispatcher.InvokeAsync(() =>
@@ -476,10 +489,12 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
                 // failures through Stopped; keep the stop command available while starting.
                 var scanStatus = _discovery.Status;
                 IsScanning = scanStatus is Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Started
-                    or Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Created;
+                    or Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Created
+                    or Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Stopping;
                 _autoConnectPending = IsScanning && CanAutoConnect;
+                if (IsScanning) ScheduleScanAutoStop();
                 StatusText = !IsScanning ? $"扫描未启动：{scanStatus}"
-                    : _autoConnectPending ? "正在扫描 · 发现唯一 DP200 后自动连接并采集" : "正在扫描 BLE 设备";
+                    : _autoConnectPending ? "正在扫描 · 发现唯一 DP200 后自动连接并采集（超时自动停止）" : "正在扫描 BLE 设备（超时自动停止）";
                 ConnectionStateText = IsConnected ? ConnectionStateText : "未连接";
                 AddLog(IsScanning ? "INFO" : "ERROR", StatusText);
             });
@@ -500,6 +515,66 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
         return service;
     }
 
+    private void ScheduleScanAutoStop()
+    {
+        var generation = Interlocked.Increment(ref _scanGeneration);
+        _scanAutoStopPending = false;
+        _ = StopScanAfterTimeoutAsync(generation);
+    }
+
+    private async Task StopScanAfterTimeoutAsync(int generation)
+    {
+        var warningLogged = false;
+        try
+        {
+            await Task.Delay(_scanAutoStopTimeout, _lifetime.Token).ConfigureAwait(false);
+            while (Volatile.Read(ref _disposed) == 0
+                && generation == Volatile.Read(ref _scanGeneration)
+                && IsScanning)
+            {
+                try
+                {
+                    await UiDispatcher.InvokeAsync(async () =>
+                    {
+                        await _apiUiOperationScheduler.ExecuteAsync(async () =>
+                        {
+                            if (Volatile.Read(ref _disposed) != 0
+                                || generation != Volatile.Read(ref _scanGeneration)
+                                || !IsScanning)
+                                return;
+
+                            var source = _discovery;
+                            _scanAutoStopPending = true;
+                            if (!await StopScanAndWaitAsync(_lifetime.Token, automatic: true, expectedSource: source)
+                                && !warningLogged)
+                            {
+                                AddLog("WARN", "BLE 扫描自动停止尚未确认，将继续守护并重试停止。");
+                                warningLogged = true;
+                            }
+                        }, _lifetime.Token);
+                    }).ConfigureAwait(false);
+                }
+                catch (OperationBusyException)
+                {
+                    // A UI/API operation owns the shared lease; retry after it completes.
+                }
+
+                if (Volatile.Read(ref _disposed) != 0
+                    || generation != Volatile.Read(ref _scanGeneration)
+                    || !IsScanning)
+                    return;
+
+                await Task.Delay(TimeSpan.FromMilliseconds(250), _lifetime.Token).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
+        catch (Exception exception)
+        {
+            try { await UiDispatcher.InvokeAsync(() => AddLog("ERROR", $"BLE 扫描自动停止失败：{exception.Message}")).ConfigureAwait(false); }
+            catch (Exception) { }
+        }
+    }
+
     private void ReplaceDiscoveryService()
     {
         var oldService = _discovery;
@@ -508,29 +583,108 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
         _discovery = CreateDiscoveryService();
     }
 
-    private void StopScan() => TryStopScan();
+    private async Task StopScanAsync(object? _)
+    {
+        await StopScanAndWaitAsync(_lifetime.Token);
+    }
 
-    private bool TryStopScan()
+    private void CancelScanAutoStop()
+    {
+        Interlocked.Increment(ref _scanGeneration);
+        _scanAutoStopPending = false;
+    }
+
+    private async Task<bool> StopScanAndWaitAsync(CancellationToken token, bool automatic = false,
+        IBleDiscoveryService? expectedSource = null)
     {
         CancelAutomaticConnection();
+        var source = expectedSource ?? _discovery;
+        if (!ReferenceEquals(source, _discovery)) return false;
+        var stopped = new TaskCompletionSource<Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        void OnStatusChanged(Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus status)
+        {
+            if (status is Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Stopped
+                or Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Aborted)
+                stopped.TrySetResult(status);
+        }
+        static bool IsActiveStatus(Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus status) =>
+            status is Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Created
+                or Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Started
+                or Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Stopping;
+
+        source.StatusChanged += OnStatusChanged;
         try
         {
-            _discovery.Stop();
-            IsScanning = _discovery.Status is Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Started
-                or Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Stopping;
-            if (IsScanning)
+            var status = source.Status;
+            OnStatusChanged(status);
+            if (status == Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Created && !IsScanning)
+                return true;
+            var createdDeadline = DateTimeOffset.UtcNow + _scanStopConfirmationTimeout;
+            while (status == Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Created
+                && DateTimeOffset.UtcNow < createdDeadline)
             {
-                AddLog("WARN", "BLE 扫描停止尚未确认。");
-                return false;
+                await Task.Delay(TimeSpan.FromMilliseconds(25), token);
+                if (!ReferenceEquals(source, _discovery)) return false;
+                status = source.Status;
             }
-            if (_session is null) StatusText = "未连接";
-            AddLog("INFO", "BLE 扫描已停止。");
-            return true;
+
+            if (status == Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Started)
+                source.Stop();
+            status = source.Status;
+            if (status is Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Started
+                or Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Stopping)
+            {
+                status = await stopped.Task.WaitAsync(_scanStopConfirmationTimeout, token);
+                if (!ReferenceEquals(source, _discovery)) return false;
+            }
+
+            if (!ReferenceEquals(source, _discovery)) return false;
+            if (status is Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Stopped
+                or Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Aborted)
+            {
+                IsScanning = false;
+                if (_session is null)
+                {
+                    StatusText = status == Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Aborted
+                        ? "BLE 扫描已中止"
+                        : automatic ? "BLE 扫描已自动停止" : "未连接";
+                }
+                _scanAutoStopPending = false;
+                AddLog("INFO", status == Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Aborted
+                    ? "BLE 扫描已结束（watcher aborted）。"
+                    : automatic ? "BLE 扫描已按时限自动停止。" : "BLE 扫描已停止。");
+                return true;
+            }
+
+            IsScanning = IsActiveStatus(status);
+            _scanAutoStopPending = false;
+            if (!automatic) AddLog("WARN", "BLE 扫描停止尚未确认。");
+            return false;
+        }
+        catch (TimeoutException)
+        {
+            if (!ReferenceEquals(source, _discovery)) return false;
+            IsScanning = IsActiveStatus(source.Status);
+            _scanAutoStopPending = false;
+            if (!automatic) AddLog("WARN", "BLE 扫描停止尚未确认。");
+            return false;
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception exception)
         {
-            AddLog("ERROR", $"停止 BLE 扫描失败：{exception.Message}");
+            if (!ReferenceEquals(source, _discovery)) return false;
+            IsScanning = IsActiveStatus(source.Status);
+            _scanAutoStopPending = false;
+            if (!automatic) AddLog("ERROR", $"停止 BLE 扫描失败：{exception.Message}");
             return false;
+        }
+        finally
+        {
+            source.StatusChanged -= OnStatusChanged;
         }
     }
 
@@ -547,7 +701,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
         {
             try
             {
-                await ConnectCoreAsync(selected, parameter is "MonitorDp200", _lifetime.Token, requireScanStopped: false);
+                await ConnectCoreAsync(selected, parameter is "MonitorDp200", _lifetime.Token);
             }
             catch
             {
@@ -556,24 +710,20 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
         });
     }
 
-    private async Task ConnectCoreAsync(BleDeviceItem selected, bool monitorDp200, CancellationToken cancellationToken,
-        bool requireScanStopped)
+    private async Task ConnectCoreAsync(BleDeviceItem selected, bool monitorDp200, CancellationToken cancellationToken)
     {
+        if (IsRecording)
+            throw ApiRequestException.Conflict("recording_active", "Stop the active recording before replacing the telemetry session.");
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime.Token);
         var token = linked.Token;
         await _sessionGate.WaitAsync(token);
         try
         {
+            if (IsRecording)
+                throw ApiRequestException.Conflict("recording_active", "Stop the active recording before replacing the telemetry session.");
             await _automation.StopAsync();
-            if (requireScanStopped)
-            {
-                if (!TryStopScan())
-                    throw ApiRequestException.Conflict("operation_unconfirmed", "BLE scan could not be stopped before connecting.");
-            }
-            else
-            {
-                StopScan();
-            }
+            if (!await StopScanAndWaitAsync(token))
+                throw ApiRequestException.Conflict("operation_unconfirmed", "BLE scan could not be confirmed stopped before connecting.");
 
             await StopPlayerCoreAsync(clearSource: true);
             await RemoveCurrentSessionAsync();
@@ -600,6 +750,10 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
                 await UiDispatcher.InvokeAsync(() => UpdateSessionState(session));
             }
         }
+        catch (ApiRequestException exception) when (exception.Code == "recording_active")
+        {
+            throw;
+        }
         catch (Exception exception)
         {
             await RemoveCurrentSessionAsync();
@@ -624,13 +778,17 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
 
     private async Task DisconnectCoreAsync(IDeviceSession? expectedSession, CancellationToken cancellationToken)
     {
-        TriggerEngine.Disarm("用户主动断开设备");
-        await _automation.StopAsync();
+        if (IsRecording)
+            throw ApiRequestException.Conflict("recording_active", "Stop the active recording before disconnecting the device.");
         await _sessionGate.WaitAsync(cancellationToken);
         try
         {
+            if (IsRecording)
+                throw ApiRequestException.Conflict("recording_active", "Stop the active recording before disconnecting the device.");
             if (expectedSession is not null && !ReferenceEquals(_session, expectedSession))
                 throw ApiRequestException.Conflict("stale_session", "Session changed before disconnect could begin.");
+            TriggerEngine.Disarm("用户主动断开设备");
+            await _automation.StopAsync();
             await RemoveCurrentSessionAsync();
             await UiDispatcher.InvokeAsync(() =>
             {
@@ -652,10 +810,12 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
         var requestedLimits = new ProtectionLimits(Limits.Ovp, Limits.Ocp, Limits.Opp);
         await RunBusyAsync(async () =>
         {
-            await _automation.StopAsync();
             await _sessionGate.WaitAsync();
             try
             {
+                if (IsRecording)
+                    throw ApiRequestException.Conflict("recording_active", "Stop the active recording before replacing the telemetry session.");
+                await _automation.StopAsync();
                 await StopPlayerCoreAsync(clearSource: true);
                 await RemoveCurrentSessionAsync();
                 var session = new SimulatedSession();
@@ -669,6 +829,10 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
                     UpdateSessionState(session);
                     AddLog("INFO", "已启动内置仿真会话；数值明确标记为仿真数据。");
                 });
+            }
+            catch (ApiRequestException exception) when (exception.Code == "recording_active")
+            {
+                throw;
             }
             catch (Exception exception)
             {
@@ -1054,6 +1218,11 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
 
     private async Task StartRecordingAsync(object? parameter)
     {
+        if (IsReplaying || IsScanning)
+        {
+            AddLog("WARN", "回放或 BLE 扫描进行中，无法开始录制。先停止当前状态。");
+            return;
+        }
         if (TelemetrySource is null)
         {
             AddLog("WARN", "当前没有实时遥测或回放源，无法开始录制。");
@@ -1064,18 +1233,8 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
         recorder.Error += message => AddLog("ERROR", $"遥测录制失败：{message}");
         try
         {
-            var result = await recorder.StartAsync(parameter as string, _lifetime.Token);
-            if (Volatile.Read(ref _disposed) != 0)
-            {
-                await recorder.DisposeAsync();
-                return;
-            }
-
-            Volatile.Write(ref _recorder, recorder);
-            RecordingPath = result;
-            IsRecording = true;
+            var result = await StartRecordingCoreAsync(recorder, parameter as string, _lifetime.Token);
             AddLog("INFO", $"开始录制遥测：{result}");
-            _ = MonitorRecorderAsync(recorder);
         }
         catch (Exception exception)
         {
@@ -1125,47 +1284,62 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
 
     private async Task StopRecordingAsync(object? _)
     {
-        var recorder = Volatile.Read(ref _recorder);
-        if (recorder is null)
-        {
-            await UiDispatcher.InvokeAsync(() => IsRecording = false);
-            return;
-        }
-
+        await _recordingGate.WaitAsync();
         try
         {
-            await recorder.StopAsync();
-            if (recorder.DroppedSamples > 0)
+            var recorder = Volatile.Read(ref _recorder);
+            if (recorder is null)
             {
-                AddLog("WARN", $"录制队列满时丢弃了 {recorder.DroppedSamples} 个较旧样本。");
+                await UiDispatcher.InvokeAsync(() => IsRecording = false);
+                return;
             }
 
-            AddLog("INFO", "遥测录制已完成并刷新到磁盘。");
-        }
-        catch (Exception exception)
-        {
-            AddLog("ERROR", $"停止录制时写盘失败：{exception.Message}");
-        }
-        finally
-        {
-            await UiDispatcher.InvokeAsync(() =>
-            {
-                Volatile.Write(ref _recorder, null);
-                IsRecording = false;
-            });
             try
             {
-                await recorder.DisposeAsync();
+                await recorder.StopAsync();
+                if (recorder.DroppedSamples > 0)
+                {
+                    AddLog("WARN", $"录制队列满时丢弃了 {recorder.DroppedSamples} 个较旧样本。");
+                }
+
+                AddLog("INFO", "遥测录制已完成并刷新到磁盘。");
             }
             catch (Exception exception)
             {
-                AddLog("WARN", $"释放 CSV 录制器失败：{exception.Message}");
+                AddLog("ERROR", $"停止录制时写盘失败：{exception.Message}");
             }
+            finally
+            {
+                await UiDispatcher.InvokeAsync(() =>
+                {
+                    Volatile.Write(ref _recorder, null);
+                    RecordingPath = null;
+                    IsRecording = false;
+                });
+                try
+                {
+                    await recorder.DisposeAsync();
+                }
+                catch (Exception exception)
+                {
+                    AddLog("WARN", $"释放 CSV 录制器失败：{exception.Message}");
+                }
+            }
+        }
+        finally
+        {
+            _recordingGate.Release();
         }
     }
 
     private async Task LoadCsvAsync(object? parameter)
     {
+        if (IsRecording)
+        {
+            AddLog("WARN", "当前正在录制，无法切换到 CSV 回放。请先停止录制。");
+            return;
+        }
+
         _autoConnectPending = false;
         var path = parameter as string;
         if (string.IsNullOrWhiteSpace(path))
@@ -1185,49 +1359,88 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
             path = dialog.FileName;
         }
 
+        CsvTelemetryPlayer? player = null;
+        var installed = false;
         try
         {
-            await StopPlayerCoreAsync(clearSource: true);
-            var player = await CsvTelemetryPlayer.LoadAsync(path, _lifetime.Token);
+            player = await CsvTelemetryPlayer.LoadAsync(path, _lifetime.Token);
             _lifetime.Token.ThrowIfCancellationRequested();
             if (Volatile.Read(ref _disposed) != 0)
-            {
-                await player.DisposeAsync();
                 return;
-            }
 
-            player.Error += message => AddLog("ERROR", $"回放失败：{message}");
-            if (player.SkippedRows > 0)
+            await _sessionGate.WaitAsync(_lifetime.Token);
+            try
             {
-                AddLog("WARN", $"CSV 有 {player.SkippedRows} 行格式无效，已跳过。");
-            }
+                _lifetime.Token.ThrowIfCancellationRequested();
+                if (_sending || _automation.IsRunning)
+                {
+                    AddLog("WARN", "请等待输出操作或自动化结束再回放。");
+                    return;
+                }
+                if (IsRecording)
+                {
+                    AddLog("WARN", "加载期间开始了遥测录制；未切换到 CSV 回放。");
+                    return;
+                }
 
-            if (_sending || _automation.IsRunning)
-            {
-                await player.DisposeAsync();
-                AddLog("WARN", "请等待输出操作或自动化结束再回放。");
-                return;
+                TriggerEngine.Disarm("切换到 CSV 回放");
+                await StopPlayerCoreAsync(clearSource: true);
+                if (IsRecording)
+                {
+                    AddLog("WARN", "当前正在录制，未切换到 CSV 回放。");
+                    return;
+                }
+
+                player.Error += message => AddLog("ERROR", $"回放失败：{message}");
+                if (player.SkippedRows > 0)
+                    AddLog("WARN", $"CSV 有 {player.SkippedRows} 行格式无效，已跳过。");
+                _player = player;
+                SetTelemetrySource(player, clearRing: true);
+                IsReplaying = true;
+                SyncOutputPanel(true);
+                ReplayFileName = player.FileName;
+                player.Start();
+                AddLog("INFO", $"开始回放 {player.FileName}（{player.SampleCount} 个样本，原始时间间隔，1×）。");
+                _ = MonitorReplayAsync(player);
+                installed = true;
             }
-            TriggerEngine.Disarm("切换到 CSV 回放");
-            _player = player;
-            SetTelemetrySource(player, clearRing: true);
-            IsReplaying = true;
-            SyncOutputPanel(true);
-            ReplayFileName = player.FileName;
-            player.Start();
-            AddLog("INFO", $"开始回放 {player.FileName}（{player.SampleCount} 个样本，原始时间间隔，1×）。");
-            _ = MonitorReplayAsync(player);
+            finally
+            {
+                _sessionGate.Release();
+            }
         }
         catch (Exception exception)
         {
             AddLog("ERROR", $"加载 CSV 回放失败：{exception.Message}");
         }
+        finally
+        {
+            if (player is not null && !installed)
+            {
+                try
+                {
+                    await player.DisposeAsync();
+                }
+                catch (Exception exception)
+                {
+                    AddLog("WARN", $"释放未安装的 CSV 回放器失败：{exception.Message}");
+                }
+            }
+        }
     }
 
     private async Task StopReplayAsync(object? _)
     {
-        await StopPlayerCoreAsync(clearSource: true);
-        AddLog("INFO", "CSV 回放已停止。");
+        await _sessionGate.WaitAsync(_lifetime.Token);
+        try
+        {
+            await StopPlayerCoreAsync(clearSource: true);
+            AddLog("INFO", "CSV 回放已停止。");
+        }
+        finally
+        {
+            _sessionGate.Release();
+        }
     }
 
     private async Task MonitorReplayAsync(CsvTelemetryPlayer player)
@@ -1245,21 +1458,37 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
             AddLog("ERROR", $"CSV 回放异常：{exception.Message}");
         }
 
-        await UiDispatcher.InvokeAsync(async () =>
+        try
         {
-            if (!ReferenceEquals(_player, player))
-            {
-                return;
-            }
+            await _sessionGate.WaitAsync(_lifetime.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
 
-            _player = null;
-            IsReplaying = false;
-            ReplayFileName = null;
-            await player.DisposeAsync();
-            SetTelemetrySource(_session is { IsConnected: true, HasTelemetry: true } ? _session : null, clearRing: true);
-            RefreshSessionTelemetryState();
-            AddLog("INFO", "CSV 回放已结束。");
-        });
+        try
+        {
+            await UiDispatcher.InvokeAsync(async () =>
+            {
+                if (!ReferenceEquals(_player, player))
+                {
+                    return;
+                }
+
+                _player = null;
+                IsReplaying = false;
+                ReplayFileName = null;
+                await player.DisposeAsync();
+                SetTelemetrySource(_session is { IsConnected: true, HasTelemetry: true } ? _session : null, clearRing: true);
+                RefreshSessionTelemetryState();
+                AddLog("INFO", "CSV 回放已结束。");
+            });
+        }
+        finally
+        {
+            _sessionGate.Release();
+        }
     }
 
     private async Task StopPlayerCoreAsync(bool clearSource)
@@ -1510,6 +1739,12 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
                     AddLog("ERROR", "检测到设备断开，已回落到未连接状态。");
                 });
 
+                if (Volatile.Read(ref _recorder) is not null)
+                {
+                    await StopRecordingAsync(null);
+                    AddLog("WARN", "设备连接已断开，活动录制已自动停止并刷新到磁盘。");
+                }
+
                 await _automation.StopAsync();
                 await session.DisposeAsync();
             }
@@ -1596,13 +1831,18 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
         UiDispatcher.Post(() =>
         {
             if (!ReferenceEquals(source, _discovery) || !IsScanning || Volatile.Read(ref _disposed) != 0) return;
-            IsScanning = status == Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Started;
-            if (!IsScanning) _autoConnectPending = false;
-            if (!IsScanning && _session is null)
+            IsScanning = status is Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Started
+                or Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Created
+                or Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Stopping;
+            if (IsScanning) return;
+            var automaticStop = _scanAutoStopPending && status == Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Stopped;
+            CancelScanAutoStop();
+            _autoConnectPending = false;
+            if (_session is null)
             {
                 StatusText = status == Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Aborted
                     ? "BLE 扫描已中止"
-                    : "未连接";
+                    : automaticStop ? "BLE 扫描已自动停止" : "未连接";
             }
         });
     }
@@ -1943,7 +2183,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
         foreach (var command in new[]
         {
             ReadHardwareCommand, SaveHardwareCommand,
-            StartScanCommand, ConnectCommand, DisconnectCommand, StartSimulationCommand, SetOutputCommand,
+            StartScanCommand, StopScanCommand, ConnectCommand, DisconnectCommand, StartSimulationCommand, SetOutputCommand,
             ApplySetpointsCommand, ApplyLimitsCommand, ClearFaultCommand, EmergencyOffCommand, StartDp200Command, RefreshServicesCommand,
             ReadCharacteristicCommand, WriteCharacteristicCommand, ToggleSubscribeCommand, SendRawCommand,
             ApplyPresetCommand, SavePresetsCommand, StartRecordingCommand, StopRecordingCommand, LoadCsvCommand, StopReplayCommand
@@ -2136,6 +2376,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
         await SaveCurrentSettingsSafelyAsync(explicitSave: false).ConfigureAwait(false);
         _discovery.Dispose();
         _lifetime.Dispose();
+        _recordingGate.Dispose();
         _sessionGate.Dispose();
     }
 }

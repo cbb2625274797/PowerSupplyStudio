@@ -75,6 +75,18 @@ internal static partial class Program
         var files = await Send(http, "GET", "/api/v1/replay/files");
         Check(files.EnumerateArray().Any(item => item.GetProperty("fileName").GetString() == "offline-replay.csv"),
             "replay lists recording filenames without exposing directories");
+        await Send(http, "POST", "/api/v1/recording/start", new { expectedSessionId = id });
+        Check(vm.IsRecording, "live API recording starts before replay transition guard checks");
+        await Error(http, "POST", "/api/v1/ble/connect", new { address = "000000000001" },
+            409, "recording_active");
+        await Error(http, "POST", "/api/v1/replay/start", new { fileName = "offline-replay.csv" },
+            409, "recording_active");
+        await Error(http, "POST", "/api/v1/ble/disconnect", new { expectedSessionId = id },
+            409, "recording_active");
+        Check(vm.IsRecording && !vm.IsReplaying && ReferenceEquals(vm.TelemetrySource, vm.ApiSession),
+            "recording prevents BLE connect/disconnect and replay source replacement");
+        await Send(http, "POST", "/api/v1/recording/stop", new { expectedSessionId = id });
+        Check(!vm.IsRecording, "recording can be stopped normally after transition refusal");
         await Error(http, "POST", "/api/v1/replay/start", new { fileName = "../offline-replay.csv" }, 422, "invalid_request");
         await Error(http, "POST", "/api/v1/replay/start", new { fileName = "missing.csv" }, 409, "replay_not_found");
         await Send(http, "POST", "/api/v1/replay/start", new { fileName = "offline-replay.csv" });

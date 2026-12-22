@@ -9,6 +9,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWPF>true</UseWPF>
     <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationIcon>electron\build\icon.ico</ApplicationIcon>
   </PropertyGroup>
 
   <!-- Windows Runtime (BLE/GATT) projections come from the Windows 10 target
@@ -19,6 +20,7 @@
     <Using Remove="System.Windows.Forms" />
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <EmbeddedResource Include="Api/openapi.json" LogicalName="PowerSupplyStudio.Api.openapi.json" />
+    <Resource Include="electron\build\icon.ico" />
   </ItemGroup>
 
   <ItemGroup>

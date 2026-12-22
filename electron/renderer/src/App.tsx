@@ -1,20 +1,18 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import {
   Activity,
   AudioWaveform,
-  ChevronDown,
-  Command,
   Cpu,
-  Gauge,
   LayoutDashboard,
+  PanelLeftClose,
+  PanelLeftOpen,
   RefreshCw,
   Settings2,
   ShieldAlert,
-  Sparkles,
   Workflow,
   Zap,
 } from 'lucide-react';
-import type { AppState, ActionResult, OutputSetpoint, Telemetry, TelemetryBatch, TelemetrySample } from '@shared/pss';
+import type { AppState, ActionResult, HostBridgeStatus, OutputSetpoint, Telemetry, TelemetryBatch, TelemetrySample } from '@shared/pss';
 import { AutomationPage, DevicePage, ScopePage, SystemPage, TriggerPage } from './pages/InstrumentPages';
 import { Dashboard } from './pages/Dashboard';
 import type { HostSnapshot, PageContext, PageId, PreviewState } from './pageTypes';
@@ -33,6 +31,7 @@ const initialSnapshot: HostSnapshot = {
   state: null,
   latest: null,
   samples: [],
+  sampleEpoch: null,
   settings: null,
   automation: null,
   devices: [],
@@ -65,35 +64,61 @@ function previewTelemetry(clock: number, preview: PreviewState): Telemetry {
 
 function previewSamples(clock: number, preview: PreviewState): TelemetrySample[] {
   const now = Date.now();
-  return Array.from({ length: 72 }, (_, index) => {
-    const phase = (clock - (71 - index) * 0.72) * 0.105;
+  const count = 1200;
+  const stepMs = 500;
+  let capacityAh = 0;
+  let energyWh = 0;
+  let previousAt: number | null = null;
+  const list: TelemetrySample[] = [];
+  for (let index = 0; index < count; index += 1) {
+    const sampledAt = now - (count - 1 - index) * stepMs;
+    const phase = (clock - (count - 1 - index) * 0.72) * 0.105;
     const output = preview.outputEnabled;
     const voltageV = output ? preview.setpoint.voltageV + Math.sin(phase) * 0.035 : 0;
     const currentA = output ? preview.setpoint.currentLimitA * (0.48 + Math.sin(phase * 1.27) * 0.035) : 0;
-    return {
+    const powerW = voltageV * currentA;
+    if (previousAt !== null) {
+      const hours = (sampledAt - previousAt) / 3_600_000;
+      capacityAh += currentA * hours;
+      energyWh += powerW * hours;
+    }
+    previousAt = sampledAt;
+    list.push({
       sequence: index,
       voltageV,
       currentA,
-      powerW: voltageV * currentA,
+      powerW,
       temperatureC: 28.6 + Math.sin(phase * 0.24) * 0.22,
-      sampledAt: now - (71 - index) * 500,
-    };
-  });
+      sampledAt,
+      energyWh,
+      capacityAh,
+      outputOn: output,
+    });
+  }
+  return list;
 }
 
-function mergeTelemetryBatch(current: TelemetrySample[], batch: TelemetryBatch, epochRef: { current: string | null }): TelemetrySample[] {
-  const previousEpoch = epochRef.current;
+const MAX_RETAINED_SAMPLES = 36000;
+
+function mergeTelemetryBatch(current: TelemetrySample[], batch: TelemetryBatch, previousEpoch: string | null): { samples: TelemetrySample[]; epoch: string } {
   const lastSequence = current.length ? current[current.length - 1].sequence : null;
   const firstNewSequence = batch.samples.find((sample) => lastSequence === null || sample.sequence > lastSequence)?.sequence ?? null;
   const reset = previousEpoch === null
     || previousEpoch !== batch.epoch
     || batch.lostSamples > 0
     || (lastSequence !== null && firstNewSequence !== null && firstNewSequence > lastSequence + 1);
-  epochRef.current = batch.epoch;
-  if (reset) return batch.samples.slice(-12000);
-  if (batch.samples.length === 0) return current;
+  if (reset) return { samples: batch.samples.slice(-MAX_RETAINED_SAMPLES), epoch: batch.epoch };
+  if (batch.samples.length === 0) return { samples: current, epoch: batch.epoch };
   const appended = batch.samples.filter((sample) => lastSequence === null || sample.sequence > lastSequence);
-  return [...current, ...appended].slice(-12000);
+  if (appended.length === 0) return { samples: current, epoch: batch.epoch };
+  const total = current.length + appended.length;
+  if (total <= MAX_RETAINED_SAMPLES) return { samples: current.concat(appended), epoch: batch.epoch };
+  const keepFromCurrent = Math.max(0, MAX_RETAINED_SAMPLES - appended.length);
+  const start = current.length - keepFromCurrent;
+  const next = new Array<TelemetrySample>(MAX_RETAINED_SAMPLES);
+  for (let index = 0; index < keepFromCurrent; index += 1) next[index] = current[start + index];
+  for (let index = 0; index < appended.length; index += 1) next[keepFromCurrent + index] = appended[index];
+  return { samples: next, epoch: batch.epoch };
 }
 
 async function readTelemetryHistory(maxSamples: number): Promise<TelemetryBatch> {
@@ -123,6 +148,9 @@ async function readTelemetryHistory(maxSamples: number): Promise<TelemetryBatch>
 
 export function App() {
   const [activePage, setActivePage] = useState<PageId>('dashboard');
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try { return window.localStorage.getItem('pss.sidebar.collapsed') === '1'; } catch { return false; }
+  });
   const [snapshot, setSnapshot] = useState<HostSnapshot>(initialSnapshot);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -137,9 +165,41 @@ export function App() {
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimer = useRef<number | null>(null);
-  const telemetryEpoch = useRef<string | null>(null);
+  const cursorGlowRef = useRef<HTMLDivElement>(null);
   const requestInFlight = useRef<symbol | null>(null);
-  const hostOffline = useRef(false);
+
+  // Subtle ambient cursor glow. Direct DOM updates avoid React renders on pointer move.
+  useEffect(() => {
+    const media = window.matchMedia('(prefers-reduced-motion: reduce)');
+    if (media.matches) return undefined;
+    let active = true;
+    let frame = 0;
+    let pointerX = 0;
+    let pointerY = 0;
+    const glow = cursorGlowRef.current;
+    const onPointerMove = (event: PointerEvent) => {
+      pointerX = event.clientX;
+      pointerY = event.clientY;
+      if (frame !== 0) return;
+      frame = window.requestAnimationFrame(() => {
+        frame = 0;
+        if (!active || !glow) return;
+        glow.style.transform = `translate3d(${pointerX}px, ${pointerY}px, 0)`;
+        glow.style.opacity = '1';
+      });
+    };
+    const onPointerLeave = () => {
+      if (glow) glow.style.opacity = '0';
+    };
+    window.addEventListener('pointermove', onPointerMove, { passive: true });
+    document.addEventListener('pointerleave', onPointerLeave);
+    return () => {
+      active = false;
+      if (frame !== 0) window.cancelAnimationFrame(frame);
+      window.removeEventListener('pointermove', onPointerMove);
+      document.removeEventListener('pointerleave', onPointerLeave);
+    };
+  }, []);
 
   const notify = useCallback((message: string) => {
     setToast(message);
@@ -147,28 +207,59 @@ export function App() {
     toastTimer.current = window.setTimeout(() => setToast(null), 4200);
   }, []);
 
+  const toggleSidebar = useCallback(() => {
+    setSidebarCollapsed((collapsed) => {
+      const next = !collapsed;
+      try { window.localStorage.setItem('pss.sidebar.collapsed', next ? '1' : '0'); } catch { /* storage unavailable */ }
+      return next;
+    });
+  }, []);
+
+  const hostBridge = snapshot.state?.connection.hostBridge;
   const refresh = useCallback(() => {
     setLoading(true);
+    if (!isPreview && (hostBridge === 'offline' || hostBridge === 'unavailable')
+      && typeof window.pss?.restartHost === 'function') {
+      notify('正在重新启动本地宿主…');
+      void window.pss.restartHost().then(() => {
+        setRefreshKey((value) => value + 1);
+      }).catch((restartError: unknown) => {
+        setLoading(false);
+        const message = errorMessage(restartError);
+        setError(message);
+        notify(message);
+      });
+      return;
+    }
     setRefreshKey((value) => value + 1);
-  }, []);
+  }, [hostBridge, isPreview, notify]);
 
   useEffect(() => {
     let active = true;
     const requestToken = Symbol('host-poll');
     let retryTimer: number | null = null;
-    let poller: number | null = null;
+    let slowTimer: number | null = null;
+    let fastTimer: number | null = null;
+    let lastBridge: HostBridgeStatus | null = null;
+    let bridgeReady = false;
+    let statePollPending = false;
 
-    const stopPollingForOfflineHost = (state: AppState) => {
-      if (state.connection.hostBridge !== 'offline') return;
-      hostOffline.current = true;
-      if (poller !== null) window.clearInterval(poller);
-      setSnapshot({ ...initialSnapshot, state });
+    const applyBridgeState = (state: AppState): boolean => {
+      const bridge = state.connection.hostBridge;
+      if (bridge !== 'ready') {
+        lastBridge = bridge;
+        bridgeReady = false;
+        setSnapshot({ ...initialSnapshot, state });
+        setError(null);
+        return false;
+      }
+      return true;
     };
 
     const refreshOfflineState = async () => {
       try {
         const state = await window.pss.getState();
-        if (active) stopPollingForOfflineHost(state);
+        if (active) applyBridgeState(state);
       } catch {
         // Keep the current snapshot when the host is still starting or unavailable.
       }
@@ -182,10 +273,14 @@ export function App() {
       }
       requestInFlight.current = requestToken;
       try {
-        const [state, latest, samples, settings, automation, devices, replayFiles, logs, triggerConfig, triggerStatus, captures] = await Promise.all([
-          window.pss.getState(),
+        const state = await window.pss.getState();
+        if (!active) return;
+        lastBridge = state.connection.hostBridge;
+        if (!applyBridgeState(state)) return;
+        bridgeReady = true;
+        const [latest, samples, settings, automation, devices, replayFiles, logs, triggerConfig, triggerStatus, captures] = await Promise.all([
           window.pss.getLatest(),
-          readTelemetryHistory(12000),
+          readTelemetryHistory(MAX_RETAINED_SAMPLES),
           window.pss.getSettings(),
           window.pss.getAutomation(),
           window.pss.getDevices(),
@@ -196,8 +291,10 @@ export function App() {
           window.pss.getTriggerCaptures(),
         ]);
         if (!active) return;
-        stopPollingForOfflineHost(state);
-        setSnapshot((current) => ({ ...current, state, latest, samples: mergeTelemetryBatch(current.samples, samples, telemetryEpoch), settings, automation, devices, replayFiles, logs, triggerConfig, triggerStatus, captures }));
+        setSnapshot((current) => {
+          const merged = mergeTelemetryBatch(current.samples, samples, current.sampleEpoch);
+          return { ...current, state, latest, samples: merged.samples, sampleEpoch: merged.epoch, settings, automation, devices, replayFiles, logs, triggerConfig, triggerStatus, captures };
+        });
         setError(null);
       } catch (loadError) {
         if (active) {
@@ -207,23 +304,41 @@ export function App() {
       } finally {
         if (requestInFlight.current === requestToken) requestInFlight.current = null;
         if (active) setLoading(false);
+        if (active && statePollPending) void pollLive();
       }
     };
 
+    // Slow path: keep one pending refresh so sample requests cannot starve state updates.
     const pollLive = async () => {
-      if (requestInFlight.current !== null || !active) return;
+      if (!active) return;
+      statePollPending = true;
+      if (requestInFlight.current !== null) return;
+      statePollPending = false;
       requestInFlight.current = requestToken;
       try {
-        const [state, latest, samples, triggerStatus, captures] = await Promise.all([
-          window.pss.getState(),
+        const state = await window.pss.getState();
+        if (!active) return;
+        const bridge = state.connection.hostBridge;
+        if (bridge !== 'ready') {
+          applyBridgeState(state);
+          return;
+        }
+        if (lastBridge !== null && lastBridge !== 'ready') {
+          // Host restarted or recovered: reload settings, devices, logs and the full sample history.
+          bridgeReady = false;
+          lastBridge = 'ready';
+          setRefreshKey((value) => value + 1);
+          return;
+        }
+        lastBridge = 'ready';
+        bridgeReady = true;
+        const [latest, triggerStatus, captures] = await Promise.all([
           window.pss.getLatest(),
-          readTelemetryHistory(12000),
           window.pss.getTriggerStatus(),
           window.pss.getTriggerCaptures(),
         ]);
         if (!active) return;
-        stopPollingForOfflineHost(state);
-        setSnapshot((current) => ({ ...current, state, latest, samples: mergeTelemetryBatch(current.samples, samples, telemetryEpoch), triggerStatus, captures }));
+        setSnapshot((current) => ({ ...current, state, latest, triggerStatus, captures }));
         setError(null);
       } catch (pollError) {
         if (active) {
@@ -235,14 +350,39 @@ export function App() {
       }
     };
 
+    // Fast path: pull only new telemetry samples (~30 Hz) so gauges and traces stay live.
+    const pollSamples = async () => {
+      if (!active || requestInFlight.current !== null) return;
+      if (statePollPending) {
+        void pollLive();
+        return;
+      }
+      if (!bridgeReady) return;
+      requestInFlight.current = requestToken;
+      try {
+        const batch = await window.pss.getSamples({ limit: 2000 });
+        if (!active) return;
+        setSnapshot((current) => {
+          const merged = mergeTelemetryBatch(current.samples, batch, current.sampleEpoch);
+          if (merged.samples === current.samples && merged.epoch === current.sampleEpoch) return current;
+          return { ...current, samples: merged.samples, sampleEpoch: merged.epoch, latest: merged.samples[merged.samples.length - 1] ?? null };
+        });
+      } catch {
+        // Transient fast-path failure; the slow poll reports connectivity and payload errors.
+      } finally {
+        if (requestInFlight.current === requestToken) requestInFlight.current = null;
+        if (active && statePollPending) void pollLive();
+      }
+    };
+
     void loadInitial();
-    poller = window.setInterval(() => {
-      if (!hostOffline.current) void pollLive();
-    }, 1800);
+    slowTimer = window.setInterval(() => void pollLive(), 1000);
+    fastTimer = window.setInterval(() => void pollSamples(), 33);
     return () => {
       active = false;
       if (retryTimer !== null) window.clearTimeout(retryTimer);
-      if (poller !== null) window.clearInterval(poller);
+      if (slowTimer !== null) window.clearInterval(slowTimer);
+      if (fastTimer !== null) window.clearInterval(fastTimer);
     };
   }, [refreshKey]);
 
@@ -321,6 +461,7 @@ export function App() {
     busyAction,
     runAction,
     refresh,
+    openPage: setActivePage,
     togglePreview,
     notify,
     setPreviewOutput,
@@ -339,46 +480,54 @@ export function App() {
     }
   };
 
-  const currentPageLabel = navigation.find((item) => item.id === activePage)?.label ?? '仪表盘';
+  const activeNavIndex = Math.max(0, navigation.findIndex((item) => item.id === activePage));
   const connectionLabel = isPreview ? '仿真' : connected
     ? (snapshot.state?.connection.deviceName ?? '设备已连接')
     : hostAvailable ? '宿主已就绪 · 未连接设备'
       : snapshot.state?.connection.hostBridge === 'bootstrap-requested' ? '宿主启动中' : '宿主离线';
 
   return (
-    <div className="app-shell">
-      <aside className="sidebar glass-rail">
-        <div className="brand-lockup">
-          <div className="brand-mark"><Zap size={18} fill="currentColor" strokeWidth={1.4} /></div>
-          <div><strong>电源</strong><span>工作室 <i>桌面版</i></span></div>
-          <span className="brand-version">1.0.5</span>
-        </div>
-        <div className="sidebar-workspace"><span className="workspace-mark"><Gauge size={14} /></span><div><span>工作区</span><strong>工作台 01</strong></div><ChevronDown size={14} /></div>
+    <div className={`app-shell ${sidebarCollapsed ? 'sidebar-is-collapsed' : ''}`}>
+      <div ref={cursorGlowRef} className="cursor-glow" aria-hidden="true" />
+      <aside className={`sidebar glass-rail ${sidebarCollapsed ? 'sidebar-collapsed' : ''}`}>
+        {sidebarCollapsed ? (
+          <div className="sidebar-collapsed-head">
+            <button className="sidebar-toggle sidebar-toggle-open" onClick={toggleSidebar} aria-label="展开侧栏" title="展开侧栏">
+              <PanelLeftOpen size={17} />
+            </button>
+          </div>
+        ) : (
+          <div className="brand-lockup">
+            <div className="brand-mark"><Zap size={18} fill="currentColor" strokeWidth={1.4} /></div>
+            <div><strong>电源</strong><span>工作室 <i>桌面版</i></span></div>
+            <button className="sidebar-toggle" onClick={toggleSidebar} aria-label="收起侧栏" title="收起侧栏">
+              <PanelLeftClose size={15} />
+            </button>
+          </div>
+        )}
         <div className="nav-section-label">仪表</div>
-        <nav className="primary-nav" aria-label="主导航">
+        <nav className="primary-nav" aria-label="主导航" style={{ '--nav-index': activeNavIndex } as CSSProperties}>
+          <span className="nav-active-pill" aria-hidden="true" />
           {navigation.map(({ id, label, icon: Icon, number }) => (
-            <button key={id} className={`nav-item ${activePage === id ? 'nav-item-active' : ''}`} aria-current={activePage === id ? 'page' : undefined} onClick={() => setActivePage(id)}>
+            <button key={id} title={label} className={`nav-item ${activePage === id ? 'nav-item-active' : ''}`} aria-current={activePage === id ? 'page' : undefined} onClick={() => setActivePage(id)}>
               <span className="nav-item-icon"><Icon size={17} strokeWidth={1.8} /></span><span className="nav-item-label">{label}</span><span className="nav-item-number">{number}</span>
             </button>
           ))}
         </nav>
         <div className="sidebar-spacer" />
-        <div className={`sidebar-host-card ${isPreview ? 'host-preview' : ''}`}>
-          <div className="sidebar-host-top"><span className="host-indicator"><i /></span><span>宿主桥接</span><span className="host-card-status">{isPreview ? '仿真' : hostAvailable ? '就绪' : snapshot.state?.connection.hostBridge === 'bootstrap-requested' ? '启动中' : '离线'}</span></div>
-          <strong>{isPreview ? '预览数据已启用' : connected ? snapshot.state?.connection.deviceName ?? '设备已连接' : hostAvailable ? '宿主已就绪 · 未连接设备' : '等待宿主服务'}</strong>
-          <span>{isPreview ? '仅本地运行 · 非硬件数据' : '类型化 IPC · 不直接访问设备'}</span>
-        </div>
-        <div className="sidebar-footer"><div className="sidebar-footer-mark"><Command size={13} /></div><div><span>本地工作站</span><strong>Windows 桌面版</strong></div><span className="windows-tag">WIN</span></div>
       </aside>
 
       <main className="workspace-main">
         <header className="topbar glass-topbar">
-          <div className="breadcrumbs"><span>工作站 01</span><span className="breadcrumb-separator">/</span><strong>{currentPageLabel}</strong><span className="breadcrumb-status"><i />本机会话</span></div>
           <div className="topbar-actions">
             <div className={`topbar-link-state ${isPreview ? 'topbar-link-preview' : connected ? 'topbar-link-connected' : hostAvailable ? 'topbar-link-ready' : ''}`}><span className="topbar-dot" /><span>{connectionLabel}</span></div>
-            <button className={`button topbar-preview ${isPreview ? 'preview-stop' : ''}`} onClick={togglePreview}><Sparkles size={14} />{isPreview ? '停止预览' : '开始预览'}</button>
-            <button className="icon-button topbar-refresh" aria-label="刷新宿主数据" onClick={refresh} disabled={loading}><RefreshCw size={15} /></button>
-            <div className="topbar-avatar" aria-label="本地工作站">P</div>
+            <button
+              className="icon-button topbar-refresh"
+              aria-label={!isPreview && (hostBridge === 'offline' || hostBridge === 'unavailable') ? '重新启动宿主并刷新' : '刷新宿主数据'}
+              title={!isPreview && (hostBridge === 'offline' || hostBridge === 'unavailable') ? '重新启动宿主并刷新' : '刷新宿主数据'}
+              onClick={refresh}
+              disabled={loading}
+            ><RefreshCw size={15} /></button>
           </div>
         </header>
         <div className="workspace-scroll" key={activePage}>
@@ -386,7 +535,7 @@ export function App() {
         </div>
       </main>
 
-      {toast && <div className="toast-message" role="status"><Activity size={14} /><span>{toast}</span><button className="toast-close" aria-label="关闭通知" onClick={() => setToast(null)}>×</button></div>}
+      {toast && <div className="toast-message" role="status" key={toast}><Activity size={14} /><span>{toast}</span><button className="toast-close" aria-label="关闭通知" onClick={() => setToast(null)}>×</button></div>}
     </div>
   );
 }

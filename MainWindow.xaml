@@ -10,6 +10,7 @@
         d:DataContext="{d:DesignInstance Type=vm:IMainViewModel}"
         mc:Ignorable="d"
         Title="Power Supply Studio"
+        Icon="pack://application:,,,/electron/build/icon.ico"
         MinWidth="1180" MinHeight="760"
         SizeToContent="Manual"
         WindowStyle="None"

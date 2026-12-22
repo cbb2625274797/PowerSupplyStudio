@@ -11,6 +11,7 @@ namespace PowerSupplyStudio.ViewModels;
 
 public sealed partial class MainViewModel
 {
+    private static readonly TimeSpan BleDiscoveryFreshnessWindow = TimeSpan.FromSeconds(15);
     private readonly OperationScheduler _apiUiOperationScheduler = new();
     private bool _apiInitialized;
     private bool _apiStopping;
@@ -36,15 +37,22 @@ public sealed partial class MainViewModel
     internal void ApiSetAutomationStartLease(bool value) => _apiAutomationStartLease = value;
     internal Task<T> ApiExecuteExclusiveAsync<T>(Func<Task<T>> operation, CancellationToken token) =>
         _apiUiOperationScheduler.ExecuteAsync(operation, token);
+    internal Task ApiExecuteExclusiveAsync(Func<Task> operation, CancellationToken token) =>
+        _apiUiOperationScheduler.ExecuteAsync(operation, token);
     internal void ApiRefreshSessionState()
     {
         if (_session is { } session) UpdateSessionState(session);
     }
 
-    internal void ApiStartScanOnly()
+    internal async Task ApiStartScanOnlyAsync(CancellationToken cancellationToken)
     {
         EnsureNotDisposed();
+        if (IsScanning || _discovery.Status is Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Started
+            or Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Stopping)
+            throw ApiRequestException.Conflict("busy", "A BLE scan is already active or stopping.");
+
         CancelAutomaticConnection();
+        CancelScanAutoStop();
         ReplaceDiscoveryService();
         _autoConnectPending = false;
         _autoConnectAfter = null;
@@ -53,17 +61,47 @@ public sealed partial class MainViewModel
         Services.Clear();
         Characteristics.Clear();
         Interlocked.Exchange(ref _deviceCollectionDirty, 1);
-        _discovery.Start();
-        var status = _discovery.Status;
+        var source = _discovery;
+        source.Start();
+        var status = source.Status;
         IsScanning = status is Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Started
-            or Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Created;
-        StatusText = IsScanning ? "API 正在扫描 BLE 设备（不会自动连接）" : $"扫描未启动：{status}";
+            or Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Created
+            or Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Stopping;
+        if (IsScanning) ScheduleScanAutoStop();
+        StatusText = status == Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Created
+            ? "API 正在启动 BLE 扫描 · 等待宿主确认（到时自动停止，不会自动连接）"
+            : IsScanning ? "API 正在扫描 BLE 设备（到时自动停止，不会自动连接）" : $"扫描未启动：{status}";
         AddLog(IsScanning ? "INFO" : "ERROR", StatusText);
-    }
 
-    internal void ApiStopScanOnly()
+        var startDeadline = DateTimeOffset.UtcNow + _scanStopConfirmationTimeout;
+        while (status == Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Created
+            && DateTimeOffset.UtcNow < startDeadline)
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(25), cancellationToken);
+            if (!ReferenceEquals(source, _discovery))
+                throw ApiRequestException.Conflict("operation_unconfirmed", "BLE scan source changed before start was confirmed.");
+            status = source.Status;
+        }
+
+        if (!ReferenceEquals(source, _discovery))
+            throw ApiRequestException.Conflict("operation_unconfirmed", "BLE scan source changed before start was confirmed.");
+        if (status == Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Started)
+        {
+            IsScanning = true;
+            StatusText = "API 正在扫描 BLE 设备（到时自动停止，不会自动连接）";
+            return;
+        }
+
+        IsScanning = status is Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Created
+            or Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Stopping;
+        if (!IsScanning) CancelScanAutoStop();
+        StatusText = IsScanning ? "API 扫描启动尚未确认；宿主将继续守护并尝试自动停止" : $"扫描未启动：{status}";
+        AddLog("WARN", StatusText);
+        throw ApiRequestException.Conflict("operation_unconfirmed", "BLE scan start was not confirmed; cleanup remains guarded.");
+    }
+    internal async Task ApiStopScanOnlyAsync(CancellationToken cancellationToken)
     {
-        if (!TryStopScan())
+        if (!await StopScanAndWaitAsync(cancellationToken))
             throw ApiRequestException.Conflict("operation_unconfirmed", "BLE scan stop failed or is still in progress.");
     }
 
@@ -71,6 +109,8 @@ public sealed partial class MainViewModel
     {
         if (Application.Current?.Dispatcher.CheckAccess() != true)
             throw new InvalidOperationException("BLE connection must run on the WPF dispatcher.");
+        if (IsRecording)
+            throw ApiRequestException.Conflict("recording_active", "Stop the active recording before replacing the telemetry session.");
         if (_session is { IsConnected: true })
             throw ApiRequestException.Conflict("session_exists", "Disconnect the current session before connecting another device.");
 
@@ -78,10 +118,13 @@ public sealed partial class MainViewModel
             StringComparer.Ordinal.Equals(item.Address.ToString("X12"), address));
         if (discovered is null)
             throw ApiRequestException.Conflict("stale_device", "Device is not present in the current BLE discovery snapshot; scan again.");
+        var age = DateTimeOffset.UtcNow - discovered.LastSeenUtc;
+        if (age < TimeSpan.Zero || age > BleDiscoveryFreshnessWindow)
+            throw ApiRequestException.Conflict("stale_device", "Device discovery is stale or has an invalid timestamp; scan again.");
 
         var selected = new BleDeviceItem(discovered.Address, discovered.Name, discovered.Rssi, discovered.LastSeenUtc);
         SelectedDevice = selected;
-        await ConnectCoreAsync(selected, BleSession.IsDp200Name(selected.Name), cancellationToken, requireScanStopped: true);
+        await ConnectCoreAsync(selected, BleSession.IsDp200Name(selected.Name), cancellationToken);
     }
 
     internal async Task ApiDisconnectSessionAsync(IDeviceSession expectedSession, CancellationToken cancellationToken)
@@ -113,11 +156,15 @@ public sealed partial class MainViewModel
         if (Application.Current?.Dispatcher.CheckAccess() != true)
             throw new InvalidOperationException("Simulation start must run on the WPF dispatcher.");
         if (_session is { IsConnected: true }) throw ApiRequestException.Conflict("session_exists", "Disconnect the current session before starting simulation.");
-        await _automation.StopAsync();
-        StopScan();
+        if (IsRecording) throw ApiRequestException.Conflict("recording_active", "Stop the active recording before replacing the telemetry session.");
         await _sessionGate.WaitAsync(cancellationToken);
         try
         {
+            if (IsRecording)
+                throw ApiRequestException.Conflict("recording_active", "Stop the active recording before replacing the telemetry session.");
+            await _automation.StopAsync();
+            if (!await StopScanAndWaitAsync(cancellationToken))
+                throw ApiRequestException.Conflict("operation_unconfirmed", "BLE scan could not be confirmed stopped before starting simulation.");
             await StopPlayerCoreAsync(clearSource: true);
             await RemoveCurrentSessionAsync();
             var session = new SimulatedSession();
@@ -132,23 +179,73 @@ public sealed partial class MainViewModel
         finally { _sessionGate.Release(); }
     }
 
+    private async Task<string> StartRecordingCoreAsync(CsvTelemetryRecorder recorder, string? path,
+        CancellationToken cancellationToken)
+    {
+        await _sessionGate.WaitAsync(cancellationToken);
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (IsRecording)
+                throw ApiRequestException.Conflict("already_recording", "A recording is already active.");
+            if (TelemetrySource is not IDeviceSession liveSession
+                || !ReferenceEquals(liveSession, _session)
+                || !liveSession.IsConnected
+                || !liveSession.HasTelemetry
+                || IsReplaying)
+                throw ApiRequestException.Conflict("no_live_telemetry", "Recording requires a connected live simulation or hardware telemetry source; replay is not recordable.");
+            if (IsScanning)
+                throw ApiRequestException.Conflict("busy", "Stop BLE scanning before starting a recording.");
+
+            await _recordingGate.WaitAsync(cancellationToken);
+            try
+            {
+                if (IsRecording)
+                    throw ApiRequestException.Conflict("already_recording", "A recording is already active.");
+                if (TelemetrySource is not IDeviceSession liveSource
+                    || !ReferenceEquals(liveSource, _session)
+                    || !liveSource.IsConnected
+                    || !liveSource.HasTelemetry
+                    || IsReplaying)
+                    throw ApiRequestException.Conflict("no_live_telemetry", "Recording requires a connected live simulation or hardware telemetry source; replay is not recordable.");
+
+                var result = await recorder.StartAsync(path, cancellationToken);
+                if (Volatile.Read(ref _disposed) != 0)
+                    throw ApiRequestException.Unavailable("Application is stopping.");
+                if (TelemetrySource is not IDeviceSession readySource
+                    || !ReferenceEquals(readySource, _session)
+                    || !readySource.IsConnected
+                    || !readySource.HasTelemetry
+                    || IsReplaying)
+                    throw ApiRequestException.Conflict("no_live_telemetry", "The live telemetry source was lost before recording could start.");
+                Volatile.Write(ref _recorder, recorder);
+                RecordingPath = result;
+                IsRecording = true;
+                _ = MonitorRecorderAsync(recorder);
+                return result;
+            }
+            finally
+            {
+                _recordingGate.Release();
+            }
+        }
+        finally
+        {
+            _sessionGate.Release();
+        }
+    }
+
     internal async Task ApiStartRecordingAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (TelemetrySource is null || IsReplaying) throw ApiRequestException.Conflict("no_live_telemetry", "No live telemetry source is available.");
         var recorder = new CsvTelemetryRecorder();
         recorder.Error += message => AddLog("ERROR", $"遥测录制失败：{message}");
         try
         {
             var directory = System.IO.Path.Combine(_settingsStore.DirectoryPath, "recordings");
             var path = System.IO.Path.Combine(directory, $"telemetry_{DateTime.UtcNow:yyyyMMdd_HHmmss}_{Guid.NewGuid():N}.csv");
-            var result = await recorder.StartAsync(path, cancellationToken);
-            if (Volatile.Read(ref _disposed) != 0) { await recorder.DisposeAsync(); throw ApiRequestException.Unavailable("Application is stopping."); }
-            Volatile.Write(ref _recorder, recorder);
-            RecordingPath = result;
-            IsRecording = true;
+            await StartRecordingCoreAsync(recorder, path, cancellationToken);
             AddLog("INFO", "本机 API 已开始录制遥测到应用默认目录。");
-            _ = MonitorRecorderAsync(recorder);
         }
         catch
         {
@@ -160,14 +257,22 @@ public sealed partial class MainViewModel
     internal async Task ApiStopRecordingAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var recorder = Volatile.Read(ref _recorder);
-        if (recorder is null) throw ApiRequestException.Conflict("not_recording", "No active recording exists.");
-        await recorder.StopAsync();
-        Volatile.Write(ref _recorder, null);
-        RecordingPath = null;
-        IsRecording = false;
-        await recorder.DisposeAsync();
-        AddLog("INFO", "本机 API 录制已刷新并停止。");
+        await _recordingGate.WaitAsync(cancellationToken);
+        try
+        {
+            var recorder = Volatile.Read(ref _recorder);
+            if (recorder is null) throw ApiRequestException.Conflict("not_recording", "No active recording exists.");
+            await recorder.StopAsync();
+            Volatile.Write(ref _recorder, null);
+            RecordingPath = null;
+            IsRecording = false;
+            await recorder.DisposeAsync();
+            AddLog("INFO", "本机 API 录制已刷新并停止。");
+        }
+        finally
+        {
+            _recordingGate.Release();
+        }
     }
 
     internal IReadOnlyList<ApiReplayFileResponse> ApiGetReplayFiles()
@@ -195,6 +300,8 @@ public sealed partial class MainViewModel
             throw new InvalidOperationException("CSV replay must run on the WPF dispatcher.");
         if (_sending || _automation.IsRunning)
             throw ApiRequestException.Conflict("busy", "Wait for the current output operation or automation before replaying.");
+        if (IsRecording)
+            throw ApiRequestException.Conflict("recording_active", "Stop the active recording before starting replay.");
 
         var path = ResolveApiReplayPath(fileName);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime.Token);
@@ -202,23 +309,34 @@ public sealed partial class MainViewModel
         bool installed = false;
         try
         {
-            linked.Token.ThrowIfCancellationRequested();
-            if (_sending || _automation.IsRunning)
-                throw ApiRequestException.Conflict("busy", "An output operation or automation started while the CSV was loading.");
-            TriggerEngine.Disarm("切换到 CSV 回放");
-            await StopPlayerCoreAsync(clearSource: true);
-            player.Error += message => AddLog("ERROR", $"回放失败：{message}");
-            if (player.SkippedRows > 0)
-                AddLog("WARN", $"CSV 有 {player.SkippedRows} 行格式无效，已跳过。");
-            _player = player;
-            SetTelemetrySource(player, clearRing: true);
-            IsReplaying = true;
-            SyncOutputPanel(true);
-            ReplayFileName = player.FileName;
-            player.Start();
-            AddLog("INFO", $"开始回放 {player.FileName}（{player.SampleCount} 个样本，原始时间间隔，1×）。");
-            _ = MonitorReplayAsync(player);
-            installed = true;
+            await _sessionGate.WaitAsync(linked.Token);
+            try
+            {
+                linked.Token.ThrowIfCancellationRequested();
+                if (_sending || _automation.IsRunning)
+                    throw ApiRequestException.Conflict("busy", "An output operation or automation started while the CSV was loading.");
+                if (IsRecording)
+                    throw ApiRequestException.Conflict("recording_active", "A recording started while the CSV was loading; replay was not installed.");
+
+                TriggerEngine.Disarm("切换到 CSV 回放");
+                await StopPlayerCoreAsync(clearSource: true);
+                player.Error += message => AddLog("ERROR", $"回放失败：{message}");
+                if (player.SkippedRows > 0)
+                    AddLog("WARN", $"CSV 有 {player.SkippedRows} 行格式无效，已跳过。");
+                _player = player;
+                SetTelemetrySource(player, clearRing: true);
+                IsReplaying = true;
+                SyncOutputPanel(true);
+                ReplayFileName = player.FileName;
+                player.Start();
+                AddLog("INFO", $"开始回放 {player.FileName}（{player.SampleCount} 个样本，原始时间间隔，1×）。");
+                _ = MonitorReplayAsync(player);
+                installed = true;
+            }
+            finally
+            {
+                _sessionGate.Release();
+            }
         }
         finally
         {
@@ -228,9 +346,17 @@ public sealed partial class MainViewModel
 
     internal async Task ApiStopReplayAsync()
     {
-        if (!IsReplaying) throw ApiRequestException.Conflict("not_replaying", "No CSV replay is active.");
-        await StopPlayerCoreAsync(clearSource: true);
-        AddLog("INFO", "本机 API 已停止 CSV 回放。");
+        await _sessionGate.WaitAsync(_lifetime.Token);
+        try
+        {
+            if (!IsReplaying) throw ApiRequestException.Conflict("not_replaying", "No CSV replay is active.");
+            await StopPlayerCoreAsync(clearSource: true);
+            AddLog("INFO", "本机 API 已停止 CSV 回放。");
+        }
+        finally
+        {
+            _sessionGate.Release();
+        }
     }
 
     private string ResolveApiReplayPath(string fileName)

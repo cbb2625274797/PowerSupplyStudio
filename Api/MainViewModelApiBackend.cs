@@ -258,6 +258,10 @@ public sealed class MainViewModelApiBackend(MainViewModel viewModel, bool hardwa
         ExecuteMutationAsync(async () =>
         {
             EnsureHardwareEnabled();
+            if (_vm.IsRecording)
+                throw ApiRequestException.Conflict("recording_active", "Stop the active recording before disconnecting the BLE session.");
+            if (_vm.IsScanning)
+                throw ApiRequestException.Conflict("busy", "Stop BLE scanning before disconnecting the BLE session.");
             var session = RequireSession(expectedSessionId);
             if (session is not BleSession)
                 throw ApiRequestException.Conflict("not_ble_session", "BLE disconnect requires a connected BLE session.");
@@ -406,7 +410,7 @@ public sealed class MainViewModelApiBackend(MainViewModel viewModel, bool hardwa
         ExecuteMutationAsync(async () =>
         {
             EnsureHardwareEnabled();
-            _vm.ApiStartScanOnly();
+            await _vm.ApiStartScanOnlyAsync(cancellationToken);
             var state = await SnapshotStateAsync();
             if (!state.IsScanning) throw ApiRequestException.Conflict("operation_unconfirmed", "BLE scan did not start.");
             return new ApiOperationResponse(operationId, state.SessionId ?? "none", "confirmed", state);
@@ -416,7 +420,7 @@ public sealed class MainViewModelApiBackend(MainViewModel viewModel, bool hardwa
         ExecuteMutationAsync(async () =>
         {
             EnsureHardwareEnabled();
-            _vm.ApiStopScanOnly();
+            await _vm.ApiStopScanOnlyAsync(cancellationToken);
             var state = await SnapshotStateAsync();
             if (state.IsScanning)
                 throw ApiRequestException.Conflict("operation_unconfirmed", "BLE scan still reports active; stop operation was not confirmed.");
@@ -482,6 +486,8 @@ public sealed class MainViewModelApiBackend(MainViewModel viewModel, bool hardwa
     public Task<ApiOperationResponse> StartReplayAsync(Guid operationId, string fileName, CancellationToken cancellationToken) =>
         ExecuteMutationAsync(async () =>
         {
+            if (_vm.IsRecording)
+                throw ApiRequestException.Conflict("recording_active", "Stop the active recording before starting replay.");
             try { await _vm.ApiStartReplayAsync(fileName, cancellationToken); }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
             catch (ApiRequestException) { throw; }
@@ -507,6 +513,8 @@ public sealed class MainViewModelApiBackend(MainViewModel viewModel, bool hardwa
         ExecuteMutationAsync(async () =>
         {
             RequireSession(expectedSessionId);
+            if (_vm.IsScanning)
+                throw ApiRequestException.Conflict("busy", "Stop BLE scanning before starting a recording.");
             if (_vm.IsReplaying || !_vm.HasTelemetry) throw ApiRequestException.Conflict("no_live_telemetry", "Recording requires current live simulation or hardware telemetry; replay is not recordable through this API.");
             if (_vm.IsRecording) throw ApiRequestException.Conflict("already_recording", "A recording is already active.");
             await _vm.ApiStartRecordingAsync(cancellationToken);

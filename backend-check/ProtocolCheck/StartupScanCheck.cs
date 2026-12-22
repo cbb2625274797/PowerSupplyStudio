@@ -63,7 +63,7 @@ internal static class StartupScanCheck
         target.GetField(name, BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)?.GetValue(null)
         ?? throw new MissingFieldException(target.FullName, name);
 
-    private static void Call(object target, string name, params object?[] args) =>
+    private static object? Call(object target, string name, params object?[] args) =>
         (target.GetType().GetMethod(name, Private) ?? throw new MissingMethodException(name)).Invoke(target, args);
 
     private static void Check(bool condition, string description)
@@ -274,7 +274,7 @@ internal static class StartupScanCheck
         try
         {
             await fixture.ViewModel.InitializeAsync();
-            Call(fixture.ViewModel, "ApiStartScanOnly");
+            await ((Task)Call(fixture.ViewModel, "ApiStartScanOnlyAsync", CancellationToken.None)!);
             var discovery = Current(fixture);
             Check(discovery.Starts == 1, "API starts its isolated scan-only discovery path");
             discovery.Add(8, "DP200");

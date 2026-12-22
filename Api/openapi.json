@@ -3110,7 +3110,7 @@
         },
         "responses": {
           "200": {
-            "description": "Active BLE scan started without auto-connect"
+            "description": "Watcher reports Started before the scan is confirmed; scan-only mode never auto-connects and a confirmed scan automatically stops after 15 seconds"
           },
           "400": {
             "description": "Invalid JSON or missing/invalid Idempotency-Key"
@@ -3136,7 +3136,7 @@
             }
           },
           "409": {
-            "description": "hardware_disabled in no-hardware host mode, busy, duplicate_operation, idempotency_conflict or business state conflict"
+            "description": "hardware_disabled in no-hardware host mode, busy, duplicate_operation, idempotency_conflict, or operation_unconfirmed if scan start cannot be confirmed"
           },
           "413": {
             "description": "Request body exceeds 64 KiB"
@@ -3209,7 +3209,7 @@
         },
         "responses": {
           "200": {
-            "description": "BLE scan stopped"
+            "description": "BLE scan stop waits for the watcher to report a terminal stopped state"
           },
           "400": {
             "description": "Invalid JSON or missing/invalid Idempotency-Key"

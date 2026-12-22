@@ -80,7 +80,8 @@ internal static partial class Program
     {
         var directory = Directory.CreateTempSubdirectory("pss-automation-offline-");
         FakeDiscovery? discovery = null;
-        var vm = new MainViewModel(new SettingsStore(directory.FullName), () => discovery = new FakeDiscovery());
+        var vm = new MainViewModel(new SettingsStore(directory.FullName), () => discovery = new FakeDiscovery(),
+            scanStopConfirmationTimeout: TimeSpan.FromMilliseconds(100));
         var backend = new MainViewModelApiBackend(vm);
         await using var host = new ApiHost(backend);
         using var http = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false })
@@ -108,7 +109,8 @@ internal static partial class Program
     {
         var directory = Directory.CreateTempSubdirectory("pss-api-offline-");
         FakeDiscovery? discovery = null;
-        var vm = new MainViewModel(new SettingsStore(directory.FullName), () => discovery = new FakeDiscovery());
+        var vm = new MainViewModel(new SettingsStore(directory.FullName), () => discovery = new FakeDiscovery(),
+            scanStopConfirmationTimeout: TimeSpan.FromMilliseconds(100));
         var backend = new MainViewModelApiBackend(vm);
         await using var host = new ApiHost(backend);
         using var http = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false })
@@ -147,6 +149,13 @@ internal static partial class Program
             await BodyValidationChecks(vm, http);
             await WorkflowApiChecks(vm, http, directory.FullName);
             await ScanChecks(vm, http, () => discovery!);
+            await ScanStopConnectGuardCheck();
+            await BleDiscoveryFreshnessCheck();
+            await RecordingTransitionGuardCheck();
+            await RecordingLostSessionCleanupCheck();
+            await ScanAutoStopChecks();
+            await ScanCreatedStartChecks();
+            await ScanSourceReplacementCheck();
             await BusyChecks(vm, http);
             await LogChecks(vm, http);
             await SyntheticDp200Checks(vm, http);
@@ -215,21 +224,51 @@ internal static partial class Program
         public event Action<BleAdvertisement>? DeviceObserved;
         public event Action<BluetoothLEAdvertisementWatcherStatus>? StatusChanged;
         public BluetoothLEAdvertisementWatcherStatus Status { get; private set; } = BluetoothLEAdvertisementWatcherStatus.Created;
+        public bool DelayStartCompletion { get; set; }
         public bool ThrowOnStop { get; set; }
         public bool StayActiveOnStop { get; set; }
+        public bool DelayStopCompletion { get; set; }
+        public bool AbortOnStop { get; set; }
         public int Starts { get; private set; }
+        public DateTimeOffset LastSeenUtc { get; set; } = DateTimeOffset.UtcNow;
         public IReadOnlyList<BleAdvertisement> Snapshot() => Starts == 0 ? [] :
-            [new(1, "DP200", -50, default, DateTimeOffset.UtcNow)];
+            [new(1, "DP200", -50, default, LastSeenUtc)];
         public void Start()
         {
-            Starts++; Status = BluetoothLEAdvertisementWatcherStatus.Started;
-            DeviceObserved?.Invoke(Snapshot()[0]); StatusChanged?.Invoke(Status);
+            Starts++;
+            if (!DelayStartCompletion) CompleteStart();
+        }
+        public void CompleteStart()
+        {
+            Status = BluetoothLEAdvertisementWatcherStatus.Started;
+            DeviceObserved?.Invoke(Snapshot()[0]);
+            StatusChanged?.Invoke(Status);
         }
         public void Stop()
         {
             if (ThrowOnStop) throw new IOException("offline injected stop failure");
             if (StayActiveOnStop) return;
-            Status = BluetoothLEAdvertisementWatcherStatus.Stopped; StatusChanged?.Invoke(Status);
+            if (DelayStopCompletion)
+            {
+                Status = BluetoothLEAdvertisementWatcherStatus.Stopping;
+                return;
+            }
+            if (AbortOnStop)
+            {
+                CompleteAbort();
+                return;
+            }
+            CompleteStop();
+        }
+        public void CompleteStop()
+        {
+            Status = BluetoothLEAdvertisementWatcherStatus.Stopped;
+            StatusChanged?.Invoke(Status);
+        }
+        public void CompleteAbort()
+        {
+            Status = BluetoothLEAdvertisementWatcherStatus.Aborted;
+            StatusChanged?.Invoke(Status);
         }
         public void Dispose() { }
     }

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlertCircle,
@@ -102,6 +102,22 @@ export function Dashboard({ context, telemetry, samples }: DashboardProps) {
 
   const voltageValue = Number(voltageDraft);
   const currentValue = Number(currentDraft);
+  const trendWindow = useMemo(() => {
+    const valid = samples.filter((sample) => sample.sampledAt != null && Number.isFinite(sample.sampledAt));
+    if (!valid.length) return { count: 0, rate: 0, windowSeconds: 60 };
+    const latestAt = valid[valid.length - 1].sampledAt!;
+    const oldestAt = valid[0].sampledAt!;
+    const available = Math.max(0, (latestAt - oldestAt) / 1000);
+    const windowSeconds = Math.min(60, Math.max(1, available));
+    const recent = valid.filter((sample) => sample.sampledAt! >= latestAt - windowSeconds * 1000);
+    const span = recent.length > 1 ? (recent[recent.length - 1].sampledAt! - recent[0].sampledAt!) / 1000 : 0;
+    return { count: recent.length, rate: span > 0 ? (recent.length - 1) / span : 0, windowSeconds };
+  }, [samples]);
+  const formatTrendSpan = (seconds: number) => {
+    if (seconds < 1) return `${Math.round(seconds * 1000)} ms`;
+    if (seconds <= 60) return `${seconds < 10 ? Number(seconds.toFixed(1)) : Math.round(seconds)} 秒`;
+    return `${Number((seconds / 60).toFixed(1))} 分钟`;
+  };
   const setpointValid = voltageDraft !== '' && currentDraft !== ''
     && Number.isFinite(voltageValue) && voltageValue >= 0 && voltageValue <= 30 && Number((voltageValue).toFixed(3)) === voltageValue
     && Number.isFinite(currentValue) && currentValue >= 0 && currentValue <= 10 && Number((currentValue).toFixed(3)) === currentValue
@@ -177,14 +193,13 @@ export function Dashboard({ context, telemetry, samples }: DashboardProps) {
             <i />{faultLabel}
           </span>
         </div>
-        <div className="command-actions">
-          <button className={`button ${isPreview ? 'button-preview-active' : 'button-secondary'}`} onClick={context.togglePreview}>
-            <Sparkles size={14} />{isPreview ? '停止预览' : '开始预览'}
-          </button>
-          <button className="button button-quiet" disabled={connected || state?.connection.hostBridge !== 'ready' || loading} onClick={context.refresh}>
-            <Radio size={14} /> {connected ? '已连接' : state?.connection.hostBridge === 'ready' ? '刷新宿主数据' : '桥接不可用'}
-          </button>
-        </div>
+        {(isPreview || !connected) && (
+          <div className="command-actions">
+            <button className={`button ${isPreview ? 'button-preview-active' : 'button-secondary'}`} onClick={context.togglePreview}>
+              <Sparkles size={14} />{isPreview ? '停止预览' : '开始预览'}
+            </button>
+          </div>
+        )}
       </section>
 
       {error && (
@@ -222,23 +237,31 @@ export function Dashboard({ context, telemetry, samples }: DashboardProps) {
 
         <article className="panel glass-panel trend-panel">
           <div className="panel-heading trend-heading">
-            <SectionTitle icon={Activity} label="实时趋势" meta="多通道 · 宿主采样" />
+            <SectionTitle icon={Activity} label="实时趋势" meta="分轨多通道 · 60 秒窗口" />
             <div className="trend-heading-right">
               <span className={`recording-indicator ${recording ? 'recording-on' : ''}`}><i />{recording ? '录制中' : '待机'}</span>
-              <span className="trend-range">60 s</span>
+              <span className="trend-range">{trendWindow.windowSeconds >= 59.5 ? '60 s' : `${Math.max(1, Math.round(trendWindow.windowSeconds))} s`}</span>
+              <button className="trend-open-button" onClick={() => context.openPage('scope')} title="打开完整波形页">
+                打开波形 <ArrowUpRight size={12} />
+              </button>
             </div>
           </div>
           <div className="trend-legend">
-            <span><i className="legend-violet" />V</span>
-            <span><i className="legend-rose" />A</span>
-            <span><i className="legend-amber" />W</span>
-            <span><i className="legend-green" />°C</span>
+            <span><i className="legend-violet" />V <b>{formatValue(telemetry?.voltageV, 2)}</b></span>
+            <span><i className="legend-rose" />A <b>{formatValue(telemetry?.currentA, 3)}</b></span>
+            <span><i className="legend-amber" />W <b>{formatValue(telemetry?.powerW, 2)}</b></span>
+            <span><i className="legend-green" />°C <b>{formatValue(telemetry?.temperatureC, 1)}</b></span>
           </div>
-          <TrendCanvas samples={samples} loading={loading && !isPreview} />
-          <div className="chart-axis-labels"><span>−60 秒</span><span>−40 秒</span><span>−20 秒</span><span>现在</span></div>
+          <TrendCanvas samples={samples} loading={loading && !isPreview} windowSeconds={trendWindow.windowSeconds} />
+          <div className="chart-axis-labels">
+            <span>−{formatTrendSpan(trendWindow.windowSeconds)}</span>
+            <span>−{formatTrendSpan(trendWindow.windowSeconds * 0.66)}</span>
+            <span>−{formatTrendSpan(trendWindow.windowSeconds * 0.33)}</span>
+            <span>现在</span>
+          </div>
           <div className="trend-footer">
             <span>{isPreview ? '本地合成数据' : connected ? '宿主实时数据' : '无数据源'}</span>
-            <span>{samples.length ? `${samples.length} 个采样点` : '0 个采样点'}</span>
+            <span>{trendWindow.count ? `${formatTrendSpan(trendWindow.windowSeconds)}内 ${trendWindow.count} 点${trendWindow.rate > 0 ? ` · ${trendWindow.rate.toFixed(0)} Hz` : ''}` : '0 个采样点'}</span>
           </div>
         </article>
       </section>

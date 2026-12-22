@@ -20,6 +20,7 @@ export interface HostSnapshot {
   state: AppState | null;
   latest: Telemetry | null;
   samples: TelemetrySample[];
+  sampleEpoch: string | null;
   settings: SystemSettings | null;
   automation: AutomationSnapshot | null;
   devices: Device[];
@@ -54,6 +55,7 @@ export interface PageContext {
   busyAction: string | null;
   runAction: ActionRunner;
   refresh: () => void;
+  openPage: (page: PageId) => void;
   togglePreview: () => void;
   notify: (message: string) => void;
   setPreviewOutput: (enabled: boolean) => void;

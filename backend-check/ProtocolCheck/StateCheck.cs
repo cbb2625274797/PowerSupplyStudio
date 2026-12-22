@@ -47,8 +47,8 @@ internal static class StateCheck
         Arm();
         vm.Devices.Add(target);
         Tick(0);
-        vm.StopScanCommand.Execute(null);
-        Check(Tick(2000) is null && !vm.IsScanning, "stop cancels");
+        Call(vm, "CancelAutomaticConnection");
+        Check(Tick(2000) is null, "stop cancels pending auto-connect");
 
         // Exercise the UI refresh path with an injected scan result and a command spy.
         Arm();
@@ -77,7 +77,9 @@ internal static class StateCheck
         {
             command.SetValue(vm, original);
             results.Clear();
-            vm.StopScanCommand.Execute(null);
+            Call(vm, "CancelAutomaticConnection");
+            Call(vm, "CancelScanAutoStop");
+            Field(vm, "_isScanning").SetValue(vm, false);
             vm.Devices.Clear();
             vm.SelectedDevice = null;
         }

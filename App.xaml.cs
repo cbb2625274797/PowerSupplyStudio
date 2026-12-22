@@ -31,6 +31,9 @@ public partial class App : Application
             window.MinHeight = 0;
             window.Width = 1;
             window.Height = 1;
+            // Keep the WPF dispatcher alive for the Electron host without leaving any
+            // visible, taskbar or Alt-Tab window behind.
+            window.Loaded += (_, _) => window.Hide();
         }
 
         window.Show();

@@ -172,9 +172,436 @@ internal static partial class Program
         discovery().StayActiveOnStop = true;
         await Error(http, "POST", "/api/v1/ble/scan/stop", new { }, 409, "operation_unconfirmed");
         discovery().StayActiveOnStop = false;
-        await Send(http, "POST", "/api/v1/ble/scan/stop", new { });
-        Check(!vm.IsScanning, "scan stop only confirms inactive status");
-        Pass("scan-only discovery, injected failure/still-active errors and stop confirmation");
+        discovery().DelayStopCompletion = true;
+        var stopping = Send(http, "POST", "/api/v1/ble/scan/stop", new { });
+        await Eventually(() => discovery().Status == Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Stopping,
+            "fake scan did not enter Stopping");
+        Check(!stopping.IsCompleted && vm.IsScanning, "scan remains active while stop confirmation is pending");
+        discovery().CompleteStop();
+        await stopping;
+        Check(!vm.IsScanning, "scan stop waits for the terminal Stopped notification");
+        Pass("scan-only discovery, injected stop failures, asynchronous stop confirmation and terminal state");
+    }
+
+    private static async Task ScanStopConnectGuardCheck()
+    {
+        var directory = Directory.CreateTempSubdirectory("pss-scan-connect-offline-");
+        FakeDiscovery? discovery = null;
+        var vm = new PowerSupplyStudio.ViewModels.MainViewModel(
+            new PowerSupplyStudio.Storage.SettingsStore(directory.FullName), () => discovery = new FakeDiscovery(),
+            scanAutoStopTimeout: TimeSpan.FromSeconds(20), scanStopConfirmationTimeout: TimeSpan.FromMilliseconds(100));
+        try
+        {
+            await vm.ApiStartScanOnlyAsync(CancellationToken.None);
+            discovery!.DelayStopCompletion = true;
+            var stop = vm.ApiStopScanOnlyAsync(CancellationToken.None);
+            await Eventually(() => discovery.Status == Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Stopping,
+                "fake scan did not remain in Stopping");
+            try
+            {
+                await stop;
+                throw new InvalidDataException("stop should remain unconfirmed while the watcher is Stopping");
+            }
+            catch (ApiRequestException exception)
+            {
+                Check(exception.Code == "operation_unconfirmed", "asynchronous stop timeout is reported as unconfirmed");
+            }
+
+            try
+            {
+                await vm.ApiConnectDeviceAsync("000000000001", CancellationToken.None);
+                throw new InvalidDataException("connection must not start while scan stop is unconfirmed");
+            }
+            catch (ApiRequestException exception)
+            {
+                Check(exception.Code == "operation_unconfirmed", "connect waits for confirmed scan stop");
+            }
+            Check(vm.ApiSession is null && discovery.Status == Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Stopping,
+                "unconfirmed scan stop never constructs a BLE session");
+            discovery.CompleteStop();
+            await Eventually(() => !vm.IsScanning, "terminal fake stop did not clear scanning state");
+            Pass("stop-then-connect gate refuses to construct a BLE session until Stopped is confirmed");
+        }
+        finally
+        {
+            if (discovery?.Status is Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Started
+                or Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Stopping)
+                discovery.CompleteStop();
+            await vm.DisposeAsync();
+            directory.Delete(true);
+        }
+    }
+
+    private static async Task BleDiscoveryFreshnessCheck()
+    {
+        var directory = Directory.CreateTempSubdirectory("pss-discovery-freshness-offline-");
+        FakeDiscovery? discovery = null;
+        var vm = new PowerSupplyStudio.ViewModels.MainViewModel(
+            new PowerSupplyStudio.Storage.SettingsStore(directory.FullName), () => discovery = new FakeDiscovery(),
+            scanAutoStopTimeout: TimeSpan.FromSeconds(20), scanStopConfirmationTimeout: TimeSpan.FromMilliseconds(100));
+        try
+        {
+            await vm.ApiStartScanOnlyAsync(CancellationToken.None);
+            var source = discovery ?? throw new InvalidDataException("Freshness fixture did not create a discovery service.");
+            source.LastSeenUtc = DateTimeOffset.UtcNow.AddMinutes(-1);
+            try
+            {
+                await vm.ApiConnectDeviceAsync("000000000001", CancellationToken.None);
+                throw new InvalidDataException("an expired discovery entry must not connect");
+            }
+            catch (ApiRequestException exception)
+            {
+                Check(exception.Code == "stale_device", "expired discovery timestamp reports stale_device");
+            }
+
+            source.LastSeenUtc = DateTimeOffset.UtcNow.AddSeconds(1);
+            try
+            {
+                await vm.ApiConnectDeviceAsync("000000000001", CancellationToken.None);
+                throw new InvalidDataException("a future discovery timestamp must not connect");
+            }
+            catch (ApiRequestException exception)
+            {
+                Check(exception.Code == "stale_device", "future discovery timestamp reports stale_device");
+            }
+
+            source.LastSeenUtc = DateTimeOffset.UtcNow.AddSeconds(-14);
+            source.StayActiveOnStop = true;
+            try
+            {
+                await vm.ApiConnectDeviceAsync("000000000001", CancellationToken.None);
+                throw new InvalidDataException("a discovery entry inside the 15-second window should reach the guarded scan stop");
+            }
+            catch (ApiRequestException exception)
+            {
+                Check(exception.Code == "operation_unconfirmed", "discovery timestamp inside the 15-second window is accepted");
+            }
+
+            source.LastSeenUtc = DateTimeOffset.UtcNow.AddSeconds(-16);
+            try
+            {
+                await vm.ApiConnectDeviceAsync("000000000001", CancellationToken.None);
+                throw new InvalidDataException("a discovery entry beyond the 15-second window must not connect");
+            }
+            catch (ApiRequestException exception)
+            {
+                Check(exception.Code == "stale_device", "discovery timestamp beyond the 15-second window is rejected");
+            }
+
+            source.LastSeenUtc = DateTimeOffset.UtcNow;
+            try
+            {
+                await vm.ApiConnectDeviceAsync("000000000001", CancellationToken.None);
+                throw new InvalidDataException("a fresh device should pass freshness validation then reach the guarded scan stop");
+            }
+            catch (ApiRequestException exception)
+            {
+                Check(exception.Code == "operation_unconfirmed", "fresh discovery timestamp passes freshness validation");
+            }
+            Check(vm.ApiSession is null, "freshness refusal path never constructs a BLE session");
+            source.StayActiveOnStop = false;
+            source.CompleteStop();
+            await Eventually(() => !vm.IsScanning, "freshness fake scan did not clear after stop");
+            Pass("BLE connect rejects expired/future discovery timestamps and accepts a fresh timestamp without reaching hardware");
+        }
+        finally
+        {
+            if (discovery?.Status is Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Started
+                or Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Stopping)
+                discovery.CompleteStop();
+            await vm.DisposeAsync();
+            directory.Delete(true);
+        }
+    }
+
+    private static async Task RecordingTransitionGuardCheck()
+    {
+        var directory = Directory.CreateTempSubdirectory("pss-recording-transition-offline-");
+        var vm = new PowerSupplyStudio.ViewModels.MainViewModel(
+            new PowerSupplyStudio.Storage.SettingsStore(directory.FullName), () => new FakeDiscovery());
+        var gate = (SemaphoreSlim)Field(vm, "_sessionGate").GetValue(vm)!;
+        var replayFileName = "recording-transition.csv";
+        var replayPath = Path.Combine(directory.FullName, "recordings", replayFileName);
+        Directory.CreateDirectory(Path.GetDirectoryName(replayPath)!);
+        await File.WriteAllTextAsync(replayPath,
+            "timestamp_utc,voltage_V,current_A,power_W,temperature_C,energy_Wh,capacity_Ah,output_on,mode\n"
+            + "2026-01-01T00:00:00.0000000+00:00,1,0,0,20,0,0,False,Off\n"
+            + "2026-01-01T00:01:00.0000000+00:00,1,0,0,20,0,0,False,Off\n");
+        try
+        {
+            await vm.ApiStartSimulationAsync(CancellationToken.None);
+            var session = vm.ApiSession;
+            var telemetry = vm.TelemetrySource;
+            Check(session is not null && telemetry is not null, "simulation fixture provides a live telemetry source");
+
+            await gate.WaitAsync();
+            var recordingStart = vm.ApiStartRecordingAsync(CancellationToken.None);
+            var uiSimulationDuringStart = (Task)Call(vm, "StartSimulationAsync", (object?)null)!;
+            var connectDuringStart = (Task)Call(vm, "ConnectCoreAsync",
+                new PowerSupplyStudio.Bluetooth.BleDeviceItem(1, "DP200", -50, DateTimeOffset.UtcNow),
+                false, CancellationToken.None)!;
+            var disconnectDuringStart = (Task)Call(vm, "DisconnectCoreAsync", session, CancellationToken.None)!;
+            await Task.Delay(25);
+            Check(!recordingStart.IsCompleted && !uiSimulationDuringStart.IsCompleted
+                && !connectDuringStart.IsCompleted && !disconnectDuringStart.IsCompleted,
+                "recording, simulation, connect, and disconnect are queued behind the held session gate");
+            gate.Release();
+
+            await recordingStart;
+            await uiSimulationDuringStart;
+            Check(vm.IsRecording && ReferenceEquals(vm.ApiSession, session) && ReferenceEquals(vm.TelemetrySource, telemetry),
+                "UI simulation rechecks recording under the gate without replacing the active source");
+            try
+            {
+                await connectDuringStart;
+                throw new InvalidDataException("ConnectCoreAsync must recheck recording after acquiring the session gate");
+            }
+            catch (ApiRequestException exception)
+            {
+                Check(exception.Code == "recording_active", "connect rechecks recording under the session gate");
+            }
+            try
+            {
+                await disconnectDuringStart;
+                throw new InvalidDataException("DisconnectCoreAsync must recheck recording after acquiring the session gate");
+            }
+            catch (ApiRequestException exception)
+            {
+                Check(exception.Code == "recording_active", "disconnect rechecks recording under the session gate");
+            }
+            Check(vm.IsRecording && ReferenceEquals(vm.ApiSession, session) && ReferenceEquals(vm.TelemetrySource, telemetry),
+                "recording start wins the gate without losing the active session or telemetry source");
+            try
+            {
+                await vm.ApiConnectDeviceAsync("000000000001", CancellationToken.None);
+                throw new InvalidDataException("API BLE connect must not replace a session while recording");
+            }
+            catch (ApiRequestException exception)
+            {
+                Check(exception.Code == "recording_active", "API BLE connect refuses an active recording");
+            }
+            await vm.ApiStopRecordingAsync(CancellationToken.None);
+
+            await gate.WaitAsync();
+            var recordingDuringApiLoad = vm.ApiStartRecordingAsync(CancellationToken.None);
+            var apiReplayDuringStart = vm.ApiStartReplayAsync(replayFileName, CancellationToken.None);
+            gate.Release();
+            await recordingDuringApiLoad;
+            try
+            {
+                await apiReplayDuringStart;
+                throw new InvalidDataException("API replay must recheck recording after loading the CSV");
+            }
+            catch (ApiRequestException exception)
+            {
+                Check(exception.Code == "recording_active", "API replay refuses a recording that starts during CSV loading");
+            }
+            Check(vm.IsRecording && !vm.IsReplaying && ReferenceEquals(vm.TelemetrySource, telemetry),
+                "API replay load race leaves the recording telemetry source intact");
+            await vm.ApiStopRecordingAsync(CancellationToken.None);
+
+            await gate.WaitAsync();
+            var recordingDuringUiLoad = vm.ApiStartRecordingAsync(CancellationToken.None);
+            var uiReplayDuringStart = (Task)Call(vm, "LoadCsvAsync", replayPath)!;
+            gate.Release();
+            await recordingDuringUiLoad;
+            await uiReplayDuringStart;
+            Check(vm.IsRecording && !vm.IsReplaying && ReferenceEquals(vm.ApiSession, session)
+                && ReferenceEquals(vm.TelemetrySource, telemetry),
+                "UI replay rechecks recording after loading and does not swap the telemetry source");
+            await vm.ApiStopRecordingAsync(CancellationToken.None);
+
+            await vm.ApiStartReplayAsync(replayFileName, CancellationToken.None);
+            Check(vm.IsReplaying, "API replay installs under the session gate");
+            try
+            {
+                await vm.ApiStartRecordingAsync(CancellationToken.None);
+                throw new InvalidDataException("recording start must reject replay after acquiring the session gate");
+            }
+            catch (ApiRequestException exception)
+            {
+                Check(exception.Code == "no_live_telemetry", "recording start rejects an active replay under the session gate");
+            }
+            Check(vm.IsReplaying && !vm.IsRecording, "failed recording start leaves replay active and unmodified");
+            await vm.ApiStopReplayAsync();
+            Pass("session-gated recording, BLE connect/disconnect, and UI/API replay transitions preserve the active telemetry source");
+        }
+        finally
+        {
+            if (vm.IsRecording) await vm.ApiStopRecordingAsync(CancellationToken.None);
+            if (vm.IsReplaying) await vm.ApiStopReplayAsync();
+            await vm.DisposeAsync();
+            directory.Delete(true);
+        }
+    }
+
+    private static async Task RecordingLostSessionCleanupCheck()
+    {
+        var directory = Directory.CreateTempSubdirectory("pss-recording-lost-session-offline-");
+        var vm = new PowerSupplyStudio.ViewModels.MainViewModel(
+            new PowerSupplyStudio.Storage.SettingsStore(directory.FullName), () => new FakeDiscovery());
+        try
+        {
+            await vm.ApiStartSimulationAsync(CancellationToken.None);
+            var session = vm.ApiSession as PowerSupplyStudio.Core.SimulatedSession
+                ?? throw new InvalidDataException("recording loss fixture did not create a simulated session");
+            await session.DisconnectAsync();
+            try
+            {
+                await vm.ApiStartRecordingAsync(CancellationToken.None);
+                throw new InvalidDataException("recording must not start from a disconnected telemetry source");
+            }
+            catch (ApiRequestException exception)
+            {
+                Check(exception.Code == "no_live_telemetry", "recording rejects a disconnected source before UI cleanup runs");
+            }
+            await Eventually(() => vm.ApiSession is null && !vm.IsRecording,
+                "lost-session cleanup did not detach the stale source");
+
+            await vm.ApiStartSimulationAsync(CancellationToken.None);
+            var activeSession = vm.ApiSession as PowerSupplyStudio.Core.SimulatedSession
+                ?? throw new InvalidDataException("recording cleanup fixture did not restart simulation");
+            await vm.ApiStartRecordingAsync(CancellationToken.None);
+            Check(vm.IsRecording, "recording cleanup fixture started an active recording");
+            await activeSession.DisconnectAsync();
+            await Eventually(() => vm.ApiSession is null && !vm.IsRecording,
+                "active recording was not stopped after the live session was lost");
+            Check(vm.RecordingPath is null, "lost-session cleanup clears the recording path");
+            Pass("recording requires a live source and automatically flushes when the session is lost");
+        }
+        finally
+        {
+            if (vm.IsRecording) await vm.ApiStopRecordingAsync(CancellationToken.None);
+            await vm.DisposeAsync();
+            directory.Delete(true);
+        }
+    }
+
+    private static async Task ScanAutoStopChecks()
+    {
+        var directory = Directory.CreateTempSubdirectory("pss-scan-timeout-offline-");
+        FakeDiscovery? discovery = null;
+        var vm = new PowerSupplyStudio.ViewModels.MainViewModel(
+            new PowerSupplyStudio.Storage.SettingsStore(directory.FullName), () => discovery = new FakeDiscovery(),
+            scanAutoStopTimeout: TimeSpan.FromMilliseconds(80), scanStopConfirmationTimeout: TimeSpan.FromMilliseconds(100));
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task? held = null;
+        try
+        {
+            await vm.ApiStartScanOnlyAsync(CancellationToken.None);
+            held = vm.ApiExecuteExclusiveAsync(async () => { entered.TrySetResult(); await release.Task; }, CancellationToken.None);
+            await entered.Task;
+            await Task.Delay(150);
+            Check(vm.IsScanning && discovery?.Status == Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Started,
+                "auto-stop waits for an active UI/API scheduler lease");
+            release.TrySetResult();
+            await held;
+            await Eventually(() => !vm.IsScanning
+                && discovery?.Status == Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Stopped,
+                "fake BLE scan did not auto-stop after its configured deadline");
+            Pass("BLE scans auto-stop after the configured deadline and serialize behind UI/API operations");
+        }
+        finally
+        {
+            release.TrySetResult();
+            if (held is not null) await held;
+            await vm.DisposeAsync();
+            directory.Delete(true);
+        }
+    }
+
+    private static async Task ScanCreatedStartChecks()
+    {
+        var directory = Directory.CreateTempSubdirectory("pss-scan-created-offline-");
+        FakeDiscovery? discovery = null;
+        var vm = new PowerSupplyStudio.ViewModels.MainViewModel(
+            new PowerSupplyStudio.Storage.SettingsStore(directory.FullName),
+            () => discovery = new FakeDiscovery { DelayStartCompletion = true },
+            scanAutoStopTimeout: TimeSpan.FromMilliseconds(80), scanStopConfirmationTimeout: TimeSpan.FromMilliseconds(100));
+        try
+        {
+            try
+            {
+                await vm.ApiExecuteExclusiveAsync(
+                    () => vm.ApiStartScanOnlyAsync(CancellationToken.None), CancellationToken.None);
+                throw new InvalidDataException("API scan start must not confirm an unresolved Created watcher");
+            }
+            catch (ApiRequestException exception)
+            {
+                Check(exception.Code == "operation_unconfirmed", "Created scan start reports an unconfirmed state");
+            }
+            var createdDiscovery = discovery ?? throw new InvalidDataException("Created scan fixture did not create a discovery service.");
+            Check(vm.IsScanning && createdDiscovery.Status == Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Created,
+                "Created watcher remains guarded after API start times out");
+            await Task.Delay(350);
+            createdDiscovery.CompleteStart();
+            await Eventually(() => !vm.IsScanning
+                && createdDiscovery.Status == Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Stopped,
+                "late Started transition was not caught by the retained auto-stop task");
+            Pass("Created scan start stays unconfirmed and a late Started watcher is eventually auto-stopped");
+        }
+        finally
+        {
+            if (discovery?.Status is Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Started
+                or Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Stopping)
+                discovery.CompleteStop();
+            await vm.DisposeAsync();
+            directory.Delete(true);
+        }
+    }
+
+    private static async Task ScanSourceReplacementCheck()
+    {
+        var directory = Directory.CreateTempSubdirectory("pss-scan-source-offline-");
+        FakeDiscovery? discovery = null;
+        var vm = new PowerSupplyStudio.ViewModels.MainViewModel(
+            new PowerSupplyStudio.Storage.SettingsStore(directory.FullName), () => discovery = new FakeDiscovery(),
+            scanAutoStopTimeout: TimeSpan.FromSeconds(20), scanStopConfirmationTimeout: TimeSpan.FromMilliseconds(100));
+        try
+        {
+            await vm.ApiExecuteExclusiveAsync(
+                () => vm.ApiStartScanOnlyAsync(CancellationToken.None), CancellationToken.None);
+            var staleSource = discovery!;
+            staleSource.DelayStopCompletion = true;
+            var stopping = vm.ApiExecuteExclusiveAsync(
+                () => vm.ApiStopScanOnlyAsync(CancellationToken.None), CancellationToken.None);
+            await Eventually(() => staleSource.Status == Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Stopping,
+                "stale-source fake scan did not enter Stopping");
+
+            Call(vm, "CancelScanAutoStop");
+            Call(vm, "ReplaceDiscoveryService");
+            var currentSource = discovery!;
+            currentSource.Start();
+            Call(vm, "ScheduleScanAutoStop");
+            staleSource.CompleteStop();
+            try
+            {
+                await stopping;
+                throw new InvalidDataException("stale stop completion must not report the replacement scan stopped");
+            }
+            catch (ApiRequestException exception)
+            {
+                Check(exception.Code == "operation_unconfirmed", "stale source completion is not accepted for the current scan");
+            }
+            Check(vm.IsScanning && currentSource.Status == Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Started,
+                "late completion of source A does not clear source B scanning state");
+
+            currentSource.AbortOnStop = true;
+            await vm.ApiExecuteExclusiveAsync(
+                () => vm.ApiStopScanOnlyAsync(CancellationToken.None), CancellationToken.None);
+            Check(!vm.IsScanning && currentSource.Status == Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Aborted,
+                "Aborted is a confirmed terminal inactive state");
+            Pass("stale stop completion cannot clear a replacement scan; Aborted is terminal and idempotent");
+        }
+        finally
+        {
+            if (discovery?.Status is Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Started
+                or Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Stopping)
+                discovery.CompleteStop();
+            await vm.DisposeAsync();
+            directory.Delete(true);
+        }
     }
 
     private static async Task BusyChecks(PowerSupplyStudio.ViewModels.MainViewModel vm, HttpClient http)
