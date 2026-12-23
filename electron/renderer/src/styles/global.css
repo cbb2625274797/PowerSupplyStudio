@@ -170,13 +170,14 @@ button:focus-visible, input:focus-visible { outline: 2px solid rgba(163, 148, 25
 
 .instrument-grid { display: grid; grid-template-columns: minmax(280px, 0.77fr) minmax(420px, 1.45fr); gap: 14px; margin-bottom: 14px; }
 .gauge-panel, .trend-panel { min-height: 295px; }
+.gauge-panel { display: flex; flex-direction: column; }
 .small-state { display: inline-flex; align-items: center; gap: 6px; color: #74717c; font-size: 11px; font-weight: 750; letter-spacing: 0.11em; }
 .small-state i { width: 5px; height: 5px; border-radius: 50%; background: #696670; }
 .small-state-green { color: #83cbb0; }
 .small-state-green i { background: var(--green); }
 .small-state-amber { color: #d4b071; }
 .small-state-amber i { background: var(--amber); }
-.gauge-stage { position: relative; display: grid; width: 100%; height: 182px; margin: 12px auto 3px; place-items: center; }
+.gauge-stage { position: relative; display: grid; flex: 1; width: 100%; height: auto; min-height: 182px; margin: 12px auto 3px; place-items: center; }
 .gauge-readout { position: absolute; z-index: 1; display: grid; place-content: center; gap: 3px; border: 1px solid currentColor; border-radius: 9px; background: #1c1928; box-shadow: 0 4px 14px rgba(0,0,0,0.3); text-align: center; pointer-events: none; user-select: none; }
 .gauge-readout span { font-size: 11px; line-height: 1.2; font-weight: 600; white-space: nowrap; }
 .gauge-readout strong { color: #faf8ff; font-size: 17px; line-height: 1.15; font-weight: 650; font-variant-numeric: tabular-nums; white-space: nowrap; }
@@ -184,7 +185,7 @@ button:focus-visible, input:focus-visible { outline: 2px solid rgba(163, 148, 25
 .gauge-controls { position: absolute; inset: 0; overflow: visible; pointer-events: none; }
 .gauge-slider { outline: none; pointer-events: auto; touch-action: none; user-select: none; cursor: grab; }
 .gauge-slider:active { cursor: grabbing; }
-.gauge-stem { stroke: currentColor; stroke-width: 3; stroke-linecap: round; }
+.gauge-stem { stroke: currentColor; stroke-width: calc(3px * var(--gauge-scale, 1)); stroke-linecap: round; }
 .gauge-grip { fill: currentColor; stroke: #211e30; stroke-width: 2; }
 .gauge-grip-hit { fill: transparent; }
 .gauge-grip-focus { fill: none; stroke: transparent; stroke-width: 2; }
@@ -194,12 +195,12 @@ button:focus-visible, input:focus-visible { outline: 2px solid rgba(163, 148, 25
 .gauge-slider[aria-disabled="true"] .gauge-grip { stroke: #211e30; }
 .gauge-draft-hint { margin: 2px 0 9px; color: #9995a2; font-size: 10px; text-align: center; }
 .gauge-center { position: absolute; display: flex; align-items: center; flex-direction: column; pointer-events: none; }
-.gauge-center[data-adjusting="true"] strong { font-size: 19px; }
-.gauge-center[data-adjusting="true"] .eyebrow { margin-bottom: 2px; letter-spacing: 0; }
-.gauge-center[data-adjusting="true"] .gauge-unit { margin-top: 1px; }
-.gauge-center .eyebrow { margin-bottom: 6px; font-size: 11px; }
-.gauge-center strong { color: #f0edf6; font-size: 32px; font-weight: 550; font-variant-numeric: tabular-nums; letter-spacing: -0.06em; line-height: 1; }
-.gauge-unit { margin-top: 4px; color: #85818e; font-size: 13px; font-weight: 600; letter-spacing: 0.1em; }
+.gauge-center[data-adjusting="true"] strong { font-size: calc(19px * var(--gauge-scale, 1)); }
+.gauge-center[data-adjusting="true"] .eyebrow { margin-bottom: calc(2px * var(--gauge-scale, 1)); letter-spacing: 0; }
+.gauge-center[data-adjusting="true"] .gauge-unit { margin-top: calc(1px * var(--gauge-scale, 1)); }
+.gauge-center .eyebrow { margin-bottom: calc(6px * var(--gauge-scale, 1)); font-size: calc(11px * var(--gauge-scale, 1)); }
+.gauge-center strong { color: #f0edf6; font-size: calc(32px * var(--gauge-scale, 1)); font-weight: 550; font-variant-numeric: tabular-nums; letter-spacing: -0.06em; line-height: 1; }
+.gauge-unit { margin-top: calc(4px * var(--gauge-scale, 1)); color: #85818e; font-size: calc(13px * var(--gauge-scale, 1)); font-weight: 600; letter-spacing: 0.1em; }
 .gauge-legend { display: flex; justify-content: center; gap: 14px; margin: 0 0 13px; color: #777480; font-size: 11px; font-weight: 700; letter-spacing: 0.085em; }
 .gauge-legend span, .trend-legend span { display: inline-flex; align-items: center; gap: 5px; }
 .gauge-legend i, .trend-legend i { display: inline-block; width: 6px; height: 6px; border-radius: 50%; }
@@ -207,10 +208,6 @@ button:focus-visible, input:focus-visible { outline: 2px solid rgba(163, 148, 25
 .legend-rose { background: var(--rose); }
 .legend-amber { background: var(--amber); }
 .legend-green { background: var(--green); }
-.gauge-footer { display: flex; align-items: center; justify-content: space-between; padding-top: 10px; border-top: 1px solid rgba(221,215,240,0.07); color: #6c6975; font-size: 11px; font-weight: 700; letter-spacing: 0.1em; }
-.gauge-footer > span { display: flex; align-items: center; gap: 6px; }
-.gauge-footer strong { color: #b8b3c1; font-size: 13px; font-weight: 600; letter-spacing: 0.02em; }
-.muted-dot { display: inline-block; width: 5px; height: 5px; border-radius: 50%; background: #77737e; }
 .trend-panel { display: flex; flex-direction: column; min-width: 0; }
 .trend-heading { align-items: center; }
 .trend-heading-right { display: flex; align-items: center; gap: 9px; }
@@ -223,8 +220,8 @@ button:focus-visible, input:focus-visible { outline: 2px solid rgba(163, 148, 25
 .trend-legend b { color: #d5d0df; font: 500 12px/1 "Cascadia Mono", Consolas, monospace; font-variant-numeric: tabular-nums; letter-spacing: -0.01em; }
 .trend-open-button { display: inline-flex; align-items: center; gap: 4px; min-height: 24px; padding: 0 7px; border: 1px solid rgba(163,148,255,0.2); border-radius: 6px; color: #c6bafe; background: rgba(163,148,255,0.07); font-size: 11px; font-weight: 650; letter-spacing: 0.04em; white-space: nowrap; cursor: pointer; transition: border-color 150ms var(--ease-out), background 150ms var(--ease-out), color 150ms var(--ease-out); }
 .trend-open-button:hover { border-color: rgba(185,166,255,0.4); color: #efeaff; background: rgba(163,148,255,0.14); }
-.trend-stage { position: relative; flex: 1; min-height: 184px; }
-.trend-canvas { display: block; width: 100%; height: 100%; min-height: 184px; }
+.trend-stage { position: relative; flex: 1; min-height: 184px; overflow: hidden; }
+.trend-canvas { position: absolute; inset: 0; display: block; width: 100%; height: 100%; }
 .chart-empty { position: absolute; inset: 0; display: grid; place-items: center; color: #65626e; font-size: 13px; letter-spacing: 0.04em; pointer-events: none; }
 .skeleton-line { display: block; width: 112px; height: 8px; border-radius: 6px; background: linear-gradient(90deg, rgba(255,255,255,0.03), rgba(255,255,255,0.08), rgba(255,255,255,0.03)); background-size: 180% 100%; animation: skeleton 1.7s ease-in-out infinite; }
 .chart-axis-labels { display: flex; justify-content: space-between; padding: 1px 3px 0; color: #625f6a; font: 12px/1.2 "Segoe UI", sans-serif; font-variant-numeric: tabular-nums; }

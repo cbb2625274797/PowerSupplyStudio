@@ -227,7 +227,6 @@ export function Dashboard({ context, telemetry, samples }: DashboardProps) {
   const commitGrip = (index: number, value: number) => {
     if (setpoint) submit(withGrip(index, value), index);
   };
-  const shown = drag && setpoint ? withGrip(drag.index, Number(drag.value)) : pending ?? setpoint;
   const displayVoltage = drag?.index === 0 ? drag.value : pending ? pending.voltageV.toFixed(3) : voltageDraft;
   const displayCurrent = drag?.index === 1 ? drag.value : pending ? pending.currentLimitA.toFixed(3) : currentDraft;
   const connectionLabel = isPreview
@@ -318,10 +317,6 @@ export function Dashboard({ context, telemetry, samples }: DashboardProps) {
             <span><i className="legend-rose" />电流</span>
             <span><i className="legend-green" />功率</span>
           </div>
-          <div className="gauge-footer">
-            <span><span className="muted-dot" />{drag ? '调节中' : pending ? '确认中' : unconfirmed ? '未确认' : '设定值'}</span>
-            <strong>{shown ? `${shown.voltageV.toFixed(3)} V · ${shown.currentLimitA.toFixed(3)} A` : '--'}</strong>
-          </div>
         </article>
 
         <article className="panel glass-panel trend-panel">
@@ -368,6 +363,7 @@ export function Dashboard({ context, telemetry, samples }: DashboardProps) {
             <label className="setpoint-field"><span>电流上限</span><div><input aria-label="电流上限，单位安培" type="number" min="0" max="10" step="0.001" disabled={locked || !!drag} value={displayCurrent} placeholder="--" onChange={(event) => updateDraft(1, event.target.value)} /><em>A</em></div></label>
             <button className="button button-small button-secondary apply-setpoint" disabled={locked || !!drag || !setpointValid} onClick={applySetpoint}><Zap size={13} />应用</button>
           </div>
+          {unconfirmed && <p className="setpoint-unconfirmed" role="alert">设定值未确认，请核对设备面板后重新读取。</p>}
           <div className="output-control-main">
             <div>
               <span className="control-caption">实测模式 · {modeLabel}</span>

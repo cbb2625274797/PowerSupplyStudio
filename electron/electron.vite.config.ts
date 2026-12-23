@@ -31,10 +31,13 @@ export default defineConfig({
     plugins: [externalizeDepsPlugin()],
     build: {
       rollupOptions: {
-        input: { index: path.resolve(projectRoot, 'preload.ts') },
+        input: {
+          index: path.resolve(projectRoot, 'preload.ts'),
+          diagnostics: path.resolve(projectRoot, 'preload-diagnostics.ts'),
+        },
         output: {
           format: 'cjs',
-          entryFileNames: 'index.cjs',
+          entryFileNames: '[name].cjs',
           chunkFileNames: 'chunks/[name]-[hash].cjs',
         },
       },
@@ -56,7 +59,10 @@ export default defineConfig({
     },
     build: {
       rollupOptions: {
-        input: path.resolve(rendererRoot, 'index.html'),
+        input: {
+          main: path.resolve(rendererRoot, 'index.html'),
+          diagnostics: path.resolve(rendererRoot, 'diagnostics.html'),
+        },
       },
     },
   },

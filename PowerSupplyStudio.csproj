@@ -24,13 +24,11 @@
     <Resource Include="electron\build\icon.ico" />
   </ItemGroup>
 
-  <!-- Include only the opt-in device tool and its local theme dependencies.
-       Hud.xaml's BrightnessPercentConverter lives in ParameterEditor.xaml.cs. -->
+  <!-- Normal Release ships only Electron React UI; no legacy WPF views or controls are compiled.
+       Device diagnostics runs in its own Electron window via DiagnosticPipe. -->
   <ItemGroup Condition="'$(Configuration)' != 'PanelCheck'">
     <Compile Remove="MainWindow.xaml.cs;Views/**/*.cs;Controls/**/*.cs;Converters/**/*.cs;ViewModels/ApiControlViewModel.cs" />
     <Page Remove="MainWindow.xaml;Views/**/*.xaml;Controls/**/*.xaml;Theme/**/*.xaml" />
-    <Compile Include="Views/DeviceView.xaml.cs;Controls/HudAnimation.cs;Controls/HudEmptyState.cs;Controls/ParameterEditor.xaml.cs;Converters/*.cs" />
-    <Page Include="Views/DeviceView.xaml;Controls/ParameterEditor.xaml;Theme/Hud.xaml;Theme/Converters.xaml" />
   </ItemGroup>
 
   <ItemGroup>

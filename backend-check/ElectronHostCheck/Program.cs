@@ -23,8 +23,8 @@ using (var pe = new System.Reflection.PortableExecutable.PEReader(stream))
         var type = metadata.GetTypeDefinition(handle);
         var ns = metadata.GetString(type.Namespace);
         var name = metadata.GetString(type.Name);
-        if (ns == "PowerSupplyStudio.Views" && name != "DeviceView"
-            || ns == "PowerSupplyStudio.Controls" && name is not ("HudAnimation" or "HudEmptyState" or "ParameterEditor" or "BrightnessPercentConverter")
+        if (ns == "PowerSupplyStudio.Views"
+            || ns == "PowerSupplyStudio.Controls"
             || ns == "PowerSupplyStudio.ViewModels" && name == "ApiControlViewModel"
             || ns == "PowerSupplyStudio" && name == "MainWindow")
             throw new InvalidDataException($"Unexpected desktop UI type: {ns}.{name}");

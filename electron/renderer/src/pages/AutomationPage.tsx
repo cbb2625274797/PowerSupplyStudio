@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useRef, useState } from 'react';
-import { Download, OctagonX, Play, Save, Square, Upload } from 'lucide-react';
+import { Download, OctagonX, Play, Square, Upload } from 'lucide-react';
 import type { AutomationPrograms, AutomationSnapshot, SequenceProgram } from '@shared/pss';
 import type { PageContext } from '../pageTypes';
 import { Input, SequenceEditor } from '../automation/SequenceEditor';
@@ -77,7 +77,7 @@ export function AutomationPage({ context }: { context: PageContext }) {
   const progress = Math.round(Math.max(0, Math.min(1, automation?.progress ?? state?.automationProgress ?? 0)) * 100);
   const reason = running ? '运行中，编辑已锁定' : error || (tooLarge ? '程序超过宿主 64 KiB 上限，可保存到本地。'
     : context.isPreview ? '本地预览不运行自动化' : !online ? '宿主不可用，仅可本地编辑'
-    : !synced ? '请先保存到宿主，核对后再运行。' : kind === 'sequence' && programs && !expanded(programs.sequence) ? '请添加步骤。'
+    : kind === 'sequence' && programs && !expanded(programs.sequence) ? '请添加步骤。'
     : !activeSession || !state?.hasTelemetry || !context.canControl ? '需要可控的实时会话和有效遥测。'
     : state.fault?.active || latest?.mode === 'Fault' ? '设备故障，禁止启动。'
     : state.isBusy || busy || reading ? '操作进行中' : '');
@@ -93,7 +93,7 @@ export function AutomationPage({ context }: { context: PageContext }) {
       const next = await readSequence(file);
       if (blocked.current) throw new Error('运行或操作中，已取消导入。');
       replace(next, file.name.replace(/\.json$/i, '').slice(0, 64));
-      setNotice('已导入编辑器，未写入宿主。');
+      setNotice('已导入编辑器，点击运行后生效。');
     } catch (e) { setNotice(message(e)); }
     finally { setReading(false); }
   }
@@ -107,17 +107,14 @@ export function AutomationPage({ context }: { context: PageContext }) {
     try { persist(remember(library, kind, programs, fileName), '已保存到本地，未写入宿主。'); }
     catch (e) { setNotice(message(e)); }
   }
-  function save() {
-    if (locked || !programs || !online || tooLarge) return;
-    context.runAction(`保存${labels[kind]}到宿主`, async () => {
-      const result = await window.pss.saveAutomation(kind, programs);
-      if (result.ok) persist(remember(library, kind, programs), '已更新本地恢复副本。');
-      return result;
-    });
-  }
   function run() {
     if (locked || reason || !programs || !sessionId) return;
-    context.runAction(`运行${labels[kind]}`, () => window.pss.runAutomation(kind, sessionId, programs[kind]));
+    const target = programs[kind];
+    if (!initial.error) {
+      // Keep a local recovery copy even if host confirmation or startup later fails.
+      try { setLibrary(saveLibrary(window.localStorage, remember(library, kind, programs))); } catch { /* 宿主回读仍是运行依据 */ }
+    }
+    context.runAction(`运行${labels[kind]}`, () => window.pss.runAutomation(kind, sessionId, target));
   }
   const unit = sweep.target === 'Voltage' ? 'V' : 'A';
   return <div className="page-view au-page">
@@ -147,7 +144,6 @@ export function AutomationPage({ context }: { context: PageContext }) {
           <small>{summary}</small></div>
         <fieldset disabled={locked}>
           <div className="au-row au-save">
-            <button className="button button-primary" disabled={!programs || !online || tooLarge} onClick={save}><Save />保存到宿主</button>
             <button disabled={!programs || !!initial.error} onClick={() => local()}>保存到本地</button>
             <button disabled={!online || !host || synced} onClick={() => {
               try {
@@ -158,9 +154,9 @@ export function AutomationPage({ context }: { context: PageContext }) {
                 setNotice('已载入宿主快照，未修改本地副本。');
               } catch (e) { setNotice(message(e)); }
             }}>载入宿主快照</button>
-            <small>{synced && online ? '与宿主快照一致' : '未同步到宿主'}</small>
+            <small>{synced && online ? '与上次运行内容一致' : '点击运行时将自动应用当前编辑'}</small>
           </div>
-          <small>上次保存的各类程序会在重启后恢复到编辑器，不自动下发或运行。</small>
+          <small>直接点击左侧「运行」即可启动当前编辑的程序，无需先保存。上次运行的内容会保留在本地，重启后恢复到编辑器，不自动运行。</small>
           {initial.error && <p role="alert">{initial.error}</p>}
           {notice && <p role="status">{notice}</p>}
           {error && <p role="alert">{error}</p>}

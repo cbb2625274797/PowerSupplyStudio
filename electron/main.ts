@@ -4,6 +4,7 @@ import { createDp200Bridge, Dp200Error, dp200HostError } from './src/dp200Bridge
 import type { AgentCopyStatus, Dp200Api, Dp200Reply } from './src/shared/pss';
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
+import net from 'node:net';
 import type {
   ActionResult,
   AppState,
@@ -73,6 +74,7 @@ interface HostBootstrapCredentials {
   token: string;
   desktopTools: boolean;
   instanceId: string | null;
+  diagPipe: string | null;
 }
 
 interface ApiState {
@@ -413,9 +415,21 @@ class HttpHostBridge implements HostBridge {
         return { ok: true, message: `${program} 程序已保存。`, commandSent: false };
       }
       case 'run-automation': {
+        const expectedSessionId = action.expectedSessionId;
+        if (this.state?.sessionId !== expectedSessionId) throw new Error('设备会话已变化，未运行。请重新核对当前状态。');
+        // The API starts the host in-memory program; write the draft if needed, verify, then start once.
+        const writeProgram = async () => {
+          const saved = record(await this.request(`/api/v1/automation/programs/${action.program}`, 'PUT', action.expectedProgram, true));
+          return record(saved.programs ?? saved)[action.program];
+        };
         const programs = record(await this.request('/api/v1/automation/programs'));
-        if (!sameProgram(programs[action.program], action.expectedProgram)) throw new Error('宿主程序与当前编辑内容不同，未运行。请先保存并核对。');
-        return this.mutate('/api/v1/automation/run', 'POST', { expectedSessionId: action.expectedSessionId, program: action.program });
+        let confirmed = sameProgram(programs[action.program], action.expectedProgram);
+        if (!confirmed) {
+          confirmed = sameProgram(await writeProgram(), action.expectedProgram);
+          if (!confirmed) throw new Error('宿主程序回读与当前编辑内容不一致，未运行。');
+        }
+        // Never start after a failed or unconfirmed program write; run failures are not retried here.
+        return this.mutate('/api/v1/automation/run', 'POST', { expectedSessionId, program: action.program });
       }
       case 'stop-automation': return this.mutate('/api/v1/automation/stop', 'POST', { expectedSessionId: this.session() });
       case 'save-trigger-config': return this.mutate('/api/v1/trigger/config', 'PUT', action.config);
@@ -573,7 +587,9 @@ class HostController {
       if (endpoint.protocol !== 'http:' || endpoint.hostname !== '127.0.0.1' || endpoint.port === ''
         || endpoint.pathname !== '/' || endpoint.search !== '' || endpoint.hash !== '' || endpoint.username !== '' || endpoint.password !== '') return;
       const instanceId = typeof record.instanceId === 'string' && /^[a-f0-9]{32}$/.test(record.instanceId) ? record.instanceId : null;
-      this.bootstrap = { endpoint: endpoint.toString(), token: record.token, desktopTools: record.desktopTools === true, instanceId };
+      const diagPipe = typeof record.diagPipeName === 'string' && /^PowerSupplyStudio\.Diag\.\d+$/.test(record.diagPipeName)
+        ? record.diagPipeName : null;
+      this.bootstrap = { endpoint: endpoint.toString(), token: record.token, desktopTools: record.desktopTools === true, instanceId, diagPipe };
       this.bridge = new HttpHostBridge(this.bootstrap);
       this.autoRestartAttempts = 0;
       this.processExited = false;
@@ -750,7 +766,7 @@ class HostController {
   }
 
   async openDesktopTool(tool: unknown): Promise<void> {
-    if (tool !== 'log' && tool !== 'device' && tool !== 'simulation') throw new Error('未知的桌面工具。');
+    if (tool !== 'log' && tool !== 'simulation') throw new Error('未知的桌面工具。');
     const child = this.child;
     const pipe = child?.stdin;
     if (!this.bootstrap?.desktopTools || !this.bridge || this.shuttingDown || !pipe?.writable || pipe.destroyed)
@@ -762,6 +778,28 @@ class HostController {
         else resolve();
       });
     });
+  }
+
+  async queryDiagnostics(command: string): Promise<unknown> {
+    if (!['snapshot', 'gatt', 'stop-measure', 'resume-measure'].includes(command))
+      throw new Error('未知的诊断命令。');
+    const child = this.child;
+    const pipeName = this.bootstrap?.diagPipe;
+    if (!child || this.shuttingDown || !pipeName) throw new Error('诊断桥接未就绪，请确认宿主正在运行。');
+    const result = await sendDiagnosticRequest(pipeName, { id: crypto.randomUUID().replaceAll('-', ''), command });
+    if (child !== this.child || this.bootstrap?.diagPipe !== pipeName) throw new Error('宿主已切换，请重新读取。');
+    return result;
+  }
+
+  openDiagnostics(): { ok: true } | { ok: false; message: string } {
+    if (!this.child || !this.bootstrap?.diagPipe || this.shuttingDown)
+      return { ok: false, message: '本机宿主未就绪，无法打开设备诊断窗口。' };
+    try {
+      openDiagnosticsWindow();
+      return { ok: true };
+    } catch {
+      return { ok: false, message: '无法打开诊断窗口。' };
+    }
   }
 
   async action(action: HostAction): Promise<ActionResult> {
@@ -951,6 +989,15 @@ function registerIpcHandlers(): void {
   on(IPC_CHANNELS.getTriggerStatus, () => hostController.getTriggerStatus());
   on(IPC_CHANNELS.getTriggerSamples, (id: string, cursor: number, limit: number) => hostController.getTriggerSamples(id, cursor, limit));
   on(IPC_CHANNELS.openDesktopTool, (tool: unknown) => hostController.openDesktopTool(tool));
+  on(IPC_CHANNELS.openDiagnostics, () => hostController.openDiagnostics());
+  ipcMain.handle(IPC_CHANNELS.diagCommand, (event, command: unknown) => {
+    if (event.senderFrame !== event.sender.mainFrame || !diagnosticsWindow
+      || event.sender !== diagnosticsWindow.webContents || !isTrustedDiagnosticsUrl(event.senderFrame.url)) {
+      throw new Error('已拒绝非诊断窗口的访问。');
+    }
+    if (typeof command !== 'string' || !DIAG_COMMANDS.has(command)) throw new Error('未知的诊断命令。');
+    return hostController.queryDiagnostics(command);
+  });
   on(IPC_CHANNELS.getTriggerCaptures, () => hostController.getTriggerCaptures());
   on(IPC_CHANNELS.copyAgentPrompt, () => hostController.copyAgentPrompt());
   on(IPC_CHANNELS.copyApiToken, () => hostController.copyApiToken());
@@ -1004,6 +1051,101 @@ async function registerApplicationProtocol(): Promise<void> {
       return new Response('未找到', { status: 404 });
     }
   });
+}
+
+const DIAGNOSTIC_MAX_RESPONSE = 4 * 1024 * 1024;
+let diagnosticsWindow: BrowserWindow | null = null;
+let diagRequestPending = 0;
+const DIAG_COMMANDS = new Set(['snapshot', 'gatt', 'stop-measure', 'resume-measure']);
+
+function sendDiagnosticRequest(pipeName: string, payload: { id: string; command: string }): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    if (diagRequestPending >= 6) { reject(new Error('诊断请求较多，请稍后再试。')); return; }
+    diagRequestPending += 1;
+    const socket = net.createConnection({ path: `\\\\.\\pipe\\${pipeName}` });
+    let buffer = '';
+    let settled = false;
+    const finish = (error?: Error, value?: unknown) => {
+      if (settled) return;
+      settled = true;
+      diagRequestPending -= 1;
+      socket.destroy();
+      if (error) reject(error); else resolve(value);
+    };
+    socket.setTimeout(15000, () => finish(new Error('诊断请求超时。')));
+    socket.on('error', () => finish(new Error('诊断连接不可用。')));
+    socket.on('connect', () => {
+      socket.write(JSON.stringify(payload) + '\n', 'utf8', error => {
+        if (error) finish(new Error('诊断请求发送失败。'));
+      });
+    });
+    socket.on('data', (chunk: Buffer) => {
+      buffer += chunk.toString('utf8');
+      if (buffer.length > DIAGNOSTIC_MAX_RESPONSE) { finish(new Error('诊断响应过大。')); return; }
+      const newline = buffer.indexOf('\n');
+      if (newline < 0) return;
+      try {
+        const parsed = JSON.parse(buffer.slice(0, newline)) as { id?: string; ok?: boolean; snapshot?: unknown; message?: string };
+        if (parsed.id !== payload.id) { finish(new Error('诊断响应不匹配。')); return; }
+        finish(undefined, parsed.ok ? { ok: true, snapshot: parsed.snapshot } : { ok: false, message: parsed.message || '诊断操作未完成。' });
+      } catch {
+        finish(new Error('诊断响应格式无效。'));
+      }
+    });
+  });
+}
+
+function openDiagnosticsWindow(): void {
+  if (diagnosticsWindow && !diagnosticsWindow.isDestroyed()) {
+    if (diagnosticsWindow.isMinimized()) diagnosticsWindow.restore();
+    diagnosticsWindow.focus();
+    return;
+  }
+  const window = new BrowserWindow({
+    width: 1180,
+    height: 820,
+    minWidth: 880,
+    minHeight: 600,
+    title: '设备诊断 · Power Supply Studio',
+    icon: path.join(__dirname, '../../build/icon.ico'),
+    backgroundColor: '#0b0b0f',
+    autoHideMenuBar: true,
+    show: false,
+    webPreferences: {
+      preload: path.join(__dirname, '../preload/diagnostics.cjs'),
+      contextIsolation: true,
+      sandbox: true,
+      nodeIntegration: false,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
+      webviewTag: false,
+    },
+  });
+  diagnosticsWindow = window;
+  window.webContents.session.setPermissionCheckHandler(() => false);
+  window.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
+  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  window.webContents.on('will-navigate', (event, targetUrl) => {
+    if (!isTrustedDiagnosticsUrl(targetUrl)) event.preventDefault();
+  });
+  window.once('ready-to-show', () => window.show());
+  window.on('closed', () => { if (diagnosticsWindow === window) diagnosticsWindow = null; });
+
+  const devRendererUrl = !app.isPackaged && process.env.ELECTRON_RENDERER_URL;
+  if (devRendererUrl && isTrustedRendererUrl(devRendererUrl)) {
+    void window.loadURL(`${DEV_RENDERER_ORIGIN}/diagnostics.html`);
+  } else {
+    void window.loadURL('pss://app/diagnostics.html');
+  }
+}
+
+function isTrustedDiagnosticsUrl(rawUrl: string): boolean {
+  if (!isTrustedRendererUrl(rawUrl)) return false;
+  try {
+    return new URL(rawUrl).pathname.endsWith('/diagnostics.html');
+  } catch {
+    return false;
+  }
 }
 
 function createWindow(): BrowserWindow {
@@ -1088,6 +1230,8 @@ app.on('will-quit', () => {
   ipcMain.removeHandler(IPC_CHANNELS.getTriggerCaptures);
   ipcMain.removeHandler(IPC_CHANNELS.getTriggerSamples);
   ipcMain.removeHandler(IPC_CHANNELS.openDesktopTool);
+  ipcMain.removeHandler(IPC_CHANNELS.openDiagnostics);
+  ipcMain.removeHandler(IPC_CHANNELS.diagCommand);
   ipcMain.removeHandler(IPC_CHANNELS.copyAgentPrompt);
   ipcMain.removeHandler(IPC_CHANNELS.copyApiToken);
   ipcMain.removeHandler(IPC_CHANNELS.restartHost);

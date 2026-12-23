@@ -77,6 +77,7 @@ function fixture(t, ...replies) {
     'node:path': { default: { dirname: () => '/offline' } }, 'node:url': { fileURLToPath: () => '/offline/main.js' },
     'node:child_process': { spawn: forbid('child process') }, 'node:fs': { existsSync: forbid('filesystem') },
     'node:fs/promises': { readFile: forbid('filesystem') },
+    'node:net': { createConnection: forbid('diagnostic pipe') },
   };
   const { hostController: controller, HttpHostBridge, registerIpcHandlers } = loadMain(imports, async (url, init) => {
     assert.equal(url.origin, new URL(endpoint).origin);
@@ -189,38 +190,57 @@ function reorderKeys(value) {
   return value;
 }
 
-test('程序运行：忽略对象键顺序，三种程序均核对宿主内容及当前会话后仅运行一次', async t => {
+test('程序直接运行：草稿未保存时自动写入内存并核对一致后仅启动一次', async t => {
+  const draftsByKind = {
+    sequence: { ...programs.sequence, loop: true, loopCount: 2 },
+    sweep: { ...programs.sweep, stop: 8 },
+    timer: { ...programs.timer, totalSeconds: 12 },
+  };
+  for (const [program, draft] of Object.entries(draftsByKind)) {
+    const f = fixture(t, state, programs, { ...programs, [program]: draft }, operation());
+    assert.equal((await f.api.runAutomation(program, sessionId, structuredClone(draft))).ok, true);
+    assert.deepEqual(f.routes(), [getState, getPrograms, `PUT /api/v1/automation/programs/${program}`, 'POST /api/v1/automation/run']);
+    assert.deepEqual(f.bodies(), [draft, { expectedSessionId: sessionId, program }]);
+  }
+});
+
+test('程序直接运行：草稿已与宿主一致时不重复写入，忽略对象键顺序', async t => {
   for (const program of ['sequence', 'sweep', 'timer']) {
-    const f = fixture(t, state, reorderKeys(programs), operation());
+    const f = fixture(t, state, { ...programs, [program]: reorderKeys(programs[program]) }, operation());
     assert.equal((await f.api.runAutomation(program, sessionId, structuredClone(programs[program]))).ok, true);
     assert.deepEqual(f.routes(), [getState, getPrograms, 'POST /api/v1/automation/run']);
     assert.deepEqual(f.bodies(), [{ expectedSessionId: sessionId, program }]);
   }
 });
 
-test('程序运行：步骤/分组顺序、数值、null、输出策略或字段变化都阻止运行', async t => {
-  const variants = [
-    p => p.groups.reverse(), p => p.groups[0].steps.reverse(),
-    p => { p.groups[0].steps[0].voltage = 6; }, p => { p.groups[0].steps[1].voltage = 0; },
-    p => { p.groups[0].steps[0].voltage = '5'; }, p => { p.outputOffAtEnd = false; },
-    p => { delete p.loopCount; }, p => { p.extra = true; },
-  ];
-  for (const change of variants) {
-    const sequence = structuredClone(programs.sequence);
-    change(sequence);
-    const f = fixture(t, state, { ...programs, sequence });
-    await assert.rejects(f.api.runAutomation('sequence', sessionId, programs.sequence), /宿主程序.*不同/);
-    assert.deepEqual(f.routes(), [getState, getPrograms]);
+test('程序直接运行：写入失败、回读不一致、宿主拒绝时绝不启动也不自动重试', async t => {
+  const edited = { ...programs.timer, totalSeconds: 9 };
+  for (const replies of [
+    [state, programs, { status: 409, body: { code: 'busy', message: 'busy' } }],
+    [state, programs, new Error('fake write timeout')],
+    [state, programs, programs],
+    [state, programs, { ...programs, timer: { ...edited, totalSeconds: 99 } }],
+  ]) {
+    const f = fixture(t, ...replies);
+    await assert.rejects(f.api.runAutomation('timer', sessionId, edited));
+    assert.ok(!f.routes().includes('POST /api/v1/automation/run'), f.routes().join(','));
   }
-  const f = fixture(t, state, { sweep: programs.sweep });
-  await assert.rejects(f.api.runAutomation('sequence', sessionId, programs.sequence), /宿主程序.*不同/);
-  assert.deepEqual(f.routes(), [getState, getPrograms]);
+  // Startup timeout or unconfirmed result is never retried automatically.
+  const timeout = fixture(t, state, programs, operation());
+  // Already synced: state, programs, run.
+  assert.equal((await timeout.api.runAutomation('timer', sessionId, programs.timer)).ok, true);
+  for (const reply of [new Error('fake run timeout'), { ...operation(), outcome: 'pending' }]) {
+    const f = fixture(t, state, programs, reply);
+    await assert.rejects(f.api.runAutomation('timer', sessionId, programs.timer), /未完成|未确认/);
+    assert.deepEqual(f.routes(), [getState, getPrograms, 'POST /api/v1/automation/run']);
+  }
 });
 
-test('程序运行/停止：旧会话在读取程序或发送停止前被拒绝', async t => {
+test('程序运行/停止：旧会话在写入、读取或发送前被拒绝', async t => {
+  const edited = { ...programs.timer, totalSeconds: 9 };
   for (const method of ['run', 'stop']) {
     const f = fixture(t, { ...state, sessionId: otherSession });
-    await assert.rejects(method === 'run' ? f.api.runAutomation('timer', sessionId, programs.timer) : f.api.stopAutomation(sessionId), /会话/);
+    await assert.rejects(method === 'run' ? f.api.runAutomation('timer', sessionId, edited) : f.api.stopAutomation(sessionId), /会话/);
     assert.deepEqual(f.routes(), [getState]);
   }
   const f = fixture(t, state, operation({ ...state, isAutomationRunning: false }));
@@ -229,32 +249,16 @@ test('程序运行/停止：旧会话在读取程序或发送停止前被拒绝'
   assert.deepEqual(f.bodies(), [{ expectedSessionId: sessionId }]);
 });
 
-test('程序保存：只提交选中程序，不隐式运行；非法类型或缺失快照在 IPC 拒绝', async t => {
-  const f = fixture(t, programs.sequence, programs.sweep, programs.timer);
-  for (const program of ['sequence', 'sweep', 'timer']) {
-    const result = await f.api.saveAutomation(program, programs);
-    assert.equal(result.ok, true);
-    assert.equal(result.commandSent, false);
-  }
-  assert.deepEqual(f.routes(), ['sequence', 'sweep', 'timer'].map(kind => `PUT /api/v1/automation/programs/${kind}`));
-  assert.deepEqual(f.bodies(), Object.values(programs));
+test('程序保存/直接运行：动作白名单拒绝非法类型或缺失字段', async t => {
+  const f = fixture(t, state, programs, operation());
   for (const action of [
     { type: 'run-automation', program: 'unknown', expectedSessionId: sessionId, expectedProgram: {} },
-    { type: 'run-automation', program: 'timer', expectedSessionId: sessionId, expectedProgram: null },
+    { type: 'run-automation', program: 'timer', expectedSessionId: sessionId },
     { type: 'run-automation', program: 'timer', expectedSessionId: 'none', expectedProgram: programs.timer },
-    { type: 'save-automation', program: 'timer', programs: { timer: programs.timer } },
-    { type: 'save-automation', program: 'timer', programs: { ...programs, timer: [] } },
   ]) await assert.rejects(f.dispatch(action));
+  assert.equal(f.requests.length, 0);
+  await f.api.runAutomation('timer', sessionId, programs.timer);
   assert.equal(f.requests.length, 3);
-});
-
-test('程序运行：读取失败或宿主未确认时不自动保存/重试程序', async t => {
-  const unavailable = fixture(t, state, new Error('fake program read failure'));
-  await assert.rejects(unavailable.api.runAutomation('timer', sessionId, programs.timer), /未完成/);
-  assert.deepEqual(unavailable.routes(), [getState, getPrograms]);
-  const pending = fixture(t, state, programs, { ...operation(), outcome: 'pending' });
-  await assert.rejects(pending.api.runAutomation('timer', sessionId, programs.timer), /未确认/);
-  assert.deepEqual(pending.routes(), [getState, getPrograms, 'POST /api/v1/automation/run']);
 });
 
 // Local presets are application settings, not DP200 device preset transactions.
@@ -431,8 +435,8 @@ test('仿真限制/清故障：宿主拒绝或未确认时不改用其他控制�
 test('宿主工具：仅三种固定命令，以单个换行结束，不发送 HTTP 或启动进程', async t => {
   const f = fixture(t);
   f.desktop();
-  for (const tool of ['log', 'device', 'simulation']) assert.equal(await f.api.openDesktopTool(tool), undefined);
-  assert.deepEqual(f.writes, ['open-log-tools\n', 'open-device-tools\n', 'open-simulation-tools\n']);
+  for (const tool of ['log', 'simulation']) assert.equal(await f.api.openDesktopTool(tool), undefined);
+  assert.deepEqual(f.writes, ['open-log-tools\n', 'open-simulation-tools\n']);
   assert.deepEqual(f.routes(), []);
 });
 
@@ -468,7 +472,7 @@ test('宿主工具：无桥接、无子进程/管道、退出中或管道不可�
     const f = fixture(t);
     f.desktop();
     change(f);
-    await assert.rejects(f.api.openDesktopTool('device'), /不支持此工具/);
+    await assert.rejects(f.api.openDesktopTool('log'), /不支持此工具/);
     assert.deepEqual(f.writes, []);
     assert.deepEqual(f.routes(), []);
   }

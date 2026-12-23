@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { KeyboardEvent, PointerEvent } from 'react';
+import type { CSSProperties, KeyboardEvent, PointerEvent } from 'react';
 import type { Telemetry, TelemetrySample } from '@shared/pss';
 
 interface InstrumentGaugeProps {
@@ -44,6 +44,9 @@ export function InstrumentGauge({ telemetry, voltageDraft, currentDraft, disable
     element: SVGGElement;
   } | null>(null);
   const drafts = [voltageDraft, currentDraft];
+  // Scale the whole dial proportionally with its stage so it stays balanced
+  // when the panel stretches on large/fullscreen windows. At 182 px this is 1.
+  const scale = Math.max(0.7, Math.min(size.width, size.height) / 182);
   const draftValue = (index: number) => clamp(Number(drafts[index]) || 0, 0, gaugeScale[index]);
   const endDrag = () => {
     const drag = dragRef.current;
@@ -169,8 +172,11 @@ export function InstrumentGauge({ telemetry, voltageDraft, currentDraft, disable
 
       const cx = width / 2;
       const cy = height / 2;
+      const unit = Math.max(0.7, Math.min(width, height) / 182);
       const maxRadius = Math.min(width, height) * 0.395;
-      const radii = [maxRadius, maxRadius - 17, maxRadius - 34];
+      const ringGap = 17 * unit;
+      const ringWidth = 7 * unit;
+      const radii = [maxRadius, maxRadius - ringGap, maxRadius - ringGap * 2];
       let animating = false;
 
       targets.forEach((rawValue, index) => {
@@ -186,7 +192,7 @@ export function InstrumentGauge({ telemetry, voltageDraft, currentDraft, disable
         context.beginPath();
         context.arc(cx, cy, radius, -Math.PI / 2, Math.PI * 1.5);
         context.strokeStyle = 'rgba(218, 213, 237, 0.09)';
-        context.lineWidth = 7;
+        context.lineWidth = ringWidth;
         context.lineCap = 'round';
         context.stroke();
 
@@ -197,7 +203,7 @@ export function InstrumentGauge({ telemetry, voltageDraft, currentDraft, disable
         context.beginPath();
         context.arc(cx, cy, radius, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * values[index]);
         context.strokeStyle = gradient;
-        context.lineWidth = 7;
+        context.lineWidth = ringWidth;
         context.lineCap = 'round';
         context.stroke();
       });
@@ -221,15 +227,16 @@ export function InstrumentGauge({ telemetry, voltageDraft, currentDraft, disable
   const grips = drafts.map((_, index) => {
     const value = draftValue(index);
     const angle = -Math.PI / 2 + value / gaugeScale[index] * Math.PI * 2;
-    const radius = Math.min(size.width, size.height) * 0.395 - index * 17;
-    const x = size.width / 2 + Math.cos(angle) * (radius + 10);
-    const y = size.height / 2 + Math.sin(angle) * (radius + 10);
+    const radius = Math.min(size.width, size.height) * 0.395 - index * 17 * scale;
+    const offset = 10 * scale;
+    const x = size.width / 2 + Math.cos(angle) * (radius + offset);
+    const y = size.height / 2 + Math.sin(angle) * (radius + offset);
     return { index, value, angle, radius, x, y, unit: index === 0 ? 'V' : 'A' };
   });
   const grip = activeGrip && !disabled ? grips[activeGrip.index] : null;
 
   return (
-    <div ref={stageRef} className="gauge-stage">
+    <div ref={stageRef} className="gauge-stage" style={{ '--gauge-scale': scale } as CSSProperties}>
       <canvas ref={canvasRef} className="instrument-gauge" aria-hidden="true" />
       <svg className="gauge-controls" width={size.width} height={size.height} role="group" aria-label="设定值草稿控制">
         {grips.map(({ index, value, angle, radius, x, y, unit }) => {
@@ -246,9 +253,9 @@ export function InstrumentGauge({ telemetry, voltageDraft, currentDraft, disable
               {!activeGrip && <title>{`${index === 0 ? '电压' : '电流'}草稿 ${value.toFixed(3)} ${unit} · 按住 Shift 吸附整数`}</title>}
               <line className="gauge-stem" x1={size.width / 2 + Math.cos(angle) * radius}
                 y1={size.height / 2 + Math.sin(angle) * radius} x2={x} y2={y} />
-              <circle className="gauge-grip-focus" cx={x} cy={y} r={10} />
-              <circle className="gauge-grip" cx={x} cy={y} r={5} />
-              <circle className="gauge-grip-hit" cx={x} cy={y} r={10} />
+              <circle className="gauge-grip-focus" cx={x} cy={y} r={10 * scale} />
+              <circle className="gauge-grip" cx={x} cy={y} r={5 * scale} />
+              <circle className="gauge-grip-hit" cx={x} cy={y} r={10 * scale} />
             </g>
           );
         })}

@@ -20,6 +20,7 @@ internal static class ElectronHostBootstrap
         DirectoryInfo? isolatedData = null;
         MainViewModel? viewModel = null;
         ApiHost? apiHost = null;
+        DiagnosticPipe? diagnosticPipe = null;
         var exitCode = 0;
 
         try
@@ -41,7 +42,8 @@ internal static class ElectronHostBootstrap
             using var tools = new DesktopToolWindows(viewModel, hardwareEnabled: !skipHardwareStartup);
             // Declared after tools so the record is removed before tool/host teardown.
             using var runtimeRegistry = await TryRegisterRuntimeAsync(endpoint, skipHardwareStartup);
-            PublishReady(endpoint, apiHost.Token, runtimeRegistry?.InstanceId);
+            diagnosticPipe = new DiagnosticPipe(viewModel);
+            PublishReady(endpoint, apiHost.Token, runtimeRegistry?.InstanceId, diagnosticPipe.PipeName);
             // Keep blocking pipe reads off the VM dispatcher. One dispatch at a time
             // also bounds pending work if the parent sends repeated activation lines.
             await Task.Run(() => ElectronToolPipe.Listen(Console.OpenStandardInput(), tools.Open));
@@ -53,6 +55,7 @@ internal static class ElectronHostBootstrap
         }
         finally
         {
+            try { diagnosticPipe?.Dispose(); } catch { }
             viewModel?.ApiMarkStopping();
             if (apiHost is not null)
             {
@@ -119,7 +122,7 @@ internal static class ElectronHostBootstrap
         public void Dispose() { }
     }
 
-    internal static void PublishReady(string endpoint, string token, string? instanceId = null)
+    internal static void PublishReady(string endpoint, string token, string? instanceId = null, string? diagPipeName = null)
     {
         if (!Console.IsInputRedirected || !Console.IsOutputRedirected)
             throw new InvalidOperationException("Electron host requires redirected standard input and output.");
@@ -131,7 +134,7 @@ internal static class ElectronHostBootstrap
             throw new InvalidOperationException("API host did not provide a valid process token.");
 
         Console.Out.WriteLine(ReadyPrefix + JsonSerializer.Serialize(
-            new BootstrapMessage(endpoint, token, InstanceId: instanceId), JsonOptions));
+            new BootstrapMessage(endpoint, token, InstanceId: instanceId, DiagPipeName: diagPipeName), JsonOptions));
         Console.Out.Flush();
     }
 
@@ -149,6 +152,6 @@ internal static class ElectronHostBootstrap
         }
     }
 
-    private sealed record BootstrapMessage(string Endpoint, string Token, bool DesktopTools = true, string? InstanceId = null);
+    private sealed record BootstrapMessage(string Endpoint, string Token, bool DesktopTools = true, string? InstanceId = null, string? DiagPipeName = null);
     private sealed record FailureMessage(string Code);
 }

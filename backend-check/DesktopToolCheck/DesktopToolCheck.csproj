@@ -11,9 +11,5 @@
   <!-- No app reference, API, BLE, persistent storage or startup code. -->
   <ItemGroup>
     <Compile Include="../../ElectronToolPipe.cs;../../DesktopToolWindows.cs;../../SimulationToolWindow.cs" />
-    <Compile Include="../../Views/DeviceView.xaml.cs;../../Controls/HudAnimation.cs;../../Controls/HudEmptyState.cs;../../Controls/ParameterEditor.xaml.cs;../../Converters/*.cs" />
-    <Page Include="../../Views/DeviceView.xaml" Link="Views/DeviceView.xaml" />
-    <Page Include="../../Controls/ParameterEditor.xaml" Link="Controls/ParameterEditor.xaml" />
-    <Page Include="../../Theme/*.xaml" Link="Theme/%(Filename)%(Extension)" />
   </ItemGroup>
 </Project>

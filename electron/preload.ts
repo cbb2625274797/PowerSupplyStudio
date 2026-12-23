@@ -50,6 +50,7 @@ const api: PssApi = {
   setSimulationLimits: (expectedSessionId, ovp, ocp, opp) => invokeAction({ type: 'simulation-limits', expectedSessionId, ovp, ocp, opp }),
   clearSimulationFault: (expectedSessionId) => invokeAction({ type: 'clear-simulation-fault', expectedSessionId }),
   openDesktopTool: (tool) => ipcRenderer.invoke(IPC_CHANNELS.openDesktopTool, tool),
+  openDiagnostics: () => ipcRenderer.invoke(IPC_CHANNELS.openDiagnostics),
   setSetpoint: (setpoint, expectedSessionId, baseline) => invokeAction({ type: 'set-setpoint', setpoint, expectedSessionId, baseline }),
   setRecording: (enabled) => invokeAction({ type: 'set-recording', enabled }),
   applyPreset: (presetId) => invokeAction({ type: 'apply-preset', presetId }),

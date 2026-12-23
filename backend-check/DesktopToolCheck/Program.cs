@@ -5,7 +5,6 @@ using System.Windows;
 using System.Windows.Controls;
 using PowerSupplyStudio.Core;
 using PowerSupplyStudio.ViewModels;
-using PowerSupplyStudio.Views;
 
 namespace PowerSupplyStudio;
 
@@ -21,12 +20,6 @@ internal static class Program
         using (var tools = new DesktopToolWindows(vm, hardwareEnabled: true))
         {
             Check(app.Windows.Count == 0, "windowless startup");
-            var device = tools.GetOrCreate(DesktopTool.Device);
-            Check(device.Content is DeviceView && device.DataContext == vm, "compiled DeviceView with existing VM");
-            Check(tools.GetOrCreate(DesktopTool.Device) == device, "single instance");
-            device.Close();
-            Check(tools.GetOrCreate(DesktopTool.Device) != device && !app.Dispatcher.HasShutdownStarted, "reopen after close");
-            Check(app.Resources.MergedDictionaries.Count == 2, "no duplicate resources");
             var log = tools.GetOrCreate(DesktopTool.Log);
             var panel = (DockPanel)log.Content;
             var grid = (DataGrid)panel.Children[1];
@@ -38,8 +31,7 @@ internal static class Program
             Check(app.Windows.Cast<Window>().All(window => !window.IsVisible), "isolated checks never show a window");
         }
         Check(app.Windows.Count == 0, "cleanup");
-        using (var disabled = new DesktopToolWindows(vm, hardwareEnabled: false))
-            Check(disabled.GetOrCreate(DesktopTool.Device).Content is TextBlock, "no hardware command surface");
+        Check(Enum.GetNames<DesktopTool>().OrderBy(x => x).SequenceEqual(new[] { "Log", "Simulation" }), "device tool removed from WPF");
         Console.WriteLine("PASS: hidden test windows, compiled resources, single instance, VM isolation, logs and simulation guards.");
     }
 
@@ -101,7 +93,7 @@ internal static class Program
         }
         Expect("");
         Expect("open-device-tools");
-        Expect("open-device-tools\nopen-simulation-tools\nopen-log-tools\nopen-log-tools\n", DesktopTool.Device, DesktopTool.Simulation, DesktopTool.Log, DesktopTool.Log);
+        Expect("open-device-tools\nopen-simulation-tools\nopen-log-tools\nopen-log-tools\n", DesktopTool.Simulation, DesktopTool.Log, DesktopTool.Log);
         Expect("open-log-tools\n\nopen-device-tools\n", DesktopTool.Log);
         Expect("\uFEFFopen-device-tools\nopen-device-tools\r\n OPEN-LOG-TOOLS\nopen-log-tools \nopen-log-tools\0\nopen-simulation-tools 1\nopen-log-tools\n", DesktopTool.Log);
         Expect(new string('x', 65536) + "open-device-tools\nopen-simulation-tools\n", DesktopTool.Simulation);

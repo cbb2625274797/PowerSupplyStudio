@@ -95,6 +95,15 @@ public sealed partial class BleSession : IDeviceSession
 
     public IReadOnlyList<GattServiceItem> Services { get; private set; } = Array.Empty<GattServiceItem>();
 
+    // Read-only native service handles for the Electron diagnostic window; never mutates
+    // manual subscription caches used by the legacy GATT tool.
+    internal IReadOnlyList<GattDeviceService> GetNativeServicesSnapshot()
+    {
+        lock (_stateGate) return _gattServices.ToArray();
+    }
+
+    internal bool MatchesDp200Service() => MatchesDp200();
+
     public event Action<TelemetrySample>? TelemetryReceived;
 
     public event Action<string, string>? LogMessage;

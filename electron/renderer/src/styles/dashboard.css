@@ -8,6 +8,7 @@
 .dashboard-view .output-control-footer .control-availability { margin-right: auto; }
 .dashboard-view .setpoint-field input[type=number] { appearance: textfield; }
 .dashboard-view .setpoint-field input::-webkit-inner-spin-button { appearance: none; }
+.setpoint-unconfirmed { margin: 7px 0 0; color: var(--amber); font-size: 12px; line-height: 1.4; }
 
 .protection-panel .protection-list { gap: 4px; margin: 10px 0; }
 .limit-value { display: flex; align-items: center; gap: 6px; font-size: 14px; font-weight: 600; }

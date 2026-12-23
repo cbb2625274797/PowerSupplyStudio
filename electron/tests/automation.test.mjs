@@ -167,53 +167,53 @@ function mount(store = storage()) {
     cursor = 0;
     const nodes = tree(AutomationPage({ context }));
     const text = n => tree(n).filter(v => typeof v === 'string').join('');
-    const button = label => nodes.find(n => n?.type === 'button' && text(n) === label).props;
+    const button = label => nodes.find(n => n?.type === 'button' && text(n) === label)?.props;
     return { button, nodes, text: nodes.filter(v => typeof v === 'string').join(''),
       locked: nodes.find(n => n?.type === 'fieldset').props.disabled };
   }
   return { render, state, context, automation, calls };
 }
 
-test('恢复只读、未保存不运行、轮询不冲掉草稿；启动透传完整程序及会话', () => {
+test('草稿无需先保存即可直接运行；导入只进编辑器，点运行提交当前草稿', () => {
   const store = storage();
   saveLibrary(store, remember(emptyLibrary, 'sequence', defaults, '空序列'));
   const { render, calls, automation } = mount(store);
+  assert.equal(render().nodes.some(n => n?.type === 'button' && n.props.children.includes?.('保存到宿主')), false);
   assert.equal(render().button('运行序列').disabled, true);
-  assert.deepEqual(calls, []);
   render().button('载入示例').onClick();
   assert.equal(render().button('运行序列').disabled, false);
+  // 示例与宿主默认示例相同也算可直接运行；修改一步后应明确提示将自动应用。
+  render().nodes.find(n => n?.type === 'input' && n.props['aria-label'] === '电压 V' && n.props.value === 5)?.props.onChange?.({ target: { value: '6' } });
+  render().button('新建序列').onClick();
+  render().button('载入示例').onClick();
+  assert.match(render().text, /直接点击左侧「运行」即可启动当前编辑的程序/);
   render().button('运行序列').onClick();
   assert.deepEqual(calls, [['runAutomation', 'sequence', 'offline-session', example]]);
-  render().button('新建序列').onClick();
+  assert.equal(render().button('保存到宿主'), undefined);
+  assert.deepEqual(loadLibrary(store).saved.sequence, example);
   automation.programs = structuredClone(programs);
+  render().button('新建序列').onClick();
   render().button('运行序列').onClick();
   assert.equal(calls.length, 1);
   assert.match(render().text, /展开 0 步/);
 });
 
-test('扫描和定时草稿互不覆盖；仅保存成功后恢复，未收到匹配快照前不能运行', async () => {
+test('扫描和定时草稿互不覆盖；点运行即提交当前类型，未运行的草稿不被轮询冲掉', async () => {
   const store = storage();
-  const { render, calls, context, automation } = mount(store);
+  const { render, calls, context } = mount(store);
   render().button('扫描').onClick();
   render().nodes.find(n => n?.type === 'input' && n.props.value === '0.5').props.onChange({ target: { value: '-' } });
-  assert.equal(render().button('保存到宿主').disabled, true);
+  assert.equal(render().button('运行扫描').disabled, true);
   render().button('定时').onClick();
   render().nodes.find(n => n?.type === 'input' && n.props.value === '60').props.onChange({ target: { value: '45' } });
-  assert.equal(render().button('运行定时').disabled, true);
-  await render().button('保存到宿主').onClick();
-  const timer = { totalSeconds: 45, outputOffAtEnd: true };
-  assert.deepEqual(calls[0].slice(0, 2), ['saveAutomation', 'timer']);
-  assert.deepEqual(calls[0][2].timer, timer);
-  assert.equal(render().button('运行定时').disabled, true);
-  automation.programs = { ...programs, timer };
   assert.equal(render().button('运行定时').disabled, false);
+  render().button('运行定时').onClick();
+  assert.deepEqual(calls[0], ['runAutomation', 'timer', 'offline-session', { totalSeconds: 45, outputOffAtEnd: true }]);
   render().button('扫描').onClick();
+  // '-' 输入仍在本地草稿中，不被定时运行回读覆盖，且因格式无效不能运行。
   assert.equal(render().button('运行扫描').disabled, true);
-  const restored = mount(store);
-  assert.match(restored.render().text, /保持 45 s/);
-  assert.deepEqual(restored.calls, []);
   context.hostAvailable = false;
-  assert.equal(render().button('保存到宿主').disabled, true);
+  assert.equal(render().button('运行扫描').disabled, true);
 });
 
 test('预览、故障、回放、无遥测和运行中禁启；停止绑定会话，急停独立', () => {

@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Cable, ExternalLink, FlaskConical } from 'lucide-react';
+import { ExternalLink, FlaskConical, Stethoscope } from 'lucide-react';
 import type { DesktopTool } from '@shared/pss';
 import type { PageContext } from '../pageTypes';
 import '../styles/session-tools.css';
@@ -55,9 +55,12 @@ export function SessionTools({ context }: Props) {
         : <button className="button button-secondary button-small" disabled={!canStart} onClick={() => context.runAction('启动宿主仿真', () => window.pss.startSimulation())}>启动仿真</button>}
     </div>
     {simulated && <SimulationLimits context={context} />}
-    <div className="session-tool-row"><Cable size={18} /><div><h2>高级协议调试</h2>
-      <p>查看设备详情、GATT 服务、特征值和收发帧，独立控制采集。手动写入会影响设备。</p></div>
-      <ToolButton context={context} tool="device">打开协议工具</ToolButton>
+    <div className="session-tool-row"><Stethoscope size={18} /><div><h2>设备诊断</h2>
+      <p>在新窗口查看固件版本、GATT 服务、原始收发帧，或停止采集并保持蓝牙连接。只读安全模式。</p></div>
+      <button className="button button-secondary button-small" disabled={!context.hostAvailable || context.isPreview}
+        onClick={() => void window.pss.openDiagnostics().then(result => {
+          if (!result.ok) context.notify(result.message);
+        }).catch(() => context.notify('诊断窗口无法打开，请检查宿主是否运行。'))}>打开设备诊断窗口</button>
     </div>
   </section>;
 }

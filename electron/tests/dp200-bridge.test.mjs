@@ -72,7 +72,7 @@ function ipc(...replies) {
     contextBridge: { exposeInMainWorld: (name, value) => { assert.equal(name, 'pss'); api = value; } },
   };
   const imports = { electron, './src/shared/pss': shared, './src/dp200Bridge': dp200, './src/agentAccess': {},
-    'node:path': { default: { dirname: () => '' } }, 'node:url': { fileURLToPath: () => '' },
+    'node:path': { default: { dirname: () => '' } }, 'node:url': { fileURLToPath: () => '' }, 'node:net': {},
     'node:child_process': {}, 'node:fs': {}, 'node:fs/promises': {} };
   const requests = [];
   const { hostController, HttpHostBridge, registerIpcHandlers } = main(imports, async (url, init) => {

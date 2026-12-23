@@ -1,6 +1,6 @@
 # Power Supply Studio · Electron
 
-Electron provides the main Windows UI. React and TypeScript implement the six pages, but **not every window is React**. The .NET 9 host runs a WPF dispatcher without a window by default. It owns BLE, DP200 transactions, telemetry and automation, and opens three native WPF tools on demand.
+Electron provides the main Windows UI. React and TypeScript implement the six pages plus a separate diagnostic window, while **two small utility windows remain native**. The .NET 9 host runs a WPF dispatcher without a window by default. It owns BLE, DP200 transactions, telemetry and automation.
 
 See the [root README](../README.md) for the overall architecture, features, safety model and verification commands.
 
@@ -21,7 +21,7 @@ Brightness, screen timeout and key volume can be saved with output on. System pr
 - Edit a sequence, voltage/current sweep or timer. Sequence groups repeat before advancing; the outer loop repeats the group list. Fold, duplicate, delete or reorder groups and steps. Drag a step onto another group header to append it. Blank voltage/current fields retain their values; output can hold, turn on or turn off. A timer does not turn output on.
 - **Local storage:** `renderer/src/automation/library.ts` keeps a recovery copy per program type and up to 32 named sequences in `localStorage`. Save under a new name, overwrite, load or delete a library entry. Deleting an entry keeps the current draft. Restoring a program does not send or run it.
 - **JSON files:** Only sequences support import/export. Import accepts UTF-8 JSON up to 8 MiB, either PascalCase `Version: 2` with `Groups` or unversioned `Steps` converted to one group. It validates the file and replaces the editor draft only. Export downloads the current grouped, version 2 sequence as `sequence.json`. File handling stays in the renderer, not the HTTP API.
-- **Host and run:** Save to host updates the in-memory program; load the host snapshot to bring it back into the editor. The host request limit is 64 KiB, independent of the import limit. Run requires a matching host snapshot and a controllable, fault-free live session with telemetry. Editing locks while running; the page shows progress, readings and events. Normal completion attempts to restore the starting setpoints and output state. Manual stop or failure attempts shutdown instead. Emergency shutdown is a separate action.
+- **Host and run:** Clicking Run applies the current editor draft directly: if the host in-memory program differs, it writes that program, verifies the readback, and then starts once. There is no separate save-before-run step. Load host snapshot brings the host version back into the editor. The host request limit is 64 KiB, independent of the import limit. Run requires a controllable, fault-free live session with telemetry. Editing locks while running; the page shows progress, readings and events. Normal completion attempts to restore the starting setpoints and output state. Manual stop or failure attempts shutdown instead. Emergency shutdown is a separate action.
 
 ## Trigger, simulation and logs
 
@@ -29,15 +29,17 @@ Trigger observes live hardware or host simulation, never replay, and does not co
 
 Dashboard preview synthesizes data locally, even without a host. It does not run host automation or write recordings. For a live software session, stop scanning and replay, disconnect hardware, then choose **设备 → 启动仿真**. Host simulation supports output control, automation, triggers and recording. The Device page also sets simulated OVP/OCP/OPP and clears simulated faults. Preview does not disable host startup scanning; use `--no-hardware` to block BLE.
 
-### Three native tools
+### Diagnostic window and two native tools
 
-| Electron entry point | On-demand WPF window |
+The Device page opens an Electron diagnostic window (`diagnostics.html`, `preload-diagnostics.ts`). It shows device identity, read-only GATT services/characteristics and recent TX/RX frames, and can stop/resume DP200 acquisition monitoring without disconnecting Bluetooth or changing output. It uses a private named pipe (`DiagnosticPipe.cs`, current-user only) instead of adding HTTP routes. Legacy manual GATT writes and raw frame sending are not included.
+
+| Electron entry point | Tool |
 | --- | --- |
-| 设备 → 打开协议工具 | Advanced protocol (`device`): device details, GATT services and characteristics, traffic and independent acquisition controls. Manual writes can affect hardware. Hardware access is unavailable with `--no-hardware`. |
-| 设备 → 负载设置与结束仿真 | Simulation load (`simulation`): apply constant-resistance, pulse or staircase loads to the active simulation, or end it. Changing load leaves output and setpoints unchanged. |
-| 系统 → 完整日志与清空 | Runtime log (`log`): view the latest 1,000 entries, newest last, or clear the log. The React System page separately filters the latest 200 redacted events by message and level. |
+| 设备 → 打开设备诊断窗口 | Electron window: identity, read-only GATT list, TX/RX frames, stop/resume monitoring. |
+| 设备 → 负载设置与结束仿真 | Native simulation load (`simulation`): apply constant-resistance, pulse or staircase loads to the active simulation, or end it. |
+| 系统 → 完整日志与清空 | Native runtime log (`log`): view the latest 1,000 entries or clear the log. |
 
-`window.pss.openDesktopTool` passes an allow-listed tool ID to `main.ts`. Main writes a fixed command to child stdin. `../ElectronToolPipe.cs` dispatches it to `../DesktopToolWindows.cs`, which opens or activates the window in the existing host session. These are not HTTP routes or a second WPF main application.
+`window.pss.openDesktopTool` passes an allow-listed tool ID to `main.ts` for simulation and log. Main writes a fixed command to child stdin; `../ElectronToolPipe.cs` dispatches to `../DesktopToolWindows.cs`. `window.pss.openDiagnostics` opens the Electron diagnostic window, which talks to main via `pss:diag-command`.
 
 ## Development and packaging
 

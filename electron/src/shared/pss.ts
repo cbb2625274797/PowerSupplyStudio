@@ -220,7 +220,64 @@ export interface LogEntry {
   message: string;
 }
 
-export type DesktopTool = 'device' | 'simulation' | 'log';
+export interface DiagnosticDevice {
+  model: string;
+  firmware: string;
+  hardware: string;
+  serial: string | null;
+  transport: string;
+}
+
+export interface DiagnosticCharacteristic {
+  uuid: string;
+  handle: number;
+  properties: string;
+}
+
+export interface DiagnosticService {
+  name: string;
+  uuid: string;
+  handle: number;
+  characteristics: DiagnosticCharacteristic[];
+}
+
+export interface DiagnosticFrame {
+  timestamp: number;
+  direction: 'TX' | 'RX';
+  endpoint: string;
+  hex: string;
+  note: string | null;
+}
+
+export interface DiagnosticSnapshot {
+  timestamp: number;
+  connected: boolean;
+  measuring: boolean;
+  hasTelemetry: boolean;
+  isSimulated: boolean;
+  isReplaying: boolean;
+  isRecording: boolean;
+  isAutomationRunning: boolean;
+  canManage: boolean;
+  statusText: string;
+  device: DiagnosticDevice;
+  services: DiagnosticService[];
+  frames: DiagnosticFrame[];
+}
+
+export type DiagnosticCommand = 'snapshot' | 'gatt' | 'stop-measure' | 'resume-measure';
+
+export interface DiagnosticApi {
+  command(command: DiagnosticCommand): Promise<{ ok: true; snapshot: DiagnosticSnapshot } | { ok: false; message: string }>;
+}
+
+declare global {
+  interface Window {
+    diag?: DiagnosticApi;
+  }
+}
+
+export type DesktopTool = 'simulation' | 'log';
 export type ProgramKind = keyof AutomationPrograms;
 export type HostAction =
   | { type: 'save-local-preset'; preset: Preset }
@@ -323,6 +380,7 @@ export interface PssApi extends Dp200Api {
   getTriggerSamples(captureId: string, cursor: number, limit: number): Promise<TriggerSamples>;
   saveTriggerCapture(captureId: string): Promise<ActionResult>;
   openDesktopTool(tool: DesktopTool): Promise<void>;
+  openDiagnostics(): Promise<{ ok: true } | { ok: false; message: string }>;
   setSimulationLimits(expectedSessionId: string, ovp: number, ocp: number, opp: number): Promise<ActionResult>;
   clearSimulationFault(expectedSessionId: string): Promise<ActionResult>;
   setSetpoint(setpoint: OutputSetpoint, expectedSessionId: string, baseline: OutputSetpoint): Promise<ActionResult>;
@@ -361,6 +419,8 @@ export const IPC_CHANNELS = {
   getTriggerCaptures: 'pss:get-trigger-captures',
   getTriggerSamples: 'pss:get-trigger-samples',
   openDesktopTool: 'pss:open-desktop-tool',
+  openDiagnostics: 'pss:open-diagnostics',
+  diagCommand: 'pss:diag-command',
   copyAgentPrompt: 'pss:copy-agent-prompt',
   copyApiToken: 'pss:copy-api-token',
   restartHost: 'pss:restart-host',

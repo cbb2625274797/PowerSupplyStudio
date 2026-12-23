@@ -2,7 +2,7 @@ using System.IO;
 
 namespace PowerSupplyStudio;
 
-internal enum DesktopTool { Device, Simulation, Log }
+internal enum DesktopTool { Simulation, Log }
 
 internal static class ElectronToolPipe
 {
@@ -35,8 +35,7 @@ internal static class ElectronToolPipe
                 if (length <= line.Length)
                 {
                     var command = line[..length];
-                    if (command.SequenceEqual("open-device-tools"u8)) open(DesktopTool.Device);
-                    else if (command.SequenceEqual("open-simulation-tools"u8)) open(DesktopTool.Simulation);
+                    if (command.SequenceEqual("open-simulation-tools"u8)) open(DesktopTool.Simulation);
                     else if (command.SequenceEqual("open-log-tools"u8)) open(DesktopTool.Log);
                 }
                 length = 0;
