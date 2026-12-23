@@ -37,6 +37,16 @@ import {
   type ScopeStatsMap,
 } from './scopeModel';
 
+const SMOOTH_SCROLL_KEY = 'pss.scope.smoothScroll';
+
+function readSmoothScroll(): boolean {
+  try {
+    return window.localStorage.getItem(SMOOTH_SCROLL_KEY) !== 'false';
+  } catch {
+    return true;
+  }
+}
+
 interface ScopeWorkbenchProps {
   context: PageContext;
 }
@@ -51,6 +61,7 @@ export function ScopeWorkbench({ context }: ScopeWorkbenchProps) {
   const [cursorChannel, setCursorChannel] = useState<ScopeChannelKey>('voltageV');
   const [stacked, setStacked] = useState(true);
   const [showGrid, setShowGrid] = useState(true);
+  const [smoothScroll, setSmoothScroll] = useState(readSmoothScroll);
   const [highlightChannel, setHighlightChannel] = useState<ScopeChannelKey | null>(null);
   const [stats, setStats] = useState<ScopeStatsMap>(createEmptyStatsMap);
   const [viewInfo, setViewInfo] = useState(`${formatDuration(30)} / 屏`);
@@ -174,6 +185,16 @@ export function ScopeWorkbench({ context }: ScopeWorkbenchProps) {
     setWindowSeconds(seconds);
   };
 
+  const toggleSmoothScroll = () => {
+    const next = !smoothScroll;
+    setSmoothScroll(next);
+    try {
+      window.localStorage.setItem(SMOOTH_SCROLL_KEY, String(next));
+    } catch {
+      // Keep the in-memory preference when storage is unavailable.
+    }
+  };
+
   const toggleRecording = () => {
     context.runAction(
       recording ? '停止录制' : '开始录制',
@@ -265,6 +286,14 @@ export function ScopeWorkbench({ context }: ScopeWorkbenchProps) {
               <Grid3X3 size={13} />网格
             </button>
             <button
+              className={`button button-small ${smoothScroll ? 'scope-tool-active' : 'button-secondary'}`}
+              onClick={toggleSmoothScroll}
+              title="仅在 Canvas 2D 短时基（小于 60 秒/屏）下平滑跟随；关闭或系统减少动画时直接跟随最新点"
+              aria-pressed={smoothScroll}
+            >
+              平滑滚动
+            </button>
+            <button
               className="button button-small button-secondary"
               onClick={() => setPaused(false)}
               disabled={!paused}
@@ -311,6 +340,7 @@ export function ScopeWorkbench({ context }: ScopeWorkbenchProps) {
           cursorChannel={cursorChannel}
           stacked={stacked}
           showGrid={showGrid}
+          smoothScroll={smoothScroll}
           highlightChannel={highlightChannel}
           onWindowChange={setWindowSeconds}
           onStats={setStats}
@@ -450,16 +480,6 @@ export function ScopeWorkbench({ context }: ScopeWorkbenchProps) {
                     {visible ? <Eye size={14} /> : <EyeOff size={14} />}
                   </button>
                 </div>
-                {visible && enabledStatistics.length > 0 && (
-                  <div className={`scope-channel-stats scope-channel-stats-${Math.min(enabledStatistics.length, 3)}`}>
-                    {SCOPE_STATISTICS.filter((statistic) => enabledStatistics.includes(statistic.key)).map((statistic) => (
-                      <div key={statistic.key}>
-                        <span>{statistic.label}</span>
-                        <b>{formatChannelValue(channel, channelStats[statistic.key])}</b>
-                      </div>
-                    ))}
-                  </div>
-                )}
               </article>
             );
           })}

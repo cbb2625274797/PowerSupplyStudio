@@ -1,0 +1,503 @@
+// Offline only: compile actual main/preload code in memory; never start Electron or a host.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import ts from 'typescript';
+
+function compile(file, suffix = '') {
+  const source = readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
+  const { outputText } = ts.transpileModule(source.replaceAll('import.meta.url', '"file:///offline/main.js"') + suffix, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  });
+  const run = new Function('exports', 'require', 'process', 'fetch', 'crypto', 'AbortSignal', 'Date', outputText);
+  return (imports, fetch, crypto) => {
+    const exports = {};
+    run(exports, name => {
+      assert.ok(Object.hasOwn(imports, name), `Unexpected import: ${name}`);
+      return imports[name];
+    }, { argv: [], env: {}, platform: 'win32' }, fetch, crypto,
+    { timeout: ms => { assert.equal(ms, 20_000); return undefined; } },
+    class extends Date { static now() { return 1_700_000_000_000; } });
+    return exports;
+  };
+}
+
+const shared = compile('src/shared/pss.ts')({});
+const loadMain = compile('main.ts', '\nexport { registerIpcHandlers, hostController, HttpHostBridge };');
+const loadPreload = compile('preload.ts');
+const sessionId = 'a'.repeat(32);
+const otherSession = 'b'.repeat(32);
+const captureId = '11111111-1111-4111-8111-111111111111';
+const otherCapture = '22222222-2222-4222-8222-222222222222';
+const endpoint = 'http://127.0.0.1:1/'; // Only passed to the fake fetch, never contacted.
+const fakeToken = '0'.repeat(64);
+const state = {
+  sessionId, sourceKind: 'hardware', controlSurface: 'dp200-dedicated-edit', model: 'DP200', transport: 'offline',
+  isConnected: true, isSimulated: false, isReplaying: false, canControl: false, hasTelemetry: true,
+  isScanning: false, isBusy: false, isRecording: false, isAutomationRunning: false, maskedSerial: null, fault: null,
+  outputOn: true, voltageSetpoint: 5, currentSetpoint: 0.5, limits: null, sampleRateHz: 10,
+  automationStatus: 'idle', automationProgress: 0,
+};
+const simulation = { ...state, sourceKind: 'simulation', controlSurface: 'simulation-generic',
+  isSimulated: true, canControl: true, outputOn: false, limits: { ovp: 30, ocp: 10, opp: 200 } };
+const operation = (value = state) => ({ operationId: otherCapture, sessionId: value.sessionId, outcome: 'confirmed', state: value });
+const programs = {
+  sequence: { loop: false, loopCount: 1, outputOffAtEnd: true, groups: [
+    { name: 'first', repeatCount: 1, steps: [
+      { name: 'on', voltage: 5, current: 0.5, output: true, dwellSeconds: 1 },
+      { name: 'off', voltage: null, current: 0, output: false, dwellSeconds: 2 },
+    ] },
+    { name: 'second', repeatCount: 2, steps: [{ name: 'hold', voltage: 3, current: null, output: null, dwellSeconds: 3 }] },
+  ] },
+  sweep: { target: 'Voltage', start: 0, stop: 5, step: 1, dwellSeconds: 1, outputOffAtEnd: true },
+  timer: { totalSeconds: 5, outputOffAtEnd: true },
+};
+const getState = 'GET /api/v1/state';
+const getPrograms = 'GET /api/v1/automation/programs';
+const stopRoute = 'POST /api/v1/control/emergency-stop';
+const forbid = name => () => { assert.fail(`Unexpected offline access: ${name}`); };
+
+function fixture(t, ...replies) {
+  const handlers = new Map(), requests = [], writes = [], unexpected = [];
+  const frame = { url: 'pss://app/index.html' };
+  const event = { sender: { mainFrame: frame }, senderFrame: frame };
+  let api, nonce = 0;
+  const electron = {
+    app: { isPackaged: false, on() {}, whenReady: () => ({ then() {} }) },
+    BrowserWindow: forbid('window'), clipboard: { writeText: forbid('clipboard'), readText: forbid('clipboard') },
+    protocol: { registerSchemesAsPrivileged() {}, handle: forbid('application protocol') },
+    ipcMain: { handle: (channel, handler) => handlers.set(channel, handler) },
+    ipcRenderer: { invoke: (channel, ...args) => Promise.resolve().then(() => handlers.get(channel)(event, ...structuredClone(args))) },
+    contextBridge: { exposeInMainWorld: (name, value) => { assert.equal(name, 'pss'); api = value; } },
+  };
+  const imports = {
+    electron, './src/shared/pss': shared, './src/agentAccess': {},
+    // Dedicated DP200 transactions are outside these migration tests.
+    './src/dp200Bridge': { createDp200Bridge: () => ({}) },
+    'node:path': { default: { dirname: () => '/offline' } }, 'node:url': { fileURLToPath: () => '/offline/main.js' },
+    'node:child_process': { spawn: forbid('child process') }, 'node:fs': { existsSync: forbid('filesystem') },
+    'node:fs/promises': { readFile: forbid('filesystem') },
+  };
+  const { hostController: controller, HttpHostBridge, registerIpcHandlers } = loadMain(imports, async (url, init) => {
+    assert.equal(url.origin, new URL(endpoint).origin);
+    requests.push({ ...init, route: `${init.method} ${url.pathname}${url.search}` });
+    if (!replies.length) { unexpected.push(requests.at(-1).route); throw new Error('Unexpected fake request'); }
+    let reply = replies.shift();
+    if (typeof reply === 'function') reply = await reply();
+    if (reply instanceof Error) throw reply;
+    if (reply && Object.hasOwn(reply, 'raw')) return new Response(reply.raw, { status: reply.status ?? 200 });
+    return Response.json(reply?.body ?? reply, { status: reply?.status ?? 200 });
+  }, { randomUUID: () => `00000000-0000-4000-8000-${(++nonce).toString(16).padStart(12, '0')}` });
+  const bridge = new HttpHostBridge({ endpoint, token: fakeToken, desktopTools: false });
+  controller.bridge = bridge;
+  registerIpcHandlers();
+  loadPreload(imports);
+  t.after(() => {
+    assert.equal(replies.length, 0, 'Every queued fake response must be consumed');
+    assert.deepEqual(unexpected, [], 'No unexpected request or implicit retry');
+    const keys = [];
+    for (const request of requests) {
+      assert.equal(request.redirect, 'error');
+      assert.equal(request.headers.get('Authorization'), `Bearer ${fakeToken}`);
+      if (request.method === 'GET') {
+        assert.equal(request.body, undefined);
+        assert.equal(request.headers.get('Idempotency-Key'), null);
+      } else {
+        assert.equal(request.headers.get('Content-Type'), 'application/json');
+        const key = request.headers.get('Idempotency-Key');
+        assert.match(key, /^[0-9a-f]{32}$/);
+        keys.push(key);
+      }
+    }
+    assert.equal(new Set(keys).size, keys.length, 'Writes must have distinct idempotency keys');
+  });
+  return {
+    api, controller, bridge, event, requests, writes,
+    routes: () => requests.map(request => request.route),
+    bodies: () => requests.filter(request => request.method !== 'GET').map(request => JSON.parse(request.body)),
+    dispatch: action => electron.ipcRenderer.invoke(shared.IPC_CHANNELS.action, action),
+    desktop(capability = true, write = (text, callback) => { writes.push(text); callback(null); }) {
+      controller.consumeBootstrapLine('PSS_ELECTRON_BOOTSTRAP ' + JSON.stringify({ endpoint, token: fakeToken, desktopTools: capability }));
+      controller.child = { stdin: { writable: true, destroyed: false, write } };
+      return controller.child;
+    },
+  };
+}
+
+// Emergency stop: the dedicated route, a current session and two output-off confirmations.
+test('紧急关断：自动化/故障中仍使用专用路由，确认响应后独立回读输出', async t => {
+  const active = { ...state, isAutomationRunning: true, isBusy: true, fault: 'offline fault' };
+  const off = { ...active, outputOn: false };
+  const f = fixture(t, active, operation(off), off);
+  assert.deepEqual(await f.api.emergencyStop(sessionId), { ok: true, commandSent: true, message: '已确认输出关闭。' });
+  assert.deepEqual(f.routes(), [getState, stopRoute, getState]);
+  assert.deepEqual(f.bodies(), [{ expectedSessionId: sessionId }]);
+});
+
+test('紧急关断：先刷新会话，旧会话和无活动会话不发送关断', async t => {
+  for (const current of [{ ...state, sessionId: otherSession }, { ...state, sessionId: 'none' }]) {
+    const f = fixture(t, state, current);
+    await f.api.getState();
+    await assert.rejects(f.api.emergencyStop(sessionId), /会话/);
+    assert.deepEqual(f.routes(), [getState, getState]);
+  }
+  const f = fixture(t);
+  for (const id of ['', 'none', null, 1, 'g'.repeat(32), sessionId + '&extra=1'])
+    await assert.rejects(f.api.emergencyStop(id), /会话/);
+  assert.deepEqual(f.routes(), []);
+});
+
+test('紧急关断：未确认、错误会话、缺失状态或输出未关闭均不成功也不重试', async t => {
+  const off = { ...state, outputOn: false };
+  for (const patch of [{ outcome: 'pending' }, { sessionId: otherSession }, { state: null },
+    { state: { ...off, sessionId: otherSession } }, { state }, { state: { ...off, outputOn: null } }]) {
+    const f = fixture(t, state, { ...operation(off), ...patch });
+    await assert.rejects(f.api.emergencyStop(sessionId), /紧急关断未确认/);
+    assert.deepEqual(f.routes(), [getState, stopRoute]);
+  }
+});
+
+test('紧急关断：独立回读发现会话变化、输出仍开或回读失败，不能报告成功', async t => {
+  const off = { ...state, outputOn: false };
+  for (const readback of [state, { ...off, sessionId: otherSession }, { ...off, outputOn: null }, new Error('fake readback failure')]) {
+    const f = fixture(t, state, operation(off), readback);
+    await assert.rejects(f.api.emergencyStop(sessionId), /未确认|未完成/);
+    assert.deepEqual(f.routes(), [getState, stopRoute, getState]);
+  }
+});
+
+test('紧急关断：HTTP 拒绝、超时、断网和无效 JSON 均不自动补发', async t => {
+  for (const reply of [new Error('fake transport failure'), { status: 409, body: { code: 'stale_session', message: 'fake stale session' } },
+    { status: 504, body: { code: 'operation_unknown', message: 'fake unknown outcome' } }, { raw: '{invalid' }]) {
+    const f = fixture(t, state, reply);
+    await assert.rejects(f.api.emergencyStop(sessionId));
+    assert.deepEqual(f.routes(), [getState, stopRoute]);
+  }
+});
+
+test('会话预检期间宿主被替换时，取消关断而不调用旧桥接', async t => {
+  let f;
+  f = fixture(t, () => { f.controller.bridge = {}; return state; });
+  await assert.rejects(f.api.emergencyStop(sessionId), /宿主已切换/);
+  assert.deepEqual(f.routes(), [getState]);
+});
+
+// Program consistency uses the production deep comparison, not a copied comparator.
+function reorderKeys(value) {
+  if (Array.isArray(value)) return value.map(reorderKeys);
+  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).reverse().map(([k, v]) => [k, reorderKeys(v)]));
+  return value;
+}
+
+test('程序运行：忽略对象键顺序，三种程序均核对宿主内容及当前会话后仅运行一次', async t => {
+  for (const program of ['sequence', 'sweep', 'timer']) {
+    const f = fixture(t, state, reorderKeys(programs), operation());
+    assert.equal((await f.api.runAutomation(program, sessionId, structuredClone(programs[program]))).ok, true);
+    assert.deepEqual(f.routes(), [getState, getPrograms, 'POST /api/v1/automation/run']);
+    assert.deepEqual(f.bodies(), [{ expectedSessionId: sessionId, program }]);
+  }
+});
+
+test('程序运行：步骤/分组顺序、数值、null、输出策略或字段变化都阻止运行', async t => {
+  const variants = [
+    p => p.groups.reverse(), p => p.groups[0].steps.reverse(),
+    p => { p.groups[0].steps[0].voltage = 6; }, p => { p.groups[0].steps[1].voltage = 0; },
+    p => { p.groups[0].steps[0].voltage = '5'; }, p => { p.outputOffAtEnd = false; },
+    p => { delete p.loopCount; }, p => { p.extra = true; },
+  ];
+  for (const change of variants) {
+    const sequence = structuredClone(programs.sequence);
+    change(sequence);
+    const f = fixture(t, state, { ...programs, sequence });
+    await assert.rejects(f.api.runAutomation('sequence', sessionId, programs.sequence), /宿主程序.*不同/);
+    assert.deepEqual(f.routes(), [getState, getPrograms]);
+  }
+  const f = fixture(t, state, { sweep: programs.sweep });
+  await assert.rejects(f.api.runAutomation('sequence', sessionId, programs.sequence), /宿主程序.*不同/);
+  assert.deepEqual(f.routes(), [getState, getPrograms]);
+});
+
+test('程序运行/停止：旧会话在读取程序或发送停止前被拒绝', async t => {
+  for (const method of ['run', 'stop']) {
+    const f = fixture(t, { ...state, sessionId: otherSession });
+    await assert.rejects(method === 'run' ? f.api.runAutomation('timer', sessionId, programs.timer) : f.api.stopAutomation(sessionId), /会话/);
+    assert.deepEqual(f.routes(), [getState]);
+  }
+  const f = fixture(t, state, operation({ ...state, isAutomationRunning: false }));
+  assert.equal((await f.api.stopAutomation(sessionId)).ok, true);
+  assert.deepEqual(f.routes(), [getState, 'POST /api/v1/automation/stop']);
+  assert.deepEqual(f.bodies(), [{ expectedSessionId: sessionId }]);
+});
+
+test('程序保存：只提交选中程序，不隐式运行；非法类型或缺失快照在 IPC 拒绝', async t => {
+  const f = fixture(t, programs.sequence, programs.sweep, programs.timer);
+  for (const program of ['sequence', 'sweep', 'timer']) {
+    const result = await f.api.saveAutomation(program, programs);
+    assert.equal(result.ok, true);
+    assert.equal(result.commandSent, false);
+  }
+  assert.deepEqual(f.routes(), ['sequence', 'sweep', 'timer'].map(kind => `PUT /api/v1/automation/programs/${kind}`));
+  assert.deepEqual(f.bodies(), Object.values(programs));
+  for (const action of [
+    { type: 'run-automation', program: 'unknown', expectedSessionId: sessionId, expectedProgram: {} },
+    { type: 'run-automation', program: 'timer', expectedSessionId: sessionId, expectedProgram: null },
+    { type: 'run-automation', program: 'timer', expectedSessionId: 'none', expectedProgram: programs.timer },
+    { type: 'save-automation', program: 'timer', programs: { timer: programs.timer } },
+    { type: 'save-automation', program: 'timer', programs: { ...programs, timer: [] } },
+  ]) await assert.rejects(f.dispatch(action));
+  assert.equal(f.requests.length, 3);
+});
+
+test('程序运行：读取失败或宿主未确认时不自动保存/重试程序', async t => {
+  const unavailable = fixture(t, state, new Error('fake program read failure'));
+  await assert.rejects(unavailable.api.runAutomation('timer', sessionId, programs.timer), /未完成/);
+  assert.deepEqual(unavailable.routes(), [getState, getPrograms]);
+  const pending = fixture(t, state, programs, { ...operation(), outcome: 'pending' });
+  await assert.rejects(pending.api.runAutomation('timer', sessionId, programs.timer), /未确认/);
+  assert.deepEqual(pending.routes(), [getState, getPrograms, 'POST /api/v1/automation/run']);
+});
+
+// Local presets are application settings, not DP200 device preset transactions.
+const preset = { index: 9, name: 'offline preset', voltage: 5, current: 0.5, enabled: true };
+
+test('本地预设：修剪名称、保留零/禁用值和边界，只保存选中项且返回确认快照', async t => {
+  for (const saved of [{ ...preset, voltage: 0, current: 10, enabled: false },
+    { ...preset, index: 0, name: 'x'.repeat(64), voltage: 30, current: 0 }]) {
+    const f = fixture(t, { presets: [{ ...preset, index: 1 }, saved] });
+    const input = { ...saved, name: saved.index === 9 ? `  ${saved.name}  ` : saved.name };
+    const result = await f.api.saveLocalPreset(input);
+    assert.deepEqual(result.confirmedPreset, saved);
+    assert.equal(result.ok, true);
+    assert.equal(result.commandSent, false);
+    assert.deepEqual(f.routes(), [`PUT /api/v1/settings/presets/${saved.index}`]);
+    const { index, ...body } = saved;
+    assert.deepEqual(f.bodies(), [body]);
+    assert.equal(input.name, saved.index === 9 ? `  ${saved.name}  ` : saved.name, 'IPC uses an isolated clone');
+  }
+});
+
+test('本地预设：缺失、额外字段、错误类型、空名称和越界均不发送请求', async t => {
+  const f = fixture(t);
+  for (const patch of [{ index: -1 }, { index: 10 }, { index: 1.5 }, { index: '0' },
+    { name: '' }, { name: '   ' }, { name: 'x'.repeat(65) }, { name: null },
+    { voltage: -0.001 }, { voltage: 30.001 }, { voltage: NaN }, { voltage: Infinity }, { voltage: '5' },
+    { current: -1 }, { current: 10.001 }, { current: null }, { enabled: 1 }, { extra: true }, { name: undefined }])
+    await assert.rejects(f.api.saveLocalPreset({ ...preset, ...patch }), /预设|IPC/);
+  for (const value of [null, [], {}]) await assert.rejects(f.api.saveLocalPreset(value));
+  await assert.rejects(f.dispatch({ type: 'save-local-preset', preset, path: 'fake.csv' }), /IPC/);
+  assert.deepEqual(f.routes(), []);
+});
+
+test('本地预设：仅确认同一索引且每个字段一致的回读，不因 HTTP 成功误报', async t => {
+  for (const body of [{}, { presets: [] }, { presets: [{ ...preset, index: 1 }] },
+    ...[{ name: 'different' }, { voltage: 6 }, { current: 1 }, { enabled: false }, { voltage: '5' }]
+      .map(patch => ({ presets: [{ ...preset, ...patch }] }))]) {
+    const f = fixture(t, body);
+    await assert.rejects(f.api.saveLocalPreset(preset), /保存结果未确认/);
+    assert.deepEqual(f.routes(), ['PUT /api/v1/settings/presets/9']);
+  }
+});
+
+test('应用预设：使用刚读到的会话和指定索引，不补发输出或设定命令', async t => {
+  const f = fixture(t, simulation, operation(simulation));
+  assert.equal((await f.api.applyPreset(9)).ok, true);
+  assert.deepEqual(f.routes(), [getState, 'POST /api/v1/settings/presets/9/apply']);
+  assert.deepEqual(f.bodies(), [{ expectedSessionId: sessionId }]);
+  const invalid = fixture(t);
+  for (const index of [-1, 10, 1.5, '1', null]) await assert.rejects(invalid.api.applyPreset(index), /预设索引/);
+  assert.deepEqual(invalid.routes(), []);
+  const disabled = fixture(t, simulation, { status: 409, body: { code: 'preset_disabled', message: 'fake preset disabled' } });
+  await assert.rejects(disabled.api.applyPreset(0), /fake preset disabled/);
+  assert.deepEqual(disabled.routes(), [getState, 'POST /api/v1/settings/presets/0/apply']);
+});
+
+// Capture pagination/export stays entirely within the fake transport.
+const sample = n => ({ timestamp: 1_700_000_000_000 + n * 1000, voltage: 5, current: 0.5, power: 2.5,
+  temperature: 25, energyWh: 0, capacityAh: 0, outputOn: false, mode: 'Off' });
+const pageRoute = (cursor, limit) => `GET /api/v1/trigger/samples?captureId=${captureId}&cursor=${cursor}&limit=${limit}`;
+
+test('触发分页：正常页、尾页和空尾页保留游标、样本序号及零值', async t => {
+  const f = fixture(t, { captureId, total: 5, nextCursor: 4, samples: [sample(2), sample(3)] },
+    { captureId, total: 5, nextCursor: 5, samples: [sample(4)] }, { captureId, total: 5, nextCursor: 5, samples: [] });
+  const first = await f.api.getTriggerSamples(captureId, 2, 2);
+  assert.deepEqual({ captureId: first.captureId, total: first.total, nextCursor: first.nextCursor }, { captureId, total: 5, nextCursor: 4 });
+  assert.deepEqual(first.samples[0], { sequence: 2, sampledAt: sample(2).timestamp, voltageV: 5, currentA: 0.5, powerW: 2.5,
+    temperatureC: 25, energyWh: 0, capacityAh: 0, outputOn: false, mode: 'Off' });
+  assert.equal(first.samples[1].sequence, 3);
+  const last = await f.api.getTriggerSamples(captureId, first.nextCursor, 2);
+  assert.equal(last.samples[0].sequence, 4);
+  assert.deepEqual((await f.api.getTriggerSamples(captureId, last.nextCursor, 2)).samples, []);
+  assert.deepEqual(f.routes(), [pageRoute(2, 2), pageRoute(4, 2), pageRoute(5, 2)]);
+});
+
+test('触发分页：最大页长、最大捕获大小和无样本捕获边界可读', async t => {
+  const f = fixture(t, { captureId, total: 2000, nextCursor: 2000, samples: Array.from({ length: 2000 }, (_, n) => sample(n)) },
+    { captureId, total: 500000, nextCursor: 500000, samples: [sample(499999)] }, { captureId, total: 0, nextCursor: 0, samples: [] });
+  assert.equal((await f.api.getTriggerSamples(captureId, 0, 2000)).samples.at(-1).sequence, 1999);
+  assert.equal((await f.api.getTriggerSamples(captureId, 499999, 1)).samples[0].sequence, 499999);
+  assert.equal((await f.api.getTriggerSamples(captureId, 0, 1)).total, 0);
+  assert.deepEqual(f.routes(), [pageRoute(0, 2000), pageRoute(499999, 1), pageRoute(0, 1)]);
+});
+
+test('触发分页/导出：非法编号、分页、路径和附加字段在请求前拒绝', async t => {
+  const f = fixture(t);
+  for (const id of ['', null, '0'.repeat(32), '00000000-0000-0000-0000-000000000000', captureId + '&path=fake.csv']) {
+    await assert.rejects(f.api.getTriggerSamples(id, 0, 1), /捕获编号/);
+    await assert.rejects(f.api.saveTriggerCapture(id), /捕获编号/);
+  }
+  for (const cursor of [-1, 0.5, 500001, Number.MAX_SAFE_INTEGER + 1, NaN, Infinity, '0', null])
+    await assert.rejects(f.api.getTriggerSamples(captureId, cursor, 1), /分页参数/);
+  for (const limit of [0, 2001, 0.5, NaN, Infinity, '1', null])
+    await assert.rejects(f.api.getTriggerSamples(captureId, 0, limit), /分页参数/);
+  await assert.rejects(f.dispatch({ type: 'save-trigger-capture', captureId, path: 'fake.csv' }), /IPC/);
+  assert.deepEqual(f.routes(), []);
+});
+
+test('触发分页：捕获串线、总数/页长/游标不一致或样本损坏不返回部分成功', async t => {
+  const page = { captureId, total: 5, nextCursor: 4, samples: [sample(2), sample(3)] };
+  for (const patch of [{ captureId: otherCapture }, { total: 1 }, { total: 5.5 }, { total: 500001 }, { total: '5' },
+    { samples: [] }, { samples: [sample(2)] }, { samples: [...page.samples, sample(4)] }, { samples: null },
+    { nextCursor: 2 }, { nextCursor: 3 }, { nextCursor: 5 }, { nextCursor: '4' }, { samples: [null, sample(3)] }]) {
+    const f = fixture(t, { ...page, ...patch });
+    await assert.rejects(f.api.getTriggerSamples(captureId, 2, 2));
+    assert.deepEqual(f.routes(), [pageRoute(2, 2)]);
+  }
+});
+
+test('触发分页：请求期间宿主切换，丢弃旧宿主返回的数据', async t => {
+  let f;
+  f = fixture(t, () => { f.controller.bridge = {}; return { captureId, total: 1, nextCursor: 1, samples: [sample(0)] }; });
+  await assert.rejects(f.api.getTriggerSamples(captureId, 0, 1), /宿主已切换/);
+  assert.deepEqual(f.routes(), [pageRoute(0, 1)]);
+});
+
+test('触发导出：只提交捕获编号；保存失败、未确认和网络失败都不重试', async t => {
+  const good = fixture(t, operation());
+  assert.equal((await good.api.saveTriggerCapture(captureId)).ok, true);
+  assert.deepEqual(good.routes(), ['POST /api/v1/trigger/save']);
+  assert.deepEqual(good.bodies(), [{ captureId }]);
+  for (const reply of [{ status: 409, body: { code: 'save_failed', message: 'fake export failed' } },
+    { ...operation(), outcome: 'pending' }, new Error('fake export transport failure'), { raw: 'not JSON' }]) {
+    const f = fixture(t, reply);
+    await assert.rejects(f.api.saveTriggerCapture(captureId));
+    assert.deepEqual(f.routes(), ['POST /api/v1/trigger/save']);
+    assert.deepEqual(f.bodies(), [{ captureId }]);
+  }
+});
+
+// Simulation-only controls must not be sent to hardware or replay sessions.
+test('仿真限制/清故障：仅向当前空闲可控仿真会话发送精确载荷和独立幂等键', async t => {
+  const f = fixture(t, simulation, operation(simulation), { ...simulation, fault: 'fake simulated fault' }, operation(simulation));
+  assert.equal((await f.api.setSimulationLimits(sessionId, 25, 8, 150)).ok, true);
+  assert.equal((await f.api.clearSimulationFault(sessionId)).ok, true);
+  assert.deepEqual(f.routes(), [getState, 'PUT /api/v1/control/limits', getState, 'POST /api/v1/control/fault/clear']);
+  assert.deepEqual(f.bodies(), [{ expectedSessionId: sessionId, ovp: 25, ocp: 8, opp: 150 }, { expectedSessionId: sessionId }]);
+});
+
+test('仿真限制/清故障：实机、回放、不可控、自动化运行和过期会话全部拦截', async t => {
+  for (const patch of [{ sourceKind: 'hardware' }, { sourceKind: 'replay' }, { isReplaying: true },
+    { canControl: false }, { isAutomationRunning: true }, { sessionId: otherSession }]) {
+    for (const method of ['limits', 'clear']) {
+      const f = fixture(t, { ...simulation, ...patch });
+      await assert.rejects(method === 'limits' ? f.api.setSimulationLimits(sessionId, 25, 8, 150) : f.api.clearSimulationFault(sessionId), /仿真会话|会话已切换/);
+      assert.deepEqual(f.routes(), [getState]);
+    }
+  }
+  const f = fixture(t, simulation, state);
+  await f.api.getState();
+  await assert.rejects(f.api.setSimulationLimits(sessionId, 25, 8, 150), /仿真会话/);
+  assert.deepEqual(f.routes(), [getState, getState]);
+});
+
+test('仿真限制：零、负数、非有限值、字符串及附加字段在 IPC 拒绝', async t => {
+  const f = fixture(t);
+  for (const key of ['ovp', 'ocp', 'opp']) for (const value of [0, -1, NaN, Infinity, '1', null])
+    await assert.rejects(f.dispatch({ type: 'simulation-limits', expectedSessionId: sessionId, ovp: 25, ocp: 8, opp: 150, [key]: value }), /正数/);
+  await assert.rejects(f.dispatch({ type: 'simulation-limits', expectedSessionId: sessionId, ovp: 25, ocp: 8, opp: 150, path: 'fake' }), /IPC/);
+  await assert.rejects(f.api.clearSimulationFault('none'), /会话/);
+  assert.deepEqual(f.routes(), []);
+});
+
+test('仿真限制/清故障：宿主拒绝或未确认时不改用其他控制命令、不重试', async t => {
+  const limits = fixture(t, simulation, { ...operation(simulation), outcome: 'pending' });
+  await assert.rejects(limits.api.setSimulationLimits(sessionId, 25, 8, 150), /未确认/);
+  assert.deepEqual(limits.routes(), [getState, 'PUT /api/v1/control/limits']);
+  const clear = fixture(t, simulation, { status: 409, body: { code: 'busy', message: 'fake busy' } });
+  await assert.rejects(clear.api.clearSimulationFault(sessionId), /fake busy/);
+  assert.deepEqual(clear.routes(), [getState, 'POST /api/v1/control/fault/clear']);
+});
+
+// Desktop tools use an in-memory writable pipe, never a real child or shell.
+test('宿主工具：仅三种固定命令，以单个换行结束，不发送 HTTP 或启动进程', async t => {
+  const f = fixture(t);
+  f.desktop();
+  for (const tool of ['log', 'device', 'simulation']) assert.equal(await f.api.openDesktopTool(tool), undefined);
+  assert.deepEqual(f.writes, ['open-log-tools\n', 'open-device-tools\n', 'open-simulation-tools\n']);
+  assert.deepEqual(f.routes(), []);
+});
+
+test('宿主工具：拒绝任意命令、换行注入和错误类型，不写入管道', async t => {
+  const f = fixture(t);
+  f.desktop();
+  for (const tool of ['', 'shell', 'log\nopen-device-tools', 'device\r\n', '../simulation', '__proto__', null, 1, { tool: 'log' }])
+    await assert.rejects(f.api.openDesktopTool(tool), /未知的桌面工具/);
+  assert.deepEqual(f.writes, []);
+  assert.deepEqual(f.routes(), []);
+});
+
+test('宿主工具：能力必须严格为 true，状态对外报告同一能力且禁止不支持的工具', async t => {
+  for (const capability of [true, false, null, 1, 'true']) {
+    const f = fixture(t, state);
+    f.desktop(capability);
+    assert.equal((await f.api.getState()).desktopTools, capability === true);
+    if (capability === true) await f.api.openDesktopTool('log');
+    else await assert.rejects(f.api.openDesktopTool('log'), /不支持此工具/);
+    assert.deepEqual(f.writes, capability === true ? ['open-log-tools\n'] : []);
+    assert.deepEqual(f.routes(), [getState]);
+  }
+  const missing = fixture(t);
+  missing.controller.child = { stdin: { writable: true, destroyed: false, write: forbid('unadvertised tool') } };
+  await assert.rejects(missing.api.openDesktopTool('log'), /不支持此工具/);
+});
+
+test('宿主工具：无桥接、无子进程/管道、退出中或管道不可写时拒绝', async t => {
+  const changes = [f => { f.controller.bridge = null; }, f => { f.controller.child = null; },
+    f => { f.controller.child.stdin = null; }, f => { f.controller.shuttingDown = true; },
+    f => { f.controller.child.stdin.writable = false; }, f => { f.controller.child.stdin.destroyed = true; }];
+  for (const change of changes) {
+    const f = fixture(t);
+    f.desktop();
+    change(f);
+    await assert.rejects(f.api.openDesktopTool('device'), /不支持此工具/);
+    assert.deepEqual(f.writes, []);
+    assert.deepEqual(f.routes(), []);
+  }
+});
+
+test('宿主工具：写入错误或回调前子进程被替换时，不伪报启动成功也不重发', async t => {
+  for (const replace of [false, true]) {
+    const f = fixture(t);
+    f.desktop(true, (text, callback) => {
+      f.writes.push(text);
+      if (replace) f.controller.child = {};
+      callback(replace ? null : new Error('fake broken pipe'));
+    });
+    await assert.rejects(f.api.openDesktopTool('simulation'), /宿主工具未能启动/);
+    assert.deepEqual(f.writes, ['open-simulation-tools\n']);
+    assert.deepEqual(f.routes(), []);
+  }
+});
+
+test('IPC 边界：外部页面或子框架不能执行迁移动作、读取捕获或打开工具', async t => {
+  for (const foreign of ['url', 'subframe']) {
+    const f = fixture(t);
+    f.desktop();
+    if (foreign === 'url') f.event.senderFrame.url = 'https://example.invalid/';
+    else f.event.senderFrame = { url: f.event.sender.mainFrame.url };
+    await assert.rejects(f.api.emergencyStop(sessionId), /不受信任/);
+    await assert.rejects(f.api.getTriggerSamples(captureId, 0, 1), /不受信任/);
+    await assert.rejects(f.api.openDesktopTool('log'), /不受信任/);
+    assert.deepEqual(f.routes(), []);
+    assert.deepEqual(f.writes, []);
+  }
+});

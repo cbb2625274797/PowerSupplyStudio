@@ -89,7 +89,7 @@ internal static partial class Program
         var externalFailure = new ExternalException("synthetic external clipboard diagnostic");
         clipboardFailure = externalFailure;
         retryVm.CopyTokenCommand.Execute(null);
-        Check(retryVm.TokenCopyStatus == "剪贴板暂不可用，请重试。"
+        Check(retryVm.TokenCopyStatus == "剪贴板暂不可用，勿粘贴原内容，请重试。"
               && !retryVm.TokenCopyStatus.Contains(externalFailure.Message, StringComparison.Ordinal)
               && !retryVm.TokenCopyStatus.Contains(retryToken, StringComparison.Ordinal), "ExternalException must produce generic retry text");
         CheckNoPublicStringPropertyContains(retryVm, retryToken);
@@ -100,7 +100,7 @@ internal static partial class Program
         var threadFailure = new ThreadStateException("synthetic thread state diagnostic");
         clipboardFailure = threadFailure;
         retryVm.CopyTokenCommand.Execute(null);
-        Check(retryVm.TokenCopyStatus == "剪贴板暂不可用，请重试。"
+        Check(retryVm.TokenCopyStatus == "剪贴板暂不可用，勿粘贴原内容，请重试。"
               && !retryVm.TokenCopyStatus.Contains(threadFailure.Message, StringComparison.Ordinal)
               && !retryVm.TokenCopyStatus.Contains(retryToken, StringComparison.Ordinal), "ThreadStateException must produce generic retry text");
         CheckNoPublicStringPropertyContains(retryVm, retryToken);
@@ -108,6 +108,46 @@ internal static partial class Program
         Check(attempts.Count == 4 && attempts.All(token => token == retryToken), "copy must succeed after ThreadStateException retry");
         CheckGenericCopySuccess(retryVm, retryToken);
 
+        var promptButton = Find<Button>(view).Single(button => button.Content as string == "复制 Agent 提示词");
+        Check(ReferenceEquals(promptButton.Command, vm.CopyAgentPromptCommand), "SystemView prompt binding");
+        var prompts = new List<string>();
+        var agent = new ApiControlViewModel(prompts.Add);
+        void CheckUnavailable()
+        {
+            int before = prompts.Count;
+            Check(!agent.CopyAgentPromptCommand.CanExecute(null), "prompt disabled without an active API");
+            agent.CopyAgentPromptCommand.Execute(null);
+            Check(prompts.Count == before, "inactive API must not write a prompt");
+        }
+        CheckUnavailable();
+        var folder = System.IO.Path.Combine(AppContext.BaseDirectory, "skills", "dp200-studio");
+        foreach (var (port, secret) in new[] { (18080, firstToken), (18081, nextToken) })
+        {
+            var address = $"http://127.0.0.1:{port}";
+            agent.SetStarted(address, secret);
+            Check(agent.CopyAgentPromptCommand.CanExecute(null), "prompt enabled at startup");
+            int previousCount = prompts.Count;
+            agent.CopyAgentPromptCommand.Execute(null);
+            Check(prompts.Count == previousCount + 1, "exactly one prompt per click");
+            var prompt = prompts.Last();
+            Check(prompt.Contains(folder) && prompt.Contains("SKILL.md") && prompt.Contains("API 1.4.0")
+                  && prompt.Contains($"scripts/dp200.py --base-url {address} inspect")
+                  && !prompt.Contains(firstToken) && !prompt.Contains(nextToken)
+                  && !prompt.Contains("Bearer ") && agent.TokenCopyStatus.Contains("不含令牌"),
+                  "prompt must point to the bundled skill and current port without credentials");
+            agent.SetStopping();
+            CheckUnavailable();
+            agent.SetStopped();
+            CheckUnavailable();
+        }
+        Check(!prompts.Last().Contains(":18080"), "prompt cannot reuse the previous port");
+        clipboardFailure = externalFailure;
+        retryVm.CopyAgentPromptCommand.Execute(null);
+        Check(retryVm.TokenCopyStatus.Contains("勿粘贴") && !attempts.Last().Contains(retryToken),
+              "clipboard failure must warn against pasting the previous token");
+        retryVm.CopyAgentPromptCommand.Execute(null);
+        Check(retryVm.TokenCopyStatus.Contains("提示词已复制"), "prompt copy retry");
+        Console.WriteLine("PASS: offline agent prompt, bundle paths, dynamic address, lifecycle, clipboard failure and secrecy");
         Console.WriteLine("PASS: offline API token copy lifecycle, retry handling, public-property secrecy, and SystemView command binding");
     }
 }

@@ -1,11 +1,10 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertCircle,
   ShieldAlert,
   ArrowDownRight,
   ArrowUpRight,
-  CircleHelp,
   CirclePlay,
   Clock3,
   Disc3,
@@ -14,10 +13,15 @@ import {
   ShieldCheck,
   Sparkles,
   Zap,
+  Battery,
+  Bolt,
 } from 'lucide-react';
-import type { OutputSetpoint, Preset, Telemetry, TelemetrySample } from '@shared/pss';
+import type { OutputSetpoint, Telemetry, TelemetrySample } from '@shared/pss';
 import { InstrumentGauge, TrendCanvas } from '../components/TelemetryCanvas';
 import type { PageContext } from '../pageTypes';
+import { DashboardPresets, validSetpoint } from './DashboardPresets';
+import { DashboardProtection } from './DashboardProtection';
+import '../styles/dashboard.css';
 
 interface DashboardProps {
   context: PageContext;
@@ -28,6 +32,17 @@ interface DashboardProps {
 const formatValue = (value: number | null | undefined, decimals = 2) =>
   value == null || !Number.isFinite(value) ? '--' : value.toFixed(decimals);
 
+// The bridge normalizes C# OperatingMode (0..3) to its enum name.
+function operatingMode(mode: Telemetry['mode']) {
+  switch (mode) {
+    case 'Off': return '关闭';
+    case 'Cv': return 'CV · 恒压';
+    case 'Cc': return 'CC · 恒流';
+    case 'Fault': return '故障';
+    default: return '未知';
+  }
+}
+
 function MeasurementCard({
   label,
   value,
@@ -35,7 +50,7 @@ function MeasurementCard({
   icon: Icon,
   accent,
   loading,
-  detail,
+  decimals = 2,
 }: {
   label: string;
   value: number | null | undefined;
@@ -43,7 +58,7 @@ function MeasurementCard({
   icon: typeof Activity;
   accent: string;
   loading: boolean;
-  detail: string;
+  decimals?: number;
 }) {
   return (
     <article className={`measurement-card accent-${accent}`}>
@@ -52,12 +67,8 @@ function MeasurementCard({
         <span className="measurement-icon"><Icon size={15} strokeWidth={1.8} /></span>
       </div>
       <div className="measurement-value-row">
-        {loading ? <span className="skeleton-value" /> : <strong>{formatValue(value)}</strong>}
+        {loading ? <span className="skeleton-value" /> : <strong>{formatValue(value, decimals)}</strong>}
         <span className="measurement-unit">{unit}</span>
-      </div>
-      <div className="measurement-foot">
-        <span className="measurement-dot" />
-        <span>{detail}</span>
       </div>
     </article>
   );
@@ -92,12 +103,54 @@ export function Dashboard({ context, telemetry, samples }: DashboardProps) {
   const setpoint = isPreview ? previewState.setpoint : state?.setpoint ?? null;
   const [voltageDraft, setVoltageDraft] = useState('');
   const [currentDraft, setCurrentDraft] = useState('');
-  const protections = state?.protections;
-  const protectionKnown = isPreview || state?.sourceKind === 'simulation' && protections !== null;
+  const dirtyDrafts = useRef([false, false]);
+  const [drag, onDragChange] = useState<{ index: number; value: string } | null>(null);
+  const [pending, setPending] = useState<OutputSetpoint | null>(null);
+  const [unconfirmed, setUnconfirmed] = useState(false);
+  const draftSession = JSON.stringify([isPreview, state?.sessionId, state?.sourceKind, state?.connection.mode]);
+  const gaugeKey = JSON.stringify([draftSession, setpoint?.voltageV, setpoint?.currentLimitA, outputEnabled]);
+  const updateDraft = (index: number, value: string) => {
+    if (!canManualControl || busyAction !== null) return;
+    dirtyDrafts.current[index] = true;
+    if (index === 0) setVoltageDraft(value);
+    else setCurrentDraft(value);
+  };
+  const dp = context.dp200;
+  const simulated = isPreview || state?.sourceKind === 'simulation';
+  const protections = isPreview ? { ovpV: 36, ocpA: 5, otpC: 65, oppW: null } : simulated ? state?.protections : null;
+  const system = dp.system?.settings;
+  const group = dp.active;
+  const protectionStatus = simulated ? '仿真' : !connected ? '未连接' : state?.isReplaying ? '回放'
+    : !dp.session ? '不支持' : dp.reading ? '读取中' : dp.saving ? '确认中'
+    : group && system ? `M${group.index} · 已读取` : dp.presets && !group ? '当前组未知'
+    : system || dp.presets ? '部分读取' : dp.failed ? '读取失败' : '等待采集';
+  const protectionNote = simulated ? '仿真限值 · 非硬件' : !dp.session ? '连接 DP200 后自动读取'
+    : dp.reading ? '正在读取设备配置' : dp.failed ? '配置不完整，请重新读取'
+    : dp.presets && !group ? '设备未报告当前组，过压、过流未知' : dp.readAt ? `读取于 ${dp.readAt} · 反接保护${system?.reverseProtectionEnabled ? '开' : '关'}` : '等待有效设备数据';
 
-  useEffect(() => {
+  const restoreDrafts = () => {
+    dirtyDrafts.current = [false, false];
     setVoltageDraft(setpoint ? String(setpoint.voltageV) : '');
     setCurrentDraft(setpoint ? String(setpoint.currentLimitA) : '');
+  };
+  useEffect(() => {
+    onDragChange(null);
+    setPending(null);
+    setUnconfirmed(false);
+    restoreDrafts();
+  }, [draftSession]);
+
+  useEffect(() => {
+    // Drag previews are separate from typed drafts and confirmed settings.
+    // Polling may refresh clean fields, but must not replace an unapplied edit.
+    if (!dirtyDrafts.current[0] || voltageDraft !== '' && Number(voltageDraft) === setpoint?.voltageV) {
+      dirtyDrafts.current[0] = false;
+      setVoltageDraft(setpoint ? String(setpoint.voltageV) : '');
+    }
+    if (!dirtyDrafts.current[1] || currentDraft !== '' && Number(currentDraft) === setpoint?.currentLimitA) {
+      dirtyDrafts.current[1] = false;
+      setCurrentDraft(setpoint ? String(setpoint.currentLimitA) : '');
+    }
   }, [setpoint?.voltageV, setpoint?.currentLimitA]);
 
   const voltageValue = Number(voltageDraft);
@@ -118,15 +171,65 @@ export function Dashboard({ context, telemetry, samples }: DashboardProps) {
     if (seconds <= 60) return `${seconds < 10 ? Number(seconds.toFixed(1)) : Math.round(seconds)} 秒`;
     return `${Number((seconds / 60).toFixed(1))} 分钟`;
   };
-  const setpointValid = voltageDraft !== '' && currentDraft !== ''
-    && Number.isFinite(voltageValue) && voltageValue >= 0 && voltageValue <= 30 && Number((voltageValue).toFixed(3)) === voltageValue
-    && Number.isFinite(currentValue) && currentValue >= 0 && currentValue <= 10 && Number((currentValue).toFixed(3)) === currentValue
-    && (state?.sourceKind !== 'hardware' || outputEnabled !== true || voltageValue * currentValue <= 200);
-  const applySetpoint = () => {
-    if (!setpointValid) return;
-    const nextSetpoint: OutputSetpoint = { voltageV: voltageValue, currentLimitA: currentValue };
-    runAction('应用设定值', () => window.pss.setSetpoint(nextSetpoint), () => setPreviewSetpoint(nextSetpoint));
+  const mode = operatingMode(telemetry?.mode);
+  const faultActive = (!isPreview && state?.fault?.active === true) || mode === '故障';
+  const modeLabel = faultActive ? '故障' : !isPreview && !connected && !state?.isReplaying ? '未连接'
+    : !telemetry || (!isPreview && !state?.hasTelemetry) ? '暂无测量' : mode;
+  const totals = isPreview ? samples.at(-1) : null;
+  const powerLimited = !isPreview && state?.sourceKind === 'hardware' && outputEnabled === true;
+  const validPair = (target: OutputSetpoint) => validSetpoint(target)
+    && (!powerLimited || target.voltageV * target.currentLimitA <= 200);
+  const typed = { voltageV: voltageValue, currentLimitA: currentValue };
+  const setpointValid = voltageDraft !== '' && currentDraft !== '' && validPair(typed);
+  const busy = busyAction !== null || !!pending || (!isPreview && !!(state?.isBusy || dp.reading || dp.saving));
+  const controlLocked = !canManualControl || busy || faultActive || outputEnabled == null
+    || (!isPreview && (!connected || !state?.sessionId || state.sessionId === 'none' || !state.hasTelemetry
+      || state.isAutomationRunning || state.isReplaying || state.sourceKind === 'replay' || state.sourceKind === 'none'));
+  const locked = controlLocked || !setpoint;
+  const submission = useRef<OutputSetpoint | null>(null);
+  useEffect(() => { submission.current = null; }, [draftSession]);
+  const submit = (target: OutputSetpoint, index?: number) => {
+    if (locked || !setpoint || submission.current) return;
+    if (!validPair(target)) {
+      notify('设定值超出允许范围，未发送。输出开启时电压 × 电流上限不能超过 200 W。');
+      return;
+    }
+    if (target.voltageV === setpoint.voltageV && target.currentLimitA === setpoint.currentLimitA) return;
+    const sessionId = state?.sessionId;
+    setUnconfirmed(false);
+    const accept = () => {
+      if (index !== 1) updateDraft(0, target.voltageV.toFixed(3));
+      if (index !== 0) updateDraft(1, target.currentLimitA.toFixed(3));
+    };
+    runAction('应用设定值', async () => {
+      if (!sessionId) throw new Error('未连接设备，未发送设定值。');
+      submission.current = target;
+      setPending(target);
+      let confirmed = false;
+      try {
+        const result = await window.pss.setSetpoint(target, sessionId, setpoint);
+        confirmed = result.ok;
+        return result;
+      } finally {
+        if (submission.current === target) {
+          submission.current = null;
+          setPending(null);
+          if (confirmed) accept();
+          else setUnconfirmed(true);
+        }
+      }
+    }, () => { accept(); setPreviewSetpoint(target); });
   };
+  const applySetpoint = () => { if (!drag && setpointValid) submit(typed); };
+  const withGrip = (index: number, value: number): OutputSetpoint => index === 0
+    ? { voltageV: value, currentLimitA: setpoint!.currentLimitA }
+    : { voltageV: setpoint!.voltageV, currentLimitA: value };
+  const commitGrip = (index: number, value: number) => {
+    if (setpoint) submit(withGrip(index, value), index);
+  };
+  const shown = drag && setpoint ? withGrip(drag.index, Number(drag.value)) : pending ?? setpoint;
+  const displayVoltage = drag?.index === 0 ? drag.value : pending ? pending.voltageV.toFixed(3) : voltageDraft;
+  const displayCurrent = drag?.index === 1 ? drag.value : pending ? pending.currentLimitA.toFixed(3) : currentDraft;
   const connectionLabel = isPreview
     ? '仿真预览'
     : connected
@@ -136,28 +239,9 @@ export function Dashboard({ context, telemetry, samples }: DashboardProps) {
         : state?.connection.hostBridge === 'ready'
           ? '宿主已就绪 · 未连接设备'
           : state?.connection.hostBridge === 'bootstrap-requested' ? '宿主启动中' : '宿主离线';
-  const faultActive = state?.fault?.active === true;
   const faultKnown = isPreview || connected;
-  const faultLabel = isPreview
-    ? '仿真 · 无故障'
-    : faultActive
-      ? `故障 · ${state?.fault?.code ?? '已触发'}`
-      : faultKnown
-        ? '无故障'
-        : '故障状态未知';
-  const detail = isPreview
-    ? '本地预览生成器 · 未连接硬件'
-    : state?.connection.detail ?? '正在等待本地宿主桥接';
-
-  const previewSetpoint = (preset: Preset) => {
-    runAction(
-      `应用预设“${preset.name}”`,
-      () => window.pss.applyPreset(preset.index),
-      () => setPreviewSetpoint({ voltageV: preset.voltage, currentLimitA: preset.current }),
-    );
-  };
-  const quickPresets = snapshot.settings?.presets.filter((preset) => preset.enabled).slice(0, 3) ?? [];
-  const canApplyPreset = isPreview || state?.sourceKind === 'simulation';
+  const faultLabel = faultActive ? `故障 · ${state?.fault?.code ?? '已触发'}`
+    : isPreview ? '仿真 · 无故障' : faultKnown ? '无故障' : '故障状态未知';
 
   return (
     <div className="page-view dashboard-view">
@@ -182,7 +266,6 @@ export function Dashboard({ context, telemetry, samples }: DashboardProps) {
           <div className="command-state-copy">
             <span className="eyebrow">仪表连接</span>
             <strong>{connectionLabel}</strong>
-            <span>{detail}</span>
           </div>
         </div>
         <div className="command-state-badges">
@@ -211,10 +294,12 @@ export function Dashboard({ context, telemetry, samples }: DashboardProps) {
       )}
 
       <section className="measurement-grid" aria-label="实时测量">
-        <MeasurementCard label="输出电压" value={telemetry?.voltageV} unit="V" icon={Zap} accent="violet" loading={loading && !isPreview} detail={isPreview ? '仿真值' : connected ? '实测输出' : '无遥测数据'} />
-        <MeasurementCard label="输出电流" value={telemetry?.currentA} unit="A" icon={ArrowDownRight} accent="rose" loading={loading && !isPreview} detail={isPreview ? '仿真值' : connected ? '负载电流' : '无遥测数据'} />
-        <MeasurementCard label="输出功率" value={telemetry?.powerW} unit="W" icon={ArrowUpRight} accent="amber" loading={loading && !isPreview} detail={isPreview ? '仿真值' : connected ? '实际输出功率' : '无遥测数据'} />
-        <MeasurementCard label="板载温度" value={telemetry?.temperatureC} unit="°C" icon={Activity} accent="green" loading={loading && !isPreview} detail={isPreview ? '仿真值' : connected ? '传感器读数' : '无遥测数据'} />
+        <MeasurementCard label="输出电压" value={telemetry?.voltageV} unit="V" icon={Zap} accent="violet" loading={loading && !isPreview} />
+        <MeasurementCard label="输出电流" value={telemetry?.currentA} unit="A" icon={ArrowDownRight} accent="rose" loading={loading && !isPreview} />
+        <MeasurementCard label="输出功率" value={telemetry?.powerW} unit="W" icon={ArrowUpRight} accent="amber" loading={loading && !isPreview} />
+        <MeasurementCard label="板载温度" value={telemetry?.temperatureC} unit="°C" icon={Activity} accent="green" loading={loading && !isPreview} />
+        <MeasurementCard label="累计能量" value={telemetry?.energyWh ?? totals?.energyWh} decimals={3} unit="Wh" icon={Bolt} accent="amber" loading={loading && !isPreview} />
+        <MeasurementCard label="累计容量" value={telemetry?.capacityAh ?? totals?.capacityAh} decimals={3} unit="Ah" icon={Battery} accent="green" loading={loading && !isPreview} />
       </section>
 
       <section className="instrument-grid">
@@ -223,15 +308,19 @@ export function Dashboard({ context, telemetry, samples }: DashboardProps) {
             <SectionTitle icon={Gauge} label="输出范围" meta="电压 · 电流 · 功率" />
             <span className={`small-state ${isPreview ? 'small-state-amber' : connected ? 'small-state-green' : ''}`}><i />{isPreview ? '仿真' : connected ? '实时' : '空闲'}</span>
           </div>
-          <InstrumentGauge telemetry={telemetry} />
+          <InstrumentGauge key={gaugeKey} telemetry={telemetry}
+            voltageDraft={displayVoltage} currentDraft={displayCurrent}
+            disabled={locked}
+            onDraftChange={updateDraft} onDragChange={onDragChange} onCommit={commitGrip} />
+          <p className="gauge-draft-hint">拖动后松手即应用 · 按住 Shift 吸附整数</p>
           <div className="gauge-legend">
             <span><i className="legend-violet" />电压</span>
             <span><i className="legend-rose" />电流</span>
             <span><i className="legend-green" />功率</span>
           </div>
           <div className="gauge-footer">
-            <span><span className="muted-dot" />设定值</span>
-            <strong>{setpoint ? `${setpoint.voltageV.toFixed(2)} V · ${setpoint.currentLimitA.toFixed(3)} A` : '--'}</strong>
+            <span><span className="muted-dot" />{drag ? '调节中' : pending ? '确认中' : unconfirmed ? '未确认' : '设定值'}</span>
+            <strong>{shown ? `${shown.voltageV.toFixed(3)} V · ${shown.currentLimitA.toFixed(3)} A` : '--'}</strong>
           </div>
         </article>
 
@@ -275,14 +364,14 @@ export function Dashboard({ context, telemetry, samples }: DashboardProps) {
             </span>
           </div>
           <div className="setpoint-edit-row">
-            <label className="setpoint-field"><span>电压设定值</span><div><input aria-label="电压设定值，单位伏特" type="number" min="0" step="0.01" value={voltageDraft} placeholder="--" onChange={(event) => setVoltageDraft(event.target.value)} /><em>V</em></div></label>
-            <label className="setpoint-field"><span>电流上限</span><div><input aria-label="电流上限，单位安培" type="number" min="0" step="0.001" value={currentDraft} placeholder="--" onChange={(event) => setCurrentDraft(event.target.value)} /><em>A</em></div></label>
-            <button className="button button-small button-secondary apply-setpoint" disabled={!canManualControl || !setpointValid || busyAction !== null} onClick={applySetpoint}><Zap size={13} />应用</button>
+            <label className="setpoint-field"><span>电压设定值</span><div><input aria-label="电压设定值，单位伏特" type="number" min="0" max="30" step="0.01" disabled={locked || !!drag} value={displayVoltage} placeholder="--" onChange={(event) => updateDraft(0, event.target.value)} /><em>V</em></div></label>
+            <label className="setpoint-field"><span>电流上限</span><div><input aria-label="电流上限，单位安培" type="number" min="0" max="10" step="0.001" disabled={locked || !!drag} value={displayCurrent} placeholder="--" onChange={(event) => updateDraft(1, event.target.value)} /><em>A</em></div></label>
+            <button className="button button-small button-secondary apply-setpoint" disabled={locked || !!drag || !setpointValid} onClick={applySetpoint}><Zap size={13} />应用</button>
           </div>
           <div className="output-control-main">
             <div>
-              <span className="control-caption">恒压模式</span>
-              <strong>{setpoint ? setpoint.voltageV.toFixed(2) : '--'} <small>V</small></strong>
+              <span className="control-caption">实测模式 · {modeLabel}</span>
+              <strong>{formatValue(setpoint?.voltageV, 3)} <small>V</small></strong>
               <span className="control-subvalue">电流上限&nbsp; {setpoint ? `${setpoint.currentLimitA.toFixed(3)} A` : '--'}</span>
             </div>
             <button
@@ -291,7 +380,7 @@ export function Dashboard({ context, telemetry, samples }: DashboardProps) {
               role="switch"
               aria-checked={outputEnabled === true}
               aria-label="切换输出"
-              disabled={!canManualControl || busyAction !== null}
+              disabled={controlLocked || !!drag}
               onClick={() => runAction(
                 outputEnabled ? '关闭输出' : '开启输出',
                 () => window.pss.setOutput(!outputEnabled),
@@ -300,24 +389,20 @@ export function Dashboard({ context, telemetry, samples }: DashboardProps) {
             ><span /></button>
           </div>
           <div className="output-control-footer">
-            <span className="control-availability"><i />{canControl ? (isPreview ? '仅本地仿真' : '宿主已就绪') : '控制已锁定 · 无宿主'}</span>
-            <button className="button button-small button-secondary" disabled={!canManualControl || busyAction !== null} onClick={() => runAction('将输出设为待机', () => window.pss.setOutput(false), () => setPreviewOutput(false))}>待机</button>
+            <span className="control-availability"><i />{controlLocked ? '控制已锁定' : isPreview ? '仅本地仿真' : '宿主已就绪'}</span>
+            <button className="button button-small button-secondary" disabled={!setpoint || !!drag || !!pending || busyAction !== null}
+              title="恢复当前设定，仅丢弃未应用的修改" onClick={restoreDrafts}>还原设定</button>
+            <button className="button button-small button-secondary" disabled={controlLocked || !!drag} onClick={() => runAction('将输出设为待机', () => window.pss.setOutput(false), () => setPreviewOutput(false))}>待机</button>
           </div>
         </article>
 
         <article className="panel control-panel protection-panel">
           <div className="panel-heading">
-            <SectionTitle icon={ShieldCheck} label="保护限值" meta="启用的保护措施" />
-            <span className={`protection-badge ${protectionKnown && !faultActive ? 'protection-good' : isPreview ? 'protection-preview' : 'protection-unknown'}`}>
-              {protectionKnown && !faultActive ? '已上报' : isPreview ? '仿真' : '尚未读取'}
-            </span>
+            <SectionTitle icon={ShieldCheck} label="保护限值" meta={simulated ? '仿真参数' : system || group ? '点击数值编辑' : '设备配置快照'} />
+            <span className={`protection-badge ${system && group && !faultActive ? 'protection-good' : 'protection-preview'}`}>{protectionStatus}</span>
           </div>
-          <div className="protection-list">
-            <div><span>OVP <small>过压</small></span><strong>{formatValue(isPreview ? 36 : protections?.ovpV)} <em>V</em></strong></div>
-            <div><span>OCP <small>过流</small></span><strong>{formatValue(isPreview ? 5 : protections?.ocpA)} <em>A</em></strong></div>
-            <div><span>OTP <small>过温</small></span><strong>{formatValue(isPreview ? 65 : protections?.otpC, 1)} <em>°C</em></strong></div>
-          </div>
-          <div className="protection-footer"><span>{isPreview ? '演示限值 · 未配置到硬件' : protectionKnown ? '已上报仿真限值' : connected ? '尚未读取设备配置' : '尚未上报限值'}</span><button className="icon-button" aria-label="保护信息" onClick={() => notify(isPreview ? '显示的保护阈值仅为预览示例值。' : '连接宿主适配器前，保护限值仅供读取。')}><CircleHelp size={15} /></button></div>
+          <DashboardProtection key={JSON.stringify([dp.session, dp.system?.revision, dp.presets?.revision, group?.index])}
+            context={context} fallback={protections} note={protectionNote} />
         </article>
 
         <article className="panel control-panel recording-panel">
@@ -333,32 +418,19 @@ export function Dashboard({ context, telemetry, samples }: DashboardProps) {
             <CirclePlay size={15} />{recording ? '停止录制' : '开始录制'}
           </button>
         </article>
-
-        <article className="panel control-panel presets-panel">
-          <div className="panel-heading">
-            <SectionTitle icon={Sparkles} label="快捷预设" meta="本地工作点" />
-            <span className="preset-lock">{canControl ? '就绪' : '已锁定'}</span>
-          </div>
-          <div className="preset-list">
-            {quickPresets.length ? quickPresets.map((preset, index) => <button key={preset.index} disabled={!canManualControl || !canApplyPreset || busyAction !== null} onClick={() => previewSetpoint(preset)}><span><i className={`preset-dot preset-dot-${['violet', 'rose', 'amber'][index]}`} />{preset.name || `${preset.voltage} V`} <small>{preset.voltage.toFixed(2)} V · {preset.current.toFixed(3)} A</small></span><ArrowUpRight size={14} /></button>) : <span className="presets-footer">没有可用的宿主预设。</span>}
-          </div>
-          <div className="presets-footer">预设从当前应用设置中读取。</div>
-        </article>
       </section>
 
       <section className="emergency-strip">
         <div className="emergency-mark"><ShieldAlert size={18} /></div>
         <div className="emergency-copy"><strong>安全接管</strong><span>通过宿主优先请求关闭输出，并核验最终状态。</span></div>
         <span className="emergency-status"><Clock3 size={13} />{isPreview ? '仅预览' : connected ? '宿主请求' : '宿主不可用'}</span>
-        <button className="button button-emergency"
-          disabled={busyAction !== null || (!isPreview && (!connected || state?.isReplaying === true))}
-          onClick={() => runAction(
-            '紧急停止',
-            () => window.pss.emergencyStop(),
-            () => setPreviewOutput(false),
-          )}
-        ><ShieldAlert size={15} />紧急停止</button>
+        <button className="button button-emergency" disabled={!context.canEmergencyStop} onClick={context.emergencyStop}>
+          <ShieldAlert size={15} />紧急停止
+        </button>
       </section>
+
+      <DashboardPresets context={context} locked={locked || !!drag} powerLimited={powerLimited}
+        saveLocked={busy || faultActive || !!drag} submit={submit} />
 
       <div className="dashboard-note"><span><i className="note-dot" />{isPreview ? '仿真数据 · 未连接硬件' : '缺失遥测以 — 显示 · 不估算数值'}</span><span>电源工作室 <b>·</b> 桌面版</span></div>
     </div>

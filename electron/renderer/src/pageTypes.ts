@@ -44,6 +44,7 @@ export type ActionRunner = (
 ) => void;
 
 export interface PageContext {
+  dp200: import('./useDp200Config').Dp200Config;
   snapshot: HostSnapshot;
   loading: boolean;
   error: string | null;
@@ -51,6 +52,8 @@ export interface PageContext {
   previewState: PreviewState;
   canControl: boolean;
   canManualControl: boolean;
+  canEmergencyStop: boolean;
+  emergencyStop: () => void;
   hostAvailable: boolean;
   busyAction: string | null;
   runAction: ActionRunner;

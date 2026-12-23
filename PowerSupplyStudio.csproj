@@ -8,7 +8,8 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWPF>true</UseWPF>
-    <UseWindowsForms>true</UseWindowsForms>
+    <UseWindowsForms Condition="'$(Configuration)' == 'PanelCheck'">true</UseWindowsForms>
+    <DefineConstants Condition="'$(Configuration)' == 'PanelCheck'">$(DefineConstants);LEGACY_PANEL_CHECK</DefineConstants>
     <ApplicationIcon>electron\build\icon.ico</ApplicationIcon>
   </PropertyGroup>
 
@@ -21,6 +22,23 @@
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <EmbeddedResource Include="Api/openapi.json" LogicalName="PowerSupplyStudio.Api.openapi.json" />
     <Resource Include="electron\build\icon.ico" />
+  </ItemGroup>
+
+  <!-- Include only the opt-in device tool and its local theme dependencies.
+       Hud.xaml's BrightnessPercentConverter lives in ParameterEditor.xaml.cs. -->
+  <ItemGroup Condition="'$(Configuration)' != 'PanelCheck'">
+    <Compile Remove="MainWindow.xaml.cs;Views/**/*.cs;Controls/**/*.cs;Converters/**/*.cs;ViewModels/ApiControlViewModel.cs" />
+    <Page Remove="MainWindow.xaml;Views/**/*.xaml;Controls/**/*.xaml;Theme/**/*.xaml" />
+    <Compile Include="Views/DeviceView.xaml.cs;Controls/HudAnimation.cs;Controls/HudEmptyState.cs;Controls/ParameterEditor.xaml.cs;Converters/*.cs" />
+    <Page Include="Views/DeviceView.xaml;Controls/ParameterEditor.xaml;Theme/Hud.xaml;Theme/Converters.xaml" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- publish:host adds the standalone client after publishing these documents. -->
+    <Content Include=".agents/skills/dp200-studio/SKILL.md" Link="skills/dp200-studio/SKILL.md"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="Always" ExcludeFromSingleFile="true" />
+    <Content Include=".agents/skills/dp200-studio/references/guide.md" Link="skills/dp200-studio/references/guide.md"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="Always" ExcludeFromSingleFile="true" />
   </ItemGroup>
 
   <ItemGroup>

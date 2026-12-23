@@ -27,20 +27,51 @@ public sealed class ApiControlViewModel : ObservableObject
         ArgumentNullException.ThrowIfNull(writeClipboard);
         _writeClipboard = writeClipboard;
         CopyTokenCommand = new RelayCommand(CopyToken, () => !string.IsNullOrEmpty(_token));
+        CopyAgentPromptCommand = new RelayCommand(CopyAgentPrompt, () => !string.IsNullOrEmpty(_token));
+    }
+
+    public System.Windows.Input.ICommand CopyAgentPromptCommand { get; }
+
+    private void CopyAgentPrompt()
+    {
+        if (string.IsNullOrEmpty(_token)) return;
+        var folder = System.IO.Path.Combine(AppContext.BaseDirectory, "skills", "dp200-studio");
+        if (!System.IO.File.Exists(System.IO.Path.Combine(folder, "SKILL.md")) ||
+            !System.IO.File.Exists(System.IO.Path.Combine(folder, "scripts", "dp200.py")))
+        {
+            TokenCopyStatus = "未复制：随包 Skill 不完整，请恢复完整发布目录。请勿粘贴剪贴板原内容。";
+            return;
+        }
+
+        using var contract = System.Text.Json.JsonDocument.Parse(Api.OpenApiDocument.Json);
+        var version = contract.RootElement.GetProperty("info").GetProperty("version").GetString();
+        var prompt = $"""
+            请接入这台 Windows 电脑上的 Power Supply Studio（DP200，API {version}）。本次只检查状态，不扫描、连接或改变设备和应用设置。
+            随包 Skill 目录："{folder}"。读取其中的 SKILL.md；若支持本地安装且未安装，请用你的用户级 Skill 机制安装此目录。不覆盖已有版本，不联网下载。不支持安装或有版本冲突时，直接使用随包文件。
+            在该目录中运行：python -I -X utf8 scripts/dp200.py --base-url {Endpoint} inspect
+            仅访问上述本机地址，禁用代理和重定向。仅用安全注入的 DP200_API_TOKEN 或由我在本机终端隐藏输入令牌；不要读取剪贴板、索取聊天中的令牌或将令牌写入命令、文件和日志。无法安全认证或访问本机时，请说明缺少的条件并停止。
+            请报告 API 版本、数据来源、连接、遥测和输出状态，隐藏设备地址。后续写入仅限我明确指定的操作，遵循 Skill 的预检、--write 和回读规则，结果不明不重试。
+            """;
+        CopyText(prompt, "提示词已复制，不含令牌。请发给本机 Agent。");
     }
 
     private void CopyToken()
     {
         if (string.IsNullOrEmpty(_token)) return;
+        CopyText(_token, "令牌已复制到剪贴板；仅粘贴到可信本机客户端。");
+    }
+
+    private void CopyText(string text, string success)
+    {
         try
         {
-            _writeClipboard(_token);
-            TokenCopyStatus = "令牌已复制到剪贴板；仅粘贴到可信本机客户端。";
+            _writeClipboard(text);
+            TokenCopyStatus = success;
         }
         catch (Exception exception) when (exception is System.Runtime.InteropServices.ExternalException
                                            or System.Threading.ThreadStateException)
         {
-            TokenCopyStatus = "剪贴板暂不可用，请重试。";
+            TokenCopyStatus = "剪贴板暂不可用，勿粘贴原内容，请重试。";
         }
     }
 

@@ -1,14 +1,146 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import type { KeyboardEvent, PointerEvent } from 'react';
 import type { Telemetry, TelemetrySample } from '@shared/pss';
 
 interface InstrumentGaugeProps {
   telemetry: Telemetry | null;
+  voltageDraft: string;
+  currentDraft: string;
+  disabled: boolean;
+  onDraftChange: (index: number, value: string) => void;
+  onDragChange: (draft: { index: number; value: string } | null) => void;
+  onCommit: (index: number, value: number) => void;
 }
 
-const gaugeScale = [36, 5, 180];
+const gaugeScale = [30, 10, 180];
 const gaugeColors = ['#a394ff', '#f79ab0', '#72d9ad'];
 
-export function InstrumentGauge({ telemetry }: InstrumentGaugeProps) {
+function readoutPosition({ x, y }: { x: number; y: number }, size: { width: number; height: number }) {
+  const width = 104, height = 48, gap = 15;
+  const left = x < size.width / 2 ? x - width - gap : x + gap;
+  const top = y < size.height / 2 ? y - height - gap : y + gap;
+  // Prefer the outside of the dial. In narrow panels, move above/below the grip instead.
+  if (left >= 0 && left + width <= size.width) {
+    return { width, height, left, top: clamp(y - height / 2, 0, size.height - height) };
+  }
+  if (top >= 0 && top + height <= size.height) {
+    return { width, height, left: clamp(x - width / 2, 0, size.width - width), top };
+  }
+  return { width, height, left: x < size.width / 2 ? x + gap : x - width - gap,
+    top: y < size.height / 2 ? 0 : size.height - height };
+}
+
+export function InstrumentGauge({ telemetry, voltageDraft, currentDraft, disabled, onDraftChange, onDragChange, onCommit }: InstrumentGaugeProps) {
+  const stageRef = useRef<HTMLDivElement>(null);
+  const [size, setSize] = useState({ width: 218, height: 182 });
+  const [activeGrip, setActiveGrip] = useState<{ index: number; snapped: boolean } | null>(null);
+  const dragRef = useRef<{
+    pointerId: number;
+    index: number;
+    angle: number;
+    rawValue: number;
+    initial: number;
+    displayed: number;
+    element: SVGGElement;
+  } | null>(null);
+  const drafts = [voltageDraft, currentDraft];
+  const draftValue = (index: number) => clamp(Number(drafts[index]) || 0, 0, gaugeScale[index]);
+  const endDrag = () => {
+    const drag = dragRef.current;
+    if (!drag) return;
+    dragRef.current = null;
+    setActiveGrip(null);
+    onDragChange(null);
+    if (drag.element.hasPointerCapture(drag.pointerId)) drag.element.releasePointerCapture(drag.pointerId);
+  };
+
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage) return;
+    const observer = new ResizeObserver(() => setSize({ width: stage.clientWidth, height: stage.clientHeight }));
+    setSize({ width: stage.clientWidth, height: stage.clientHeight });
+    observer.observe(stage);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    if (disabled) endDrag();
+  }, [disabled]);
+
+  useEffect(() => {
+    window.addEventListener('blur', endDrag);
+    return () => {
+      window.removeEventListener('blur', endDrag);
+      endDrag();
+    };
+  }, []);
+
+  // Keep the continuous angle independent of the snapped draft, even while Shift is held.
+  const showDraft = (snapped: boolean) => {
+    const drag = dragRef.current;
+    if (!drag || disabled) return;
+    if (activeGrip?.snapped !== snapped) setActiveGrip({ index: drag.index, snapped });
+    const value = (snapped ? Math.round(drag.rawValue) : drag.rawValue).toFixed(3);
+    drag.displayed = Number(value);
+    onDragChange({ index: drag.index, value });
+  };
+  const handleDragKey = (event: KeyboardEvent<SVGGElement>) => {
+    if (!dragRef.current || event.repeat) return;
+    if (event.key === 'Escape') endDrag();
+    else if (event.key === 'Shift') showDraft(event.shiftKey);
+  };
+
+  const pointerAngle = (event: PointerEvent<SVGGElement>) => {
+    const bounds = stageRef.current!.getBoundingClientRect();
+    const x = event.clientX - bounds.left - bounds.width / 2;
+    const y = event.clientY - bounds.top - bounds.height / 2;
+    // Ignore the center, where a pointer angle is unstable.
+    return Math.hypot(x, y) < 12 ? null : Math.atan2(y, x);
+  };
+  const startDrag = (event: PointerEvent<SVGGElement>, index: number) => {
+    if (disabled || dragRef.current || !event.isPrimary || event.button !== 0) return;
+    const angle = pointerAngle(event);
+    if (angle == null) return;
+    event.preventDefault();
+    event.currentTarget.focus();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    const initial = draftValue(index);
+    dragRef.current = { pointerId: event.pointerId, index, angle, rawValue: initial, initial, displayed: initial, element: event.currentTarget };
+    showDraft(event.shiftKey);
+  };
+  const moveDrag = (event: PointerEvent<SVGGElement>) => {
+    const drag = dragRef.current;
+    if (disabled || !drag || drag.pointerId !== event.pointerId) return;
+    const angle = pointerAngle(event);
+    if (angle == null) return;
+    // Integrate the shortest angular delta; clamp at endpoints instead of wrapping max to zero.
+    const delta = Math.atan2(Math.sin(angle - drag.angle), Math.cos(angle - drag.angle));
+    drag.angle = angle;
+    drag.rawValue = clamp(drag.rawValue + delta / (Math.PI * 2) * gaugeScale[drag.index], 0, gaugeScale[drag.index]);
+    showDraft(event.shiftKey);
+  };
+  const finishPointer = (event: PointerEvent<SVGGElement>, released = false) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    const commit = released && !disabled && drag.element.hasPointerCapture(drag.pointerId)
+      && drag.displayed !== drag.initial;
+    endDrag();
+    if (commit) onCommit(drag.index, drag.displayed);
+  };
+  const adjustDraft = (event: KeyboardEvent<SVGGElement>, index: number) => {
+    if (disabled || dragRef.current) return;
+    const step = index === 0 ? 0.01 : 0.001;
+    const value = draftValue(index);
+    const next = {
+      ArrowUp: value + step, ArrowRight: value + step,
+      ArrowDown: value - step, ArrowLeft: value - step,
+      PageUp: value + step * 10, PageDown: value - step * 10,
+      Home: 0, End: gaugeScale[index],
+    }[event.key];
+    if (next == null) return;
+    event.preventDefault();
+    onDraftChange(index, clamp(next, 0, gaugeScale[index]).toFixed(3));
+  };
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const valuesRef = useRef([0, 0, 0]);
   const targets = [telemetry?.voltageV, telemetry?.currentA, telemetry?.powerW];
@@ -86,13 +218,51 @@ export function InstrumentGauge({ telemetry }: InstrumentGaugeProps) {
     };
   }, [telemetry?.voltageV, telemetry?.currentA, telemetry?.powerW]);
 
+  const grips = drafts.map((_, index) => {
+    const value = draftValue(index);
+    const angle = -Math.PI / 2 + value / gaugeScale[index] * Math.PI * 2;
+    const radius = Math.min(size.width, size.height) * 0.395 - index * 17;
+    const x = size.width / 2 + Math.cos(angle) * (radius + 10);
+    const y = size.height / 2 + Math.sin(angle) * (radius + 10);
+    return { index, value, angle, radius, x, y, unit: index === 0 ? 'V' : 'A' };
+  });
+  const grip = activeGrip && !disabled ? grips[activeGrip.index] : null;
+
   return (
-    <div className="gauge-stage">
+    <div ref={stageRef} className="gauge-stage">
       <canvas ref={canvasRef} className="instrument-gauge" aria-hidden="true" />
-      <div className="gauge-center">
-        <span className="eyebrow">输出电压</span>
-        <strong>{telemetry?.voltageV == null ? '--' : telemetry.voltageV.toFixed(2)}</strong>
-        <span className="gauge-unit">V</span>
+      <svg className="gauge-controls" width={size.width} height={size.height} role="group" aria-label="设定值草稿控制">
+        {grips.map(({ index, value, angle, radius, x, y, unit }) => {
+          return (
+            <g key={index} className="gauge-slider" role="slider" tabIndex={disabled ? -1 : 0}
+              aria-label={index === 0 ? '电压设定值草稿，单位伏特 V' : '电流上限草稿，单位安培 A'}
+              aria-valuemin={0} aria-valuemax={gaugeScale[index]} aria-valuenow={value}
+              aria-valuetext={`${value.toFixed(3)} ${unit}`} aria-disabled={disabled}
+              style={{ color: gaugeColors[index] }}
+              onPointerDown={(event) => startDrag(event, index)} onPointerMove={moveDrag}
+              onPointerUp={(event) => finishPointer(event, true)} onPointerCancel={finishPointer} onLostPointerCapture={finishPointer}
+              onKeyDown={(event) => { handleDragKey(event); adjustDraft(event, index); }} onKeyUp={handleDragKey}
+              onBlur={endDrag}>
+              {!activeGrip && <title>{`${index === 0 ? '电压' : '电流'}草稿 ${value.toFixed(3)} ${unit} · 按住 Shift 吸附整数`}</title>}
+              <line className="gauge-stem" x1={size.width / 2 + Math.cos(angle) * radius}
+                y1={size.height / 2 + Math.sin(angle) * radius} x2={x} y2={y} />
+              <circle className="gauge-grip-focus" cx={x} cy={y} r={10} />
+              <circle className="gauge-grip" cx={x} cy={y} r={5} />
+              <circle className="gauge-grip-hit" cx={x} cy={y} r={10} />
+            </g>
+          );
+        })}
+      </svg>
+      {grip && <div className="gauge-readout" aria-hidden="true" style={{ ...readoutPosition(grip, size), color: gaugeColors[grip.index] }}>
+        <span>{grip.index === 0 ? '设定电压' : '电流上限'}{activeGrip?.snapped && ' · 已吸附'}</span>
+        <strong>{grip.value.toFixed(3)} {grip.unit}</strong>
+      </div>}
+      <div className="gauge-center" data-adjusting={!!grip}>
+        <span className="eyebrow">{grip ? (grip.index === 0 ? '设定电压' : '电流上限') : '输出电压'}</span>
+        <strong style={grip ? { color: gaugeColors[grip.index] } : undefined}>
+          {grip ? grip.value.toFixed(3) : telemetry?.voltageV == null ? '--' : telemetry.voltageV.toFixed(2)}
+        </strong>
+        <span className="gauge-unit">{grip?.unit ?? 'V'}</span>
       </div>
     </div>
   );

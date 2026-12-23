@@ -1,0 +1,56 @@
+.au-page { font-size: 14px; color: var(--text-soft); overflow-wrap: anywhere; }
+.au-page h2 { font-size: 16px; margin: 0; color: var(--text); }
+.au-page p { margin: 0; line-height: 1.55; }
+.au-page small { color: #aaa6b7; font-size: 13px; line-height: 1.6; }
+.au-page [role=alert], .au-page .au-warn { color: var(--amber); }
+.au-page [role=status]:not(.au-warn) { color: var(--violet); }
+.au-layout { display: grid; gap: 16px; grid-template-columns: clamp(278px, 26%, 360px) minmax(0, 1fr); align-items: start; }
+.au-layout aside, .au-control, .au-editor fieldset, .au-events, .au-library { display: grid; gap: 12px; min-width: 0; }
+.au-layout aside { position: sticky; top: 12px; }
+.au-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.au-control .au-row { justify-content: space-between; color: var(--green); }
+.au-control progress { width: 100%; height: 7px; accent-color: var(--green); }
+.au-control .au-emergency { color: #ffadb3; background: #3b2028; border-color: #813f49; }
+.au-control .au-emergency:hover:enabled { background: #57232c; }
+.au-meter { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: center; gap: 6px; background: #0e0d13; padding: 10px; border-radius: 9px; }
+.au-meter b { font-size: clamp(15px, 1.25vw, 20px); font-variant-numeric: tabular-nums; color: var(--violet); }
+.au-meter b:last-child { color: var(--rose); }
+.au-event { padding: 9px 0; border-top: 1px solid var(--border); font-size: 13px; }
+.au-event time { color: #aaa6b7; font-variant-numeric: tabular-nums; }
+.au-event b { color: var(--green); }
+.au-event b:is([data-level=warn],[data-level=warning]) { color: var(--amber); }
+.au-event b[data-level=error] { color: var(--red); }
+.au-event p { margin-top: 4px; white-space: pre-wrap; }
+.au-events summary { cursor: pointer; color: var(--violet); }
+.au-events [role=region] { overflow: auto; max-height: 30vh; margin-top: 10px; }
+.au-editor fieldset { margin: 0; padding: 0; border: 0; grid-template-columns: minmax(0, 1fr); }
+.au-editor button:not(.button), .au-editor input:not([type=checkbox]), .au-editor select { border: 1px solid var(--border-strong); border-radius: 7px; padding: 6px 10px; min-width: 0; max-width: 100%; background: #101016; color: var(--text); font: inherit; }
+.au-editor button:not(.button) { display: inline-flex; align-items: center; justify-content: center; gap: 5px; cursor: pointer; background: #ffffff06; color: var(--text-soft); min-height: 32px; }
+.au-editor button:is(:enabled:hover,[aria-pressed=true]) { background: #a394ff20; border-color: #a394ff77; color: #cec5ff; }
+.au-editor :disabled:not(fieldset) { cursor: not-allowed; opacity: .54; }
+.au-editor :focus-visible, .au-control button:focus-visible { outline: 2px solid var(--violet); outline-offset: 2px; }
+.au-editor button svg { width: 15px; height: 15px; }
+.au-tabs { border-bottom: 1px solid var(--border); margin-bottom: 12px; padding-bottom: 12px; }
+.au-tabs button { flex: 0 1 90px; }
+.au-tabs small, .au-save small { margin-left: auto; }
+.au-library { padding: 12px; border: 1px solid var(--border); border-radius: 9px; background: var(--panel-soft); }
+.au-library :is(input,select), .au-head input { flex: 1 1 115px; width: 115px; }
+.au-fields { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,105px),1fr)); gap: 10px; margin: 10px 0 2px; }
+.au-fields label { display: grid; min-width: 0; gap: 6px; }
+.au-editor label { color: #b3afc0; font-size: 13px; }
+.au-options label { display: inline-flex; align-items: center; gap: 6px; }
+.au-options input { width: 85px; accent-color: var(--violet); }
+.au-options input[type=checkbox] { width: 16px; height: 16px; }
+.au-group, .au-step { background: #ffffff04; border: 1px solid var(--border-strong); border-radius: 10px; padding: 12px; }
+.au-group { border-left: 2px solid #a394ff88; }
+.au-group .au-options, .au-step { margin-top: 10px; }
+.au-grip[draggable=true] { cursor: grab; color: var(--muted); }
+.au-head small { max-width: 100%; }
+.au-tools { margin-left: auto; gap: 4px; }
+.au-tools button:not(.button) { padding: 5px; min-width: 30px; }
+.au-tools button:last-child:hover:enabled { color: var(--red); }
+@media (max-width: 1020px) {
+  .au-layout { display: flex; flex-direction: column; align-items: stretch; }
+  .au-layout aside { position: static; grid-template-columns: repeat(auto-fit,minmax(min(100%,290px),1fr)); align-items: start; }
+}
+@media (max-height: 680px) { .au-layout aside { position: static; } }

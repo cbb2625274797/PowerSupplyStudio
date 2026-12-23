@@ -1,0 +1,63 @@
+import { useState } from 'react';
+import { Cable, ExternalLink, FlaskConical } from 'lucide-react';
+import type { DesktopTool } from '@shared/pss';
+import type { PageContext } from '../pageTypes';
+import '../styles/session-tools.css';
+
+type Props = { context: PageContext };
+
+export function ToolButton({ context, tool, children }: Props & { tool: DesktopTool; children: string }) {
+  const available = context.hostAvailable && context.snapshot.state?.desktopTools && !context.isPreview;
+  return <button type="button" className="button button-secondary button-small" disabled={!available}
+    title={available ? '在当前宿主打开独立工具窗口' : '需要支持桌面工具的宿主'}
+    onClick={() => void window.pss.openDesktopTool(tool).catch(() => context.notify('工具窗口无法打开，请检查宿主版本与连接。'))}>
+    {children}<ExternalLink size={14} />
+  </button>;
+}
+
+function SimulationLimits({ context }: Props) {
+  const state = context.snapshot.state!;
+  const session = state.sessionId;
+  const limits = state.protections;
+  const [draft, setDraft] = useState<string[] | null>(null);
+  const values = draft ?? [limits?.ovpV, limits?.ocpA, limits?.oppW].map(x => x == null ? '' : String(x));
+  const busy = !session || !state.canControl || state.isAutomationRunning || state.isBusy || context.busyAction !== null || context.isPreview;
+  const fault = !!state.fault?.active;
+  const valid = values.every(x => Number.isFinite(Number(x)) && Number(x) > 0);
+  return <div className="sim-controls">
+    {['过压 V', '过流 A', '过功率 W'].map((name, i) => <label key={name}>{name}
+      <input type="number" min="0" step="any" disabled={busy || fault} value={values[i]} onChange={event => {
+        const next = [...values]; next[i] = event.target.value; setDraft(next);
+      }} />
+    </label>)}
+    <button className="button button-primary" disabled={busy || fault || !draft || !valid} onClick={() => {
+      if (!session || !valid || busy || fault) return;
+      context.runAction('更新仿真限值', async () => {
+        const [ovp, ocp, opp] = values.map(Number);
+        const result = await window.pss.setSimulationLimits(session, ovp, ocp, opp);
+        if (result.ok) setDraft(null);
+        return result;
+      });
+    }}>应用仿真限值</button>
+    {fault && <button className="button button-secondary" disabled={busy} onClick={() => session && context.runAction('复位仿真故障', () => window.pss.clearSimulationFault(session))}>复位仿真故障</button>}
+  </div>;
+}
+
+export function SessionTools({ context }: Props) {
+  const state = context.snapshot.state;
+  const simulated = state?.sourceKind === 'simulation' && !state.isReplaying;
+  const canStart = context.hostAvailable && !context.isPreview && !context.busyAction && state?.sourceKind === 'none'
+    && state.connection.mode === 'disconnected' && !state.isScanning && !state.recording && !state.isBusy && !state.isReplaying && state.desktopTools;
+  return <section className="panel session-tools">
+    <div className="session-tool-row"><FlaskConical size={18} /><div><h2>宿主仿真</h2>
+      <p>{simulated ? '仿真运行中 · 可在仪表盘操作输出，并联动自动化、触发和录制。' : canStart ? '使用软件负载模型，不连接电源。' : '请先结束回放、停止扫描并断开设备。'}</p></div>
+      {simulated ? <ToolButton context={context} tool="simulation">负载设置与结束仿真</ToolButton>
+        : <button className="button button-secondary button-small" disabled={!canStart} onClick={() => context.runAction('启动宿主仿真', () => window.pss.startSimulation())}>启动仿真</button>}
+    </div>
+    {simulated && <SimulationLimits context={context} />}
+    <div className="session-tool-row"><Cable size={18} /><div><h2>高级协议调试</h2>
+      <p>查看设备详情、GATT 服务、特征值和收发帧，独立控制采集。手动写入会影响设备。</p></div>
+      <ToolButton context={context} tool="device">打开协议工具</ToolButton>
+    </div>
+  </section>;
+}

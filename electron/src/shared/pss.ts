@@ -17,6 +17,7 @@ export interface Telemetry {
   energyWh?: number | null;
   capacityAh?: number | null;
   outputOn?: boolean | null;
+  mode?: string | null;
 }
 
 export interface TelemetrySample extends Telemetry {
@@ -38,6 +39,7 @@ export interface ProtectionState {
   ovpV: number | null;
   ocpA: number | null;
   otpC: number | null;
+  oppW?: number | null;
 }
 
 export interface FaultState {
@@ -54,6 +56,8 @@ export interface AppState {
   setpoint: OutputSetpoint | null;
   protections: ProtectionState | null;
   recording: boolean | null;
+  recordingFileName?: string | null;
+  replayFileName?: string | null;
   capturedAt: number | null;
   sessionId: string | null;
   sourceKind: 'none' | 'hardware' | 'simulation' | 'replay';
@@ -66,6 +70,10 @@ export interface AppState {
   isReplaying: boolean;
   automationStatus: string | null;
   automationProgress: number | null;
+  transport?: string | null;
+  maskedSerial?: string | null;
+  sampleRateHz?: number | null;
+  desktopTools?: boolean;
 }
 
 export interface Preset {
@@ -178,6 +186,18 @@ export interface TriggerCapture {
   isComplete: boolean;
   sampleCount: number;
   csvFileName: string | null;
+  triggerIndex: number;
+  preTriggerComplete: boolean;
+  postTriggerComplete: boolean;
+  incompleteReason: string | null;
+  configuration: TriggerConfig | null;
+}
+
+export interface TriggerSamples {
+  captureId: string;
+  nextCursor: number;
+  total: number;
+  samples: TelemetrySample[];
 }
 
 export interface Device {
@@ -200,17 +220,23 @@ export interface LogEntry {
   message: string;
 }
 
+export type DesktopTool = 'device' | 'simulation' | 'log';
+export type ProgramKind = keyof AutomationPrograms;
 export type HostAction =
+  | { type: 'save-local-preset'; preset: Preset }
+  | { type: 'save-trigger-capture'; captureId: string }
+  | { type: 'simulation-limits'; expectedSessionId: string; ovp: number; ocp: number; opp: number }
+  | { type: 'clear-simulation-fault'; expectedSessionId: string }
   | { type: 'set-output'; enabled: boolean }
-  | { type: 'emergency-stop' }
-  | { type: 'set-setpoint'; setpoint: OutputSetpoint }
+  | { type: 'emergency-stop'; expectedSessionId: string }
+  | { type: 'set-setpoint'; setpoint: OutputSetpoint; expectedSessionId: string; baseline: OutputSetpoint }
   | { type: 'set-recording'; enabled: boolean }
   | { type: 'apply-preset'; presetId: number }
   | { type: 'save-settings' }
   | { type: 'update-refresh'; meterIndex: number; waveIndex: number }
   | { type: 'save-automation'; program: 'sequence' | 'sweep' | 'timer'; programs: AutomationPrograms }
-  | { type: 'run-automation'; program: 'sequence' | 'sweep' | 'timer' }
-  | { type: 'stop-automation' }
+  | { type: 'run-automation'; program: ProgramKind; expectedSessionId: string; expectedProgram: AutomationPrograms[ProgramKind] }
+  | { type: 'stop-automation'; expectedSessionId: string }
   | { type: 'save-trigger-config'; config: TriggerConfig }
   | { type: 'arm-trigger'; enabled: boolean }
   | { type: 'scan-devices' }
@@ -224,6 +250,8 @@ export interface ActionResult {
   ok: boolean;
   message: string;
   commandSent: boolean;
+  confirmedPreset?: Preset;
+  confirmedSetpoint?: { sessionId: string; setpoint: OutputSetpoint };
 }
 
 export interface SampleQuery {
@@ -231,7 +259,52 @@ export interface SampleQuery {
   since?: number;
 }
 
-export interface PssApi {
+export type AgentCopyStatus = 'copied' | 'offline' | 'bundle-error' | 'discovery-error' | 'clipboard-error';
+
+export interface Dp200Settings {
+  overpowerDeciwatts: number;
+  overheatCelsius: number;
+  reverseProtectionEnabled: boolean;
+  backlightLevel: number;
+  screenOffLevel: number;
+  volumeLevel: number;
+  autoOutputEnabled: boolean;
+  panelLocked: boolean;
+}
+
+export interface Dp200Group {
+  index: number;
+  setMillivolts: number;
+  setMilliamps: number;
+  ovpMillivolts: number;
+  ocpMilliamps: number;
+}
+
+export interface Dp200SettingsSnapshot {
+  sessionId: string;
+  revision: string;
+  settings: Dp200Settings;
+}
+
+export interface Dp200PresetsSnapshot {
+  sessionId: string;
+  revision: string;
+  activeIndex: number | null;
+  groups: Dp200Group[];
+}
+
+export interface Dp200Api {
+  readDp200Settings(sessionId: string): Promise<Dp200SettingsSnapshot>;
+  readDp200Presets(sessionId: string): Promise<Dp200PresetsSnapshot>;
+  saveDp200Settings(sessionId: string, revision: string, patch: Partial<Dp200Settings>): Promise<Dp200SettingsSnapshot>;
+  saveDp200Preset(sessionId: string, revision: string, index: number, patch: Partial<Omit<Dp200Group, 'index'>>): Promise<Dp200PresetsSnapshot>;
+}
+
+export type Dp200Reply<T> = { ok: true; snapshot: T } | { ok: false; message: string };
+
+export interface PssApi extends Dp200Api {
+  copyAgentPrompt(): Promise<AgentCopyStatus>;
+  copyApiToken(): Promise<AgentCopyStatus>;
   getState(): Promise<AppState>;
   getLatest(): Promise<Telemetry | null>;
   getSamples(query?: SampleQuery): Promise<TelemetryBatch>;
@@ -245,15 +318,21 @@ export interface PssApi {
   getTriggerCaptures(): Promise<TriggerCapture[]>;
   restartHost(): Promise<void>;
   setOutput(enabled: boolean): Promise<ActionResult>;
-  emergencyStop(): Promise<ActionResult>;
-  setSetpoint(setpoint: OutputSetpoint): Promise<ActionResult>;
+  emergencyStop(expectedSessionId: string): Promise<ActionResult>;
+  saveLocalPreset(preset: Preset): Promise<ActionResult>;
+  getTriggerSamples(captureId: string, cursor: number, limit: number): Promise<TriggerSamples>;
+  saveTriggerCapture(captureId: string): Promise<ActionResult>;
+  openDesktopTool(tool: DesktopTool): Promise<void>;
+  setSimulationLimits(expectedSessionId: string, ovp: number, ocp: number, opp: number): Promise<ActionResult>;
+  clearSimulationFault(expectedSessionId: string): Promise<ActionResult>;
+  setSetpoint(setpoint: OutputSetpoint, expectedSessionId: string, baseline: OutputSetpoint): Promise<ActionResult>;
   setRecording(enabled: boolean): Promise<ActionResult>;
   applyPreset(presetId: number): Promise<ActionResult>;
   saveSettings(): Promise<ActionResult>;
   updateRefresh(meterIndex: number, waveIndex: number): Promise<ActionResult>;
   saveAutomation(program: 'sequence' | 'sweep' | 'timer', programs: AutomationPrograms): Promise<ActionResult>;
-  runAutomation(program: 'sequence' | 'sweep' | 'timer'): Promise<ActionResult>;
-  stopAutomation(): Promise<ActionResult>;
+  runAutomation(program: ProgramKind, expectedSessionId: string, expectedProgram: AutomationPrograms[ProgramKind]): Promise<ActionResult>;
+  stopAutomation(expectedSessionId: string): Promise<ActionResult>;
   saveTriggerConfig(config: TriggerConfig): Promise<ActionResult>;
   armTrigger(enabled: boolean): Promise<ActionResult>;
   scanDevices(): Promise<ActionResult>;
@@ -269,6 +348,10 @@ export const IPC_CHANNELS = {
   getLatest: 'pss:get-latest',
   getSamples: 'pss:get-samples',
   getSettings: 'pss:get-settings',
+  readDp200Settings: 'pss:read-dp200-settings',
+  readDp200Presets: 'pss:read-dp200-presets',
+  saveDp200Settings: 'pss:save-dp200-settings',
+  saveDp200Preset: 'pss:save-dp200-preset',
   getAutomation: 'pss:get-automation',
   getDevices: 'pss:get-devices',
   getReplayFiles: 'pss:get-replay-files',
@@ -276,6 +359,10 @@ export const IPC_CHANNELS = {
   getTriggerConfig: 'pss:get-trigger-config',
   getTriggerStatus: 'pss:get-trigger-status',
   getTriggerCaptures: 'pss:get-trigger-captures',
+  getTriggerSamples: 'pss:get-trigger-samples',
+  openDesktopTool: 'pss:open-desktop-tool',
+  copyAgentPrompt: 'pss:copy-agent-prompt',
+  copyApiToken: 'pss:copy-api-token',
   restartHost: 'pss:restart-host',
   action: 'pss:action',
 } as const;

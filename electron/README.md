@@ -1,19 +1,54 @@
 # Power Supply Studio · Electron
 
-Windows-focused desktop client built with Electron, React, TypeScript and electron-vite. The project is intentionally isolated under `electron/`; it keeps the .NET/WPF host as the owner of BLE and DP200 operations.
+Electron provides the main Windows UI. React and TypeScript implement the six pages, but **not every window is React**. The .NET 9 host runs a WPF dispatcher without a window by default. It owns BLE, DP200 transactions, telemetry and automation, and opens three native WPF tools on demand.
 
 See the [root README](../README.md) for the overall architecture, features, safety model and verification commands.
 
+## Dashboard and device settings
+
+The Dashboard shows voltage, current, power, temperature, accumulated Wh and Ah, output and fault status, CV/CC mode, protection limits and a rolling 60-second trend. It also provides output, standby, recording and emergency-stop controls.
+
+- **Gauge:** Drag the voltage or current grip to preview a change. Hold `Shift` to snap to integers or press `Esc` to cancel. Releasing a changed, valid grip submits once, without a second Apply click. The other value comes from the confirmed setpoint, not an unsaved draft. The power ring is read-only.
+- **Numeric inputs:** Apply submits both fields. Restore discards unapplied edits. A pending or unconfirmed request is not a confirmed device setting.
+- **Local presets:** The ten editable shortcuts are independent of DP200 M0–M9. Saving updates local settings; applying an enabled shortcut changes voltage and current without toggling output.
+- **Protection limits:** Click a value on the Dashboard to edit one limit at a time. Enter or Save submits the selected field; Esc or Cancel restores the snapshot. Turning output off never submits an existing draft. OVP accepts writes up to 30 V even when the device reports 30.500 V; editing OCP preserves that reading.
+- **Device → 设备设置:** The React panel reads DP200 settings and preset groups once live data is available. Rereading replaces drafts. The Dashboard uses the active group's OVP/OCP and system OPP/OTP; an unknown group does not mean protection is off.
+
+Brightness, screen timeout and key volume can be saved with output on. System protection, preset changes, startup auto-output and panel lock require output off. Faults make settings read-only. Only known inactive groups allow voltage/current edits. Browsing or saving a group does not activate it. Save startup auto-output and panel lock separately; auto-output can energize the load at the next power-up.
+
+## Automation and sequence files
+
+- Edit a sequence, voltage/current sweep or timer. Sequence groups repeat before advancing; the outer loop repeats the group list. Fold, duplicate, delete or reorder groups and steps. Drag a step onto another group header to append it. Blank voltage/current fields retain their values; output can hold, turn on or turn off. A timer does not turn output on.
+- **Local storage:** `renderer/src/automation/library.ts` keeps a recovery copy per program type and up to 32 named sequences in `localStorage`. Save under a new name, overwrite, load or delete a library entry. Deleting an entry keeps the current draft. Restoring a program does not send or run it.
+- **JSON files:** Only sequences support import/export. Import accepts UTF-8 JSON up to 8 MiB, either PascalCase `Version: 2` with `Groups` or unversioned `Steps` converted to one group. It validates the file and replaces the editor draft only. Export downloads the current grouped, version 2 sequence as `sequence.json`. File handling stays in the renderer, not the HTTP API.
+- **Host and run:** Save to host updates the in-memory program; load the host snapshot to bring it back into the editor. The host request limit is 64 KiB, independent of the import limit. Run requires a matching host snapshot and a controllable, fault-free live session with telemetry. Editing locks while running; the page shows progress, readings and events. Normal completion attempts to restore the starting setpoints and output state. Manual stop or failure attempts shutdown instead. Emergency shutdown is a separate action.
+
+## Trigger, simulation and logs
+
+Trigger observes live hardware or host simulation, never replay, and does not control output. Combine 1–8 conditions with All or Any, configure pre/post windows (0–300 s / 0–120 s), single or continuous capture and auto-save. Save before arming; disarm to edit. Select a complete or partial capture to inspect missing data, hover over voltage/current/power traces relative to trigger time zero, or save CSV to `captures/`. Continuous recordings and replay use `recordings/` instead.
+
+Dashboard preview synthesizes data locally, even without a host. It does not run host automation or write recordings. For a live software session, stop scanning and replay, disconnect hardware, then choose **设备 → 启动仿真**. Host simulation supports output control, automation, triggers and recording. The Device page also sets simulated OVP/OCP/OPP and clears simulated faults. Preview does not disable host startup scanning; use `--no-hardware` to block BLE.
+
+### Three native tools
+
+| Electron entry point | On-demand WPF window |
+| --- | --- |
+| 设备 → 打开协议工具 | Advanced protocol (`device`): device details, GATT services and characteristics, traffic and independent acquisition controls. Manual writes can affect hardware. Hardware access is unavailable with `--no-hardware`. |
+| 设备 → 负载设置与结束仿真 | Simulation load (`simulation`): apply constant-resistance, pulse or staircase loads to the active simulation, or end it. Changing load leaves output and setpoints unchanged. |
+| 系统 → 完整日志与清空 | Runtime log (`log`): view the latest 1,000 entries, newest last, or clear the log. The React System page separately filters the latest 200 redacted events by message and level. |
+
+`window.pss.openDesktopTool` passes an allow-listed tool ID to `main.ts`. Main writes a fixed command to child stdin. `../ElectronToolPipe.cs` dispatches it to `../DesktopToolWindows.cs`, which opens or activates the window in the existing host session. These are not HTTP routes or a second WPF main application.
+
 ## Development and packaging
 
-Run these commands from this directory after dependencies have been installed:
+Run these commands from this directory. Publishing the host and packaging require Windows x64 Python 3.11+ and `python -I -m pip install PyInstaller==6.19.0` on the build machine. Neither the desktop app nor the packaged Agent client requires a system Python installation.
 
 ```powershell
 npm ci
 npm run dev
 npm run typecheck
+npm test
 npm run build
-dotnet publish ..\PowerSupplyStudio.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=false -p:IncludeNativeLibrariesForSelfExtract=false -o ..\bin\Release\publish
 npm run package:win:dir
 npm run package:win
 ```
@@ -21,28 +56,37 @@ npm run package:win
 `npm run dev` starts the local Vite renderer and Electron main process. Without a backend the UI starts offline and can still use the Dashboard's local preview mode. To exercise the real .NET host during development, publish it first and point `PSS_BACKEND_EXE` at the executable:
 
 ```powershell
-dotnet publish ..\PowerSupplyStudio.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=false -p:IncludeNativeLibrariesForSelfExtract=false -o ..\bin\Release\publish
+npm run publish:host
 $env:PSS_BACKEND_EXE = (Resolve-Path ..\bin\Release\publish\PowerSupplyStudio.exe)
 npm run dev
 ```
 
-`npm run build` writes Electron outputs to `out/`; `npm run package:win:dir` creates an unpacked Windows directory under `release/win-unpacked/`; `npm run package:win` produces an NSIS installer under `release/`. Publish the backend before either package command: the self-contained `win-x64` output is copied into `resources/backend`, so the target computer does not need the .NET runtime installed. Keep the publish directory out of source control; never commit a runtime bootstrap token.
+`npm run build` writes Electron outputs to `out/`; `npm run package:win:dir` creates an unpacked Windows directory under `release/win-unpacked/`; `npm run package:win` produces an NSIS installer under `release/`. Both package commands publish the backend and check the installed skill files against the repository and API contract: the self-contained `win-x64` output is copied into `resources/backend`, so the target computer does not need the .NET runtime installed. Keep the publish directory out of source control; never commit a runtime bootstrap token.
+
+## Agent access
+
+In **系统 → Agent 接入**, copy the credential-free prompt for a trusted local Agent. It points to the running installation and pins its instance ID. Read `SKILL.md` and `references/guide.md` in `resources/backend/skills/dp200-studio`; optional user-level installation copies only `SKILL.md`. Never overwrite another skill or download a client. From this directory, `& .\bin\dp200.exe inspect` checks the contract and state without changing anything. With multiple hosts, use `--instance <id> inspect` from the intended window. `--base-url` is an alternative filter, not a way around discovery. Authenticate separately via a trusted secret manager or hidden input in a local terminal. Never paste credentials into chat. Get fresh instructions and credentials after any host restart. Offline and renderer-local preview modes disable both buttons.
+
+The host atomically registers a non-secret record in `%LOCALAPPDATA%\PowerSupplyStudio\runtime\<instanceId>.json` and removes its own record on exit. The client checks the process creation time, installation path, loopback listener and established server-side socket owner before sending headers. `ElectronHostCheck --packaged` isolates the registry via `PSS_OFFLINE_RUNTIME_DIR` on the no-hardware test host and client. `npm run publish:host` builds the standalone client; plain `dotnet publish` alone only includes the guides.
 
 ## Host bridge and safety
 
 - `window.pss` is a typed, allow-listed IPC surface declared in `src/shared/pss.ts` and exposed by `preload.ts`. Renderer code receives neither Node APIs nor endpoint/token values.
 - In development, the default start is disconnected and does not spawn a backend. Missing telemetry, settings, logs, trigger data and workflows remain empty or `--`; action IPC replies explicitly that no device command was sent. Packaged builds automatically start their bundled backend host.
-- The Dashboard's **Start preview** switch creates clearly labelled renderer-local simulated data. Preview controls only change local presentation state and never call the device bridge.
-- An opt-in `--electron-host` argument asks the main process to launch the WPF executable. Packaged builds request the bundled host automatically; development can set `PSS_BACKEND_EXE` or pass `--electron-host`. The executable is resolved from `PSS_BACKEND_EXE`, or from packaged `resources/backend/PowerSupplyStudio.exe`. The child is started with `--electron-host`, piped stdio and `windowsHide: true`. `--no-hardware` is passed through when explicitly supplied to Electron; the backend also rejects BLE scan/connect/disconnect requests with `hardware_disabled` while this mode is active.
-- Main parses only the `PSS_ELECTRON_BOOTSTRAP ` stdout line (`{ endpoint, token }`). The token stays in main-process memory and is never logged or exposed to the renderer. The main process then uses a strict loopback HTTP adapter with a fresh `Idempotency-Key` for every mutation and requires `outcome: confirmed`; it never retries an uncertain write. On shutdown, main writes a newline to child stdin and closes it, then waits for host cleanup (with a bounded fallback). If the host exits unexpectedly, main restarts it automatically with bounded backoff and the renderer resumes polling and reloads full state; `window.pss.restartHost()` (also triggered by refresh while offline) requests an immediate restart. The Electron-host WPF window hides itself right after `Loaded` and stays out of the taskbar and Alt-Tab.
+- In development `PSS_BACKEND_EXE` selects the backend. Packaged builds only launch `resources/backend/PowerSupplyStudio.exe`. The child is started with `--electron-host`, piped stdio and `windowsHide: true`. `--no-hardware` is passed through when explicitly supplied to Electron; the backend also rejects BLE scan/connect/disconnect requests with `hardware_disabled` while this mode is active.
+- Main parses only the `PSS_ELECTRON_BOOTSTRAP ` stdout line (`{ endpoint, token, desktopTools, instanceId }`). Only a separate user click on **复制本机 API 令牌** copies the token from main-process memory to the clipboard. It is never sent back through IPC, logged, or embedded in the prompt. The main process then uses a strict loopback HTTP adapter with a fresh `Idempotency-Key` for every mutation and requires `outcome: confirmed`; it never retries an uncertain write. On shutdown, main writes a newline to child stdin and closes it, then waits for host cleanup (with a bounded fallback). If the host exits unexpectedly, main restarts it automatically with bounded backoff and the renderer resumes polling and reloads full state; `window.pss.restartHost()` (also triggered by refresh while offline) requests an immediate restart.
 - Packaged renderer content loads through the local `pss://app/` protocol with a restrictive CSP (no inline scripts or external connections). Development serves Vite only on loopback and adds a development-only inline React HMR preamble plus the local WebSocket origin; production does not relax those CSP directives. `contextIsolation`, `sandbox`, `webSecurity` are enabled; `nodeIntegration` and remote windows are disabled.
 
 ## Main files
 
-- `main.ts` — secure BrowserWindow, local protocol, allow-listed IPC and opt-in host lifecycle.
+- `main.ts` — secure BrowserWindow, local protocol, allow-listed IPC host lifecycle and native tool dispatch.
 - `preload.ts` — typed `window.pss` API with no raw IPC exposure.
 - `src/shared/pss.ts` — shared data contracts, action union and IPC channels.
 - `renderer/src/App.tsx` — six-page application shell, polling, host state, local preview, ambient cursor glow and sliding navigation indicator.
 - `renderer/src/styles/global.css` — liquid-glass surfaces, animated aurora backdrop, spring/nonlinear easing tokens, staggered page/card entrances, button sheen, status/recording pulses, toast motion and reduced-motion fallbacks.
-- `renderer/src/pages/` — high-fidelity Dashboard and Scope / Trigger / Automation / Device / System layouts.
-- `renderer/src/components/ScopeWorkbench.tsx` / `ScopeChart.tsx` — interactive six-channel oscilloscope: time-base wheel zoom anchored at the pointer, drag-to-pan with automatic pause, vertical Y-axis zoom / pan / auto-range (Shift + wheel, Shift + drag, Shift + double-click, plus chart-toolbar buttons), adaptive incremental 50 ms bucket cache when the view is dense and each bucket fits within one visible time column (including typical 1 min+ windows), stacked/overlay layout animation, per-lane upper-left min/max/average/RMS readouts, 12 time bases from 500 ms to 1 h, draggable X1/X2/Y1/Y2 cursors with delta read-outs, hover tooltip, per-channel statistics, grid toggle, keyboard shortcuts and CSV replay/recording controls.
+- `renderer/src/pages/` — Dashboard, Scope, Trigger, Automation, Device and System pages.
+- `renderer/src/components/TelemetryCanvas.tsx` and `renderer/src/pages/Dashboard.tsx` — gauge gestures, draft handling and setpoint submission.
+- `renderer/src/useDp200Config.ts`, `renderer/src/components/Dp200Panel.tsx` and `renderer/src/components/SessionTools.tsx` — device snapshots, grouped saves, simulation and tool entry points.
+- `renderer/src/automation/` — sequence editor, program validation, local library and JSON conversion.
+- `renderer/src/pages/TriggerPage.tsx`, `triggerRules.ts` and `triggerTrace.ts` — rule editing, capture archive and trace inspection.
+- `renderer/src/components/ScopeWorkbench.tsx` / `ScopeChart.tsx` — interactive six-channel oscilloscope: time-base wheel zoom anchored at the pointer, drag-to-pan with automatic pause, vertical Y-axis zoom / pan / auto-range (Shift + wheel, Shift + drag, Shift + double-click, plus chart-toolbar buttons), adaptive incremental 50 ms bucket cache when the view is dense and each bucket fits within one visible time column (including typical 1 min+ windows), stacked/overlay layout animation, per-lane upper-left selected-statistic readouts (min/max/average/RMS/peak-to-peak plus optional population standard deviation / AC RMS, absolute peak, coefficient of variation, crest factor and window delta), 12 time bases from 500 ms to 1 h, draggable X1/X2/Y1/Y2 cursors with delta read-outs, hover tooltip, per-channel statistics, grid toggle, keyboard shortcuts and CSV replay/recording controls.

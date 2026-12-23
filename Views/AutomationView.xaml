@@ -421,9 +421,8 @@
                                          ToolTip="完整组列表的总执行次数，1–10000；未勾选组间循环时执行一次"
                                          Text="{Binding Automation.Sequence.LoopCount, Mode=TwoWay, UpdateSourceTrigger=LostFocus, NotifyOnValidationError=True, ValidatesOnExceptions=True}" />
                                 <TextBlock Text="次" Style="{StaticResource Text.Muted}" VerticalAlignment="Center" Margin="0,0,16,0" />
-                                <CheckBox Style="{StaticResource CheckBox}" Content="结束关输出"
-                                          IsEnabled="{Binding DataContext.Automation.IsRunning, RelativeSource={RelativeSource AncestorType=vmView:AutomationView}, Converter={StaticResource Not}, FallbackValue=False}"
-                                          IsChecked="{Binding Automation.Sequence.OutputOffAtEnd, Mode=TwoWay}" />
+                                <TextBlock Style="{StaticResource Text.Muted}" Text="自然完成恢复运行前状态" TextWrapping="Wrap"
+                                           ToolTip="恢复启动时的电压、电流及输出开关；手动停止或异常时仅安全关闭，不恢复输出。" />
                             </WrapPanel>
                         </DockPanel>
                     </StackPanel>
@@ -514,8 +513,8 @@
                                              Text="{Binding Automation.Sweep.DwellSeconds, Mode=TwoWay, UpdateSourceTrigger=LostFocus, NotifyOnValidationError=True, ValidatesOnExceptions=True}" />
                                 </StackPanel>
                                 <StackPanel Grid.Column="2" VerticalAlignment="Bottom">
-                                    <CheckBox Style="{StaticResource CheckBox}" IsEnabled="{Binding DataContext.Automation.IsRunning, RelativeSource={RelativeSource AncestorType=vmView:AutomationView}, Converter={StaticResource Not}, FallbackValue=False}" Content="结束关输出"
-                                              IsChecked="{Binding Automation.Sweep.OutputOffAtEnd, Mode=TwoWay}" />
+                                    <TextBlock Style="{StaticResource Text.Muted}" Text="自然完成恢复运行前状态" TextWrapping="Wrap"
+                                               ToolTip="恢复启动时的电压、电流及输出开关；手动停止或异常时仅安全关闭，不恢复输出。" />
                                 </StackPanel>
                             </Grid>
 
@@ -530,11 +529,11 @@
 
                         <TextBlock Text="定时输出" Style="{StaticResource Text.Section}" />
                         <StackPanel Margin="0,8,0,0">
-                            <TextBlock Text="总时长 s · 保持当前输出，计时结束按选项关断" TextWrapping="Wrap" Style="{StaticResource Text.Eyebrow}" />
+                            <TextBlock Text="总时长 s · 保持当前输出，自然完成后恢复运行前状态" TextWrapping="Wrap" Style="{StaticResource Text.Eyebrow}" />
                             <TextBox Style="{StaticResource ProgramField}" Margin="0,4,0,0"
                                      Text="{Binding Automation.Timer.TotalSeconds, Mode=TwoWay, UpdateSourceTrigger=LostFocus, NotifyOnValidationError=True, ValidatesOnExceptions=True}" />
-                            <CheckBox Style="{StaticResource CheckBox}" IsEnabled="{Binding DataContext.Automation.IsRunning, RelativeSource={RelativeSource AncestorType=vmView:AutomationView}, Converter={StaticResource Not}, FallbackValue=False}" Margin="0,10,0,0" Content="结束关输出"
-                                      IsChecked="{Binding Automation.Timer.OutputOffAtEnd, Mode=TwoWay}" />
+                            <TextBlock Style="{StaticResource Text.Muted}" Margin="0,10,0,0" Text="自然完成恢复运行前状态" TextWrapping="Wrap"
+                                       ToolTip="恢复启动时的电压、电流及输出开关；手动停止或异常时仅安全关闭，不恢复输出。" />
                             <ContentControl IsEnabled="{Binding InputsValid, RelativeSource={RelativeSource AncestorType=vmView:AutomationView}}" HorizontalContentAlignment="Stretch" Margin="0,12,0,0">
                                 <Button Style="{StaticResource Button.Primary}" Content="运行定时"
                                     Command="{Binding Automation.RunTimerCommand}"

@@ -670,16 +670,38 @@ internal static partial class Program
                     Pass("DP200 same-connection restart: queued save discarded, stale session/revisions refused, drafts cleared, auto-read once");
                 }
 
-                // The synthetic session has no measurement worker. Supply fresh readings
-                // for the whole timer, including the interval after the last settings edit.
+                // This fixture has no measurement worker. Service the final restore through
+                // the real edit path; an unchanged startup state must be a read-only no-op.
                 async Task SampleUntilFinished()
                 {
                     using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+                    int restoreReads = 0;
                     while (vm.Automation.IsRunning)
                     {
-                        await Publish(Reading());
-                        await Task.Delay(200, deadline.Token);
+                        if (Field(ble, "_edit").GetValue(ble) is Dp200Edit edit)
+                        {
+                            try
+                            {
+                                Check(edit.AllowCombined && vm.Automation.StatusText == "正在恢复启动状态",
+                                    "only the final timer restore may request an output edit");
+                                var current = await edit.ApplyAsync(
+                                    _ => throw new InvalidDataException("Unchanged timer state must not send a device command"),
+                                    () => { restoreReads++; return Task.FromResult(Reading()); }, lifetime.Token);
+                                await Publish(current);
+                                Put(ble, "_edit", null);
+                                edit.Completion.TrySetResult(current);
+                            }
+                            catch (Exception failure)
+                            {
+                                Put(ble, "_edit", null);
+                                edit.Completion.TrySetException(failure);
+                                throw;
+                            }
+                        }
+                        else await Publish(Reading());
+                        await Task.Delay(100, deadline.Token);
                     }
+                    Check(restoreReads == 1, "timer restore confirms the unchanged state with one fresh read");
                 }
 
                 await Publish(Reading());

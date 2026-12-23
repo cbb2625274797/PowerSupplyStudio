@@ -8,6 +8,6 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="../../PowerSupplyStudio.csproj" />
+    <ProjectReference Include="../../PowerSupplyStudio.csproj" AdditionalProperties="Configuration=PanelCheck" />
   </ItemGroup>
 </Project>

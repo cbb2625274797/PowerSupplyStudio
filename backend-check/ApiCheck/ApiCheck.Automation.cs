@@ -339,6 +339,7 @@ internal static partial class Program
         var writes = new List<(bool Output, int Millivolts, int Milliamps)>();
         byte? nextAck = null;
         bool mismatchNext = false, timeoutNext = false;
+        int rejectWriteAtCount = -1;
 
         async Task Publish(Dp200Reply reply)
         {
@@ -366,6 +367,11 @@ internal static partial class Program
             int ma = frame[9] | frame[10] << 8;
             writes.Add((output, mv, ma));
             if (timeoutNext) { timeoutNext = false; throw new TimeoutException("synthetic ACK timeout"); }
+            if (writes.Count == rejectWriteAtCount)
+            {
+                rejectWriteAtCount = -1;
+                return Task.FromResult(new Dp200Reply(3, null, [], false) { AckStatus = 1 });
+            }
 
             byte ack = nextAck ?? 0;
             nextAck = null;
@@ -633,8 +639,8 @@ internal static partial class Program
                 (true, 5500, 300), (true, 6000, 300), (true, 5500, 300),
                 (true, 6000, 300), (true, 7000, 300)
             };
-            var expectedSequence = groupPass.Concat(groupPass).ToArray();
-            Check(sequence.StepCount == 3 && writes.Count - sequenceStart == 10
+            var expectedSequence = groupPass.Concat(groupPass).Append((false, 5000, 200)).ToArray();
+            Check(sequence.StepCount == 3 && writes.Count - sequenceStart == 11
                 && writes.Skip(sequenceStart).SequenceEqual(expectedSequence),
                 "group repeats stay inside each group and outer loop repeats the ordered group list; got " +
                 string.Join(",", writes.Skip(sequenceStart).Select(write => $"{write.Output}/{write.Millivolts}/{write.Milliamps}")) +
@@ -654,9 +660,9 @@ internal static partial class Program
             sequence.OutputOffAtEnd = false;
             int inheritedStart = writes.Count;
             await RunAndPump(vm.Automation.RunSequenceCommand, "group-boundary inheritance");
-            Check(writes.Count - inheritedStart == 2
-                && writes.Skip(inheritedStart).SequenceEqual(new[] { (true, 8250, 200), (true, 8250, 400) }),
-                "blank voltage/current and output fields inherit state across group boundaries");
+            Check(writes.Count - inheritedStart == 3
+                && writes.Skip(inheritedStart).SequenceEqual(new[] { (true, 8250, 200), (true, 8250, 400), (false, 5000, 200) }),
+                "blank voltage/current and output fields inherit across groups, then natural completion restores the startup snapshot");
 
             async Task CheckRejectedSequence(string name, Action configure)
             {
@@ -755,27 +761,45 @@ internal static partial class Program
             Check(vm.Automation.StatusText == "已完成" && configFrames.SequenceEqual(new byte[] { 0x20 }),
                 "interleaved read ran once; both sweep steps completed");
             Pass("DP200 interleaving: first output -> dedicated GET -> second output, no collision or retry");
-            Check(writes.Count - sweepStart == 2
-                && writes.Skip(sweepStart).SequenceEqual(new[] { (true, 10000, 300), (true, 11000, 300) })
-                && current.Meter!.Value.OutputOn && current.SetMillivolts == 11000 && current.SetMilliamps == 300,
-                "voltage sweep keeps output enabled and preserves current");
+            Check(writes.Count - sweepStart == 3
+                && writes.Skip(sweepStart).SequenceEqual(new[] { (true, 10000, 300), (true, 11000, 300), (true, 6000, 300) })
+                && current.Meter!.Value.OutputOn && current.SetMillivolts == 6000 && current.SetMilliamps == 300,
+                "voltage sweep restores its confirmed startup output and both setpoints after natural completion");
 
-            // Timer's successful end policy performs one output-off edit.
+            // The legacy end-policy flag no longer overrides the confirmed startup snapshot.
             var timer = vm.ApiAutomationEngine.Timer;
             timer.TotalSeconds = 0.02;
             timer.OutputOffAtEnd = true;
             int timerStart = writes.Count;
             await RunAndPump(vm.Automation.RunTimerCommand, "timer");
-            Check(writes.Count - timerStart == 1 && !current.Meter!.Value.OutputOn
-                && current.SetMillivolts == 11000 && current.SetMilliamps == 300,
-                "timer turns output off without changing setpoints");
+            Check(writes.Count == timerStart && current.Meter!.Value.OutputOn
+                && current.SetMillivolts == 6000 && current.SetMilliamps == 300,
+                "timer natural completion restores the initially-on state even when legacy OutputOffAtEnd is true");
 
+            sweep.Target = SweepTarget.Voltage;
+            sweep.Start = 7;
+            sweep.Stop = 7;
+            sweep.Step = 1;
+            sweep.DwellSeconds = 0;
+            sweep.OutputOffAtEnd = false;
+            int failedRestoreStart = writes.Count;
+            rejectWriteAtCount = failedRestoreStart + 2;
+            await RunAndPump(vm.Automation.RunSweepCommand, "unconfirmed startup restore");
+            Check(writes.Count - failedRestoreStart == 2
+                && writes[failedRestoreStart] == (true, 7000, 300)
+                && writes[failedRestoreStart + 1] == (true, 6000, 300)
+                && current.Meter!.Value.OutputOn && current.SetMillivolts == 7000 && current.SetMilliamps == 300
+                && vm.Automation.StatusText.StartsWith("失败：", StringComparison.Ordinal),
+                "an unconfirmed startup restore is attempted once, not retried, and is not reported as completed");
+
+            await SetReading(6000, 300, true);
             sweep.Target = SweepTarget.Current;
             sweep.Start = 0.25; sweep.Stop = 0.15; sweep.Step = -0.05;
             int currentStart = writes.Count;
             await RunAndPump(vm.Automation.RunSweepCommand, "descending current sweep");
-            Check(writes.Skip(currentStart).SequenceEqual(new[] { (false, 11000, 250), (false, 11000, 200), (false, 11000, 150) }),
-                "current sweep preserves voltage and does not energize output");
+            Check(writes.Skip(currentStart).SequenceEqual(new[]
+                { (true, 6000, 250), (true, 6000, 200), (true, 6000, 150), (true, 6000, 300) }),
+                "current sweep preserves output and voltage, then restores the initial current setpoint");
             sweep.Target = SweepTarget.Voltage;
             var preset = vm.Presets[0];
             preset.Enabled = true; preset.Voltage = 5.125; preset.Current = 0.25;
@@ -783,7 +807,7 @@ internal static partial class Program
             await Eventually(() => PendingEdit() != null, "local preset did not queue");
             await PumpToIdle();
             await Eventually(() => vm.CanRunAutomation && vm.ApplyPresetCommand.CanExecute(preset), "preset did not complete");
-            Check(writes.Last() == (false, 5125, 250), "local preset preserves off");
+            Check(writes.Last() == (true, 5125, 250), "local preset preserves the currently-on output");
 
             // Invalid sweep geometry must fail before any output transaction.
             sweep.Start = 4;

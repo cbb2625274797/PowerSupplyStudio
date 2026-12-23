@@ -26,7 +26,9 @@ public sealed record ApiStateResponse(
     ProtectionLimits? Limits,
     double SampleRateHz,
     string? AutomationStatus,
-    double? AutomationProgress);
+    double? AutomationProgress,
+    string? RecordingFileName,
+    string? ReplayFileName);
 
 public sealed record ApiTelemetryResponse(string SourceKind, TelemetrySample? Sample);
 

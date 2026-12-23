@@ -117,12 +117,18 @@
                                        Text="{Binding ApiControl.Endpoint}" />
                             <TextBlock Margin="0,4,0,0" Style="{StaticResource Text.Eyebrow}" TextWrapping="Wrap"
                                        Text="仅监听本机回环地址。令牌仅在进程内生成，不进入日志或 URL。仅复制给可信本机客户端；API 不提供任意 BLE 原始写入或任意文件路径。" />
+                            <TextBlock Margin="0,10,0,0" Style="{StaticResource Text.Eyebrow}" TextWrapping="Wrap"
+                                       Text="把提示词发给本机 Agent 即可读取随包 Skill。提示词包含本机路径和端口，不含令牌。请勿将令牌粘贴到对话中。" />
+                            <WrapPanel Margin="0,8,0,0">
+                                <Button Margin="0,0,8,4" Style="{StaticResource Button.Ghost}"
+                                        Content="复制 Agent 提示词" Command="{Binding ApiControl.CopyAgentPromptCommand}" />
+                                <Button Margin="0,0,0,4" Style="{StaticResource Button.Ghost}"
+                                        Content="复制本机 API 令牌" Command="{Binding ApiControl.CopyTokenCommand}" />
+                            </WrapPanel>
                             <TextBlock Margin="0,4,0,0" Foreground="{StaticResource Brush.Muted}" TextWrapping="Wrap"
                                        Text="{Binding ApiControl.TokenCopyStatus}" />
                             <TextBlock Margin="0,4,0,0" Foreground="{StaticResource Brush.Fault}" TextWrapping="Wrap"
                                        Text="{Binding ApiControl.Error}" />
-                            <Button Margin="0,8,0,0" HorizontalAlignment="Left" Style="{StaticResource Button.Ghost}"
-                                    Content="复制本机 API 令牌" Command="{Binding ApiControl.CopyTokenCommand}" />
                         </StackPanel>
                     </Border>
 

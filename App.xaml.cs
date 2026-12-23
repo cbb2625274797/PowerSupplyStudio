@@ -14,29 +14,31 @@ public partial class App : Application
         IsElectronHost = e.Args.Contains("--electron-host", StringComparer.Ordinal);
         SkipHardwareStartup = e.Args.Contains("--no-hardware", StringComparer.Ordinal);
 
-        var window = new MainWindow(IsElectronHost)
+        ShutdownMode = ShutdownMode.OnExplicitShutdown;
+        // The product UI is Electron. A direct launch must never open a second UI
+        // or start hardware discovery without the parent process and its pipes.
+        if (!IsElectronHost || !Console.IsInputRedirected || !Console.IsOutputRedirected)
         {
-            ShowInTaskbar = !IsElectronHost,
-            ShowActivated = !IsElectronHost
-        };
-        MainWindow = window;
-
-        if (IsElectronHost)
-        {
-            ShutdownMode = ShutdownMode.OnExplicitShutdown;
-            window.Opacity = 0;
-            window.Left = -32000;
-            window.Top = -32000;
-            window.MinWidth = 0;
-            window.MinHeight = 0;
-            window.Width = 1;
-            window.Height = 1;
-            // Keep the WPF dispatcher alive for the Electron host without leaving any
-            // visible, taskbar or Alt-Tab window behind.
-            window.Loaded += (_, _) => window.Hide();
+            Shutdown(2);
+            return;
         }
 
-        window.Show();
+        _ = RunElectronHostAsync();
+    }
+
+    private async Task RunElectronHostAsync()
+    {
+        var exitCode = 2;
+        try
+        {
+            exitCode = await ElectronHostBootstrap.RunAsync(SkipHardwareStartup);
+        }
+        catch (Exception exception)
+        {
+            ElectronHostBootstrap.PublishFailure(exception.GetType().Name);
+        }
+
+        Shutdown(exitCode);
     }
 }
 

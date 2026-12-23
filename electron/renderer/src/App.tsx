@@ -13,8 +13,11 @@ import {
   Zap,
 } from 'lucide-react';
 import type { AppState, ActionResult, HostBridgeStatus, OutputSetpoint, Telemetry, TelemetryBatch, TelemetrySample } from '@shared/pss';
-import { AutomationPage, DevicePage, ScopePage, SystemPage, TriggerPage } from './pages/InstrumentPages';
+import { DevicePage, ScopePage, SystemPage } from './pages/InstrumentPages';
+import { AutomationPage } from './pages/AutomationPage';
+import { TriggerPage } from './pages/TriggerPage';
 import { Dashboard } from './pages/Dashboard';
+import { useDp200Config } from './useDp200Config';
 import type { HostSnapshot, PageContext, PageId, PreviewState } from './pageTypes';
 import './styles/global.css';
 
@@ -162,16 +165,20 @@ export function App() {
     recording: false,
     setpoint: defaultPreviewSetpoint,
   });
+  const stopping = useRef(false);
+  const [emergencyPending, setEmergencyPending] = useState(false);
+  const [shutdownWarning, setShutdownWarning] = useState('');
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimer = useRef<number | null>(null);
   const cursorGlowRef = useRef<HTMLDivElement>(null);
   const requestInFlight = useRef<symbol | null>(null);
+  const setpointRevision = useRef(0);
 
-  // Subtle ambient cursor glow. Direct DOM updates avoid React renders on pointer move.
+  // Keep the moving backdrop out of the live scope's composition path.
   useEffect(() => {
     const media = window.matchMedia('(prefers-reduced-motion: reduce)');
-    if (media.matches) return undefined;
+    if (media.matches || activePage === 'scope') return undefined;
     let active = true;
     let frame = 0;
     let pointerX = 0;
@@ -198,8 +205,9 @@ export function App() {
       if (frame !== 0) window.cancelAnimationFrame(frame);
       window.removeEventListener('pointermove', onPointerMove);
       document.removeEventListener('pointerleave', onPointerLeave);
+      if (glow) glow.style.opacity = '0';
     };
-  }, []);
+  }, [activePage]);
 
   const notify = useCallback((message: string) => {
     setToast(message);
@@ -237,6 +245,8 @@ export function App() {
   useEffect(() => {
     let active = true;
     const requestToken = Symbol('host-poll');
+    // A confirmed setpoint starts a fresh polling cycle. Discard older state still in flight.
+    const revision = setpointRevision.current;
     let retryTimer: number | null = null;
     let slowTimer: number | null = null;
     let fastTimer: number | null = null;
@@ -290,7 +300,7 @@ export function App() {
           window.pss.getTriggerStatus(),
           window.pss.getTriggerCaptures(),
         ]);
-        if (!active) return;
+        if (!active || revision !== setpointRevision.current) return;
         setSnapshot((current) => {
           const merged = mergeTelemetryBatch(current.samples, samples, current.sampleEpoch);
           return { ...current, state, latest, samples: merged.samples, sampleEpoch: merged.epoch, settings, automation, devices, replayFiles, logs, triggerConfig, triggerStatus, captures };
@@ -337,7 +347,7 @@ export function App() {
           window.pss.getTriggerStatus(),
           window.pss.getTriggerCaptures(),
         ]);
-        if (!active) return;
+        if (!active || revision !== setpointRevision.current) return;
         setSnapshot((current) => ({ ...current, state, latest, triggerStatus, captures }));
         setError(null);
       } catch (pollError) {
@@ -361,7 +371,7 @@ export function App() {
       requestInFlight.current = requestToken;
       try {
         const batch = await window.pss.getSamples({ limit: 2000 });
-        if (!active) return;
+        if (!active || revision !== setpointRevision.current) return;
         setSnapshot((current) => {
           const merged = mergeTelemetryBatch(current.samples, batch, current.sampleEpoch);
           if (merged.samples === current.samples && merged.epoch === current.sampleEpoch) return current;
@@ -406,6 +416,36 @@ export function App() {
   const canControl = isPreview || snapshot.state?.canControl === true || snapshot.state?.controlSurface === 'dp200-dedicated-edit';
   const canManualControl = canControl && snapshot.state?.isAutomationRunning !== true && snapshot.state?.isReplaying !== true;
 
+  // Keep slow page updates independent of the live waveform's request queue.
+  useEffect(() => {
+    if (!hostAvailable || isPreview || loading || busyAction !== null
+      || !['automation', 'device', 'system'].includes(activePage)) return;
+    let active = true;
+    let timer: number | undefined;
+    const pollPage = async () => {
+      try {
+        if (activePage === 'automation') {
+          const automation = await window.pss.getAutomation();
+          if (active) setSnapshot(current => ({ ...current, automation: {
+            ...automation, programs: current.automation?.programs ?? automation.programs,
+          } })); // Status polling must not replace the editor's draft.
+        } else if (activePage === 'device') {
+          const devices = await window.pss.getDevices();
+          if (active) setSnapshot(current => ({ ...current, devices }));
+        } else {
+          const logs = await window.pss.getLogs();
+          if (active) setSnapshot(current => ({ ...current, logs }));
+        }
+      } catch {
+        // Keep the last snapshot. The session poll reports host outages.
+      } finally {
+        if (active) timer = window.setTimeout(pollPage, 1000);
+      }
+    };
+    void pollPage();
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [activePage, hostAvailable, isPreview, loading, busyAction, refreshKey, snapshot.state?.sessionId]);
+
   const setPreviewOutput = useCallback((enabled: boolean) => {
     setPreviewState((current) => ({ ...current, outputEnabled: enabled }));
   }, []);
@@ -422,9 +462,23 @@ export function App() {
       notify(`${label} · 仅本地仿真，未向设备发送命令。`);
       return;
     }
+    if (stopping.current) return;
     setBusyAction(label);
     void action().then((result) => {
       setBusyAction(null);
+      const preset = result.confirmedPreset;
+      if (result.ok && preset) {
+        setSnapshot(current => !current.settings ? current : { ...current, settings: {
+          ...current.settings, presets: current.settings.presets.map(row => row.index === preset.index ? preset : row),
+        } });
+      }
+      const readback = result.confirmedSetpoint;
+      if (result.ok && readback) {
+        setpointRevision.current += 1;
+        setSnapshot((current) => current.state?.sessionId === readback.sessionId
+          ? { ...current, state: { ...current.state, setpoint: readback.setpoint } }
+          : current);
+      }
       notify(result.ok ? `${label}已完成。` : result.message);
       if (result.ok) setRefreshKey((value) => value + 1);
     }).catch((actionError: unknown) => {
@@ -449,7 +503,29 @@ export function App() {
     }
   }, [isPreview, notify]);
 
+  // Emergency shutdown has its own dispatch lane; an ordinary request must never hide it.
+  const sessionId = snapshot.state?.sessionId;
+  const canEmergencyStop = !isPreview && !!sessionId && connected && hostAvailable && !emergencyPending;
+  const emergencyStop = async () => {
+    if (!sessionId || !canEmergencyStop || stopping.current) return;
+    stopping.current = true;
+    setEmergencyPending(true);
+    try {
+      const result = await window.pss.emergencyStop(sessionId);
+      if (!result.ok) throw new Error();
+      setShutdownWarning('');
+      notify(result.message);
+    } catch {
+      setShutdownWarning('紧急关断未确认，请立即核对设备面板。未自动重试。');
+    } finally {
+      stopping.current = false;
+      setEmergencyPending(false);
+      setRefreshKey(value => value + 1);
+    }
+  };
+  const dp200 = useDp200Config(snapshot.state, isPreview, busyAction !== null || emergencyPending);
   const context: PageContext = {
+    dp200,
     snapshot: pageSnapshot,
     loading,
     error,
@@ -458,7 +534,9 @@ export function App() {
     canControl,
     canManualControl,
     hostAvailable,
-    busyAction,
+    busyAction: emergencyPending ? '紧急关断' : busyAction,
+    canEmergencyStop,
+    emergencyStop,
     runAction,
     refresh,
     openPage: setActivePage,
@@ -487,7 +565,7 @@ export function App() {
       : snapshot.state?.connection.hostBridge === 'bootstrap-requested' ? '宿主启动中' : '宿主离线';
 
   return (
-    <div className={`app-shell ${sidebarCollapsed ? 'sidebar-is-collapsed' : ''}`}>
+    <div className={`app-shell ${sidebarCollapsed ? 'sidebar-is-collapsed' : ''} ${activePage === 'scope' ? 'scope-page-active' : ''}`}>
       <div ref={cursorGlowRef} className="cursor-glow" aria-hidden="true" />
       <aside className={`sidebar glass-rail ${sidebarCollapsed ? 'sidebar-collapsed' : ''}`}>
         {sidebarCollapsed ? (
@@ -518,9 +596,14 @@ export function App() {
       </aside>
 
       <main className="workspace-main">
-        <header className="topbar glass-topbar">
+        <header className={`topbar glass-topbar ${activePage === 'scope' ? 'topbar-scope' : ''}`}>
+          {activePage === 'scope' && <h1 className="topbar-title" id="scope-page-title">波形</h1>}
           <div className="topbar-actions">
-            <div className={`topbar-link-state ${isPreview ? 'topbar-link-preview' : connected ? 'topbar-link-connected' : hostAvailable ? 'topbar-link-ready' : ''}`}><span className="topbar-dot" /><span>{connectionLabel}</span></div>
+            {snapshot.state?.recording && <span className="live-capture" title={snapshot.state.recordingFileName ?? '应用录制目录'}>● 录制中 {snapshot.state.recordingFileName}</span>}
+            {snapshot.state?.isReplaying && <span className="live-capture replay" title={snapshot.state.replayFileName ?? '只读回放'}>回放中 {snapshot.state.replayFileName}</span>}
+            {connected && !isPreview && activePage !== 'automation' && <button className="shutdown-action" disabled={!canEmergencyStop}
+              title="紧急关断当前连接设备的输出" onClick={emergencyStop}><ShieldAlert size={14} />{emergencyPending ? '关断中' : '紧急关断'}</button>}
+            <button type="button" className={`topbar-link-state topbar-link-button ${isPreview ? 'topbar-link-preview' : connected ? 'topbar-link-connected' : hostAvailable ? 'topbar-link-ready' : ''}`} aria-label="打开设备页面" title="打开设备页面以选择或连接设备" onClick={() => setActivePage('device')}><span className="topbar-dot" /><span>{connectionLabel}</span></button>
             <button
               className="icon-button topbar-refresh"
               aria-label={!isPreview && (hostBridge === 'offline' || hostBridge === 'unavailable') ? '重新启动宿主并刷新' : '刷新宿主数据'}
@@ -530,6 +613,10 @@ export function App() {
             ><RefreshCw size={15} /></button>
           </div>
         </header>
+        {(shutdownWarning || snapshot.state?.fault?.active) && <div role="alert" className="shutdown-warning">
+          <ShieldAlert size={16} />{shutdownWarning || snapshot.state?.fault?.message || '设备保护已触发'}
+          {shutdownWarning && <button className="button button-quiet" onClick={() => setShutdownWarning('')}>关闭提示</button>}
+        </div>}
         <div className="workspace-scroll" key={activePage}>
           {pageContent()}
         </div>

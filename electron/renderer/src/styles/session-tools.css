@@ -1,0 +1,18 @@
+.session-tools { margin-top: 14px; display: grid; gap: 16px; }
+.session-tool-row { display: flex; gap: 12px; align-items: center; color: #b4a6ff; flex-wrap: wrap; }
+.session-tool-row + .session-tool-row, .sim-controls + .session-tool-row { padding-top: 15px; border-top: 1px solid var(--border); }
+.session-tool-row > div { flex: 1 1 230px; }
+.session-tool-row h2 { margin: 0; font-size: 15px; color: #e3dfed; }
+.session-tool-row p { font-size: 13px; color: #a7a2b3; line-height: 1.6; margin: 4px 0 0; }
+.sim-controls, .log-filters { display: flex; align-items: end; flex-wrap: wrap; gap: 12px; }
+.sim-controls label { display: grid; flex: 1 1 95px; min-width: 0; gap: 6px; font-size: 13px; color: #bcb5ca; }
+.log-filters { margin: 14px 0; align-items: center; }
+.sim-controls input, .log-filters input { min-width: 0; width: 100%; height: 36px; color: #f2effa; background: #14131c; border: 1px solid var(--border); border-radius: 8px; padding-inline: 10px; font-size: 13px; color-scheme: dark; }
+.log-filters input { flex: 1 1 200px; }
+.shutdown-action, .shutdown-warning { display: flex; align-items: center; gap: 6px; color: #ffabb7; font-size: 13px; font-weight: 650; }
+.shutdown-action { border: 1px solid #924856; border-radius: 8px; padding: 6px 11px; background: #3a202b; white-space: nowrap; }
+.shutdown-action:hover:enabled { background: #592837; }
+.shutdown-warning { padding: 7px 16px; background: #45232f; }
+.shutdown-warning button { margin-left: auto; }
+.live-capture { font-size: 12px; color: #ffabb7; white-space: nowrap; max-width: min(22vw, 290px); overflow: hidden; text-overflow: ellipsis; }
+.live-capture.replay { color: #b4a6ff; }

@@ -58,11 +58,17 @@ internal static partial class Program
         await Send(http, "POST", "/api/v1/automation/run", new { expectedSessionId = id, program = "sequence" });
         await Eventually(() => !vm.Automation.IsRunning, "API sequence did not complete");
         Check(vm.Automation.StatusText == "已完成", "API sequence runs through the shipping engine");
-        await Send(http, "PUT", "/api/v1/automation/programs/sweep", new ApiSweepProgram("Voltage", 2, 2, 0, 0, false));
+        var session = vm.ApiSession ?? throw new InvalidDataException("Missing simulation session");
+        var startup = (session.VoltageSetpoint, session.CurrentSetpoint, session.OutputEnabled);
+        Check(startup.VoltageSetpoint != 2, "sweep target differs from startup voltage");
+        await Send(http, "PUT", "/api/v1/automation/programs/sweep", new ApiSweepProgram("Voltage", 2, 2, 0, 0.5, false));
         await Send(http, "POST", "/api/v1/automation/run", new { expectedSessionId = id, program = "sweep" });
+        await Eventually(() => vm.Automation.IsRunning && session.VoltageSetpoint == 2,
+            "API sweep did not apply the validated simulation working point");
         await Eventually(() => !vm.Automation.IsRunning, "API sweep did not complete");
-        Check(vm.ApiSession?.VoltageSetpoint == 2 && vm.Automation.StatusText == "已完成",
-            "API sweep applies the validated simulation working point");
+        Check(vm.Automation.StatusText == "已完成" && ReferenceEquals(vm.ApiSession, session)
+            && (session.VoltageSetpoint, session.CurrentSetpoint, session.OutputEnabled) == startup,
+            "API sweep restores the confirmed startup setpoints and output on natural completion");
 
         var recordings = Path.Combine(directory, "recordings");
         Directory.CreateDirectory(recordings);
@@ -76,6 +82,9 @@ internal static partial class Program
         Check(files.EnumerateArray().Any(item => item.GetProperty("fileName").GetString() == "offline-replay.csv"),
             "replay lists recording filenames without exposing directories");
         await Send(http, "POST", "/api/v1/recording/start", new { expectedSessionId = id });
+        var recordingState = await Send(http, "GET", "/api/v1/state");
+        Check(recordingState.GetProperty("recordingFileName").GetString() == Path.GetFileName(vm.RecordingPath)
+            && !string.IsNullOrEmpty(vm.RecordingPath), "recording state exposes only the CSV basename");
         Check(vm.IsRecording, "live API recording starts before replay transition guard checks");
         await Error(http, "POST", "/api/v1/ble/connect", new { address = "000000000001" },
             409, "recording_active");
@@ -90,6 +99,9 @@ internal static partial class Program
         await Error(http, "POST", "/api/v1/replay/start", new { fileName = "../offline-replay.csv" }, 422, "invalid_request");
         await Error(http, "POST", "/api/v1/replay/start", new { fileName = "missing.csv" }, 409, "replay_not_found");
         await Send(http, "POST", "/api/v1/replay/start", new { fileName = "offline-replay.csv" });
+        var replayState = await Send(http, "GET", "/api/v1/state");
+        Check(replayState.GetProperty("replayFileName").GetString() == "offline-replay.csv"
+            && replayState.GetProperty("recordingFileName").GetString() is null, "replay state shows only the active filename");
         Check(vm.IsReplaying, "API replay starts the existing CSV player");
         await Error(http, "POST", "/api/v1/automation/run",
             new { expectedSessionId = id, program = "timer" }, 409, "replay_read_only");

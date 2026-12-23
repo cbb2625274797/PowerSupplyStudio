@@ -799,7 +799,9 @@ public sealed class MainViewModelApiBackend(MainViewModel viewModel, bool hardwa
             session is SimulatedSession ? session.CurrentSetpoint : live?.SetMilliamps / 1000d,
             !_vm.IsReplaying && session is SimulatedSession { IsConnected: true }
                 ? new ProtectionLimits(session.Limits.Ovp, session.Limits.Ocp, session.Limits.Opp) : null,
-            _vm.SampleRateHz, _vm.Automation.StatusText, _vm.Automation.IsRunning ? _vm.Automation.Progress : null);
+            _vm.SampleRateHz, _vm.Automation.StatusText, _vm.Automation.IsRunning ? _vm.Automation.Progress : null,
+            _vm.IsRecording ? Path.GetFileName(_vm.RecordingPath) : null,
+            _vm.IsReplaying ? Path.GetFileName(_vm.ReplayFileName) : null);
     }
 
     private async Task<T> ExecuteReadAsync<T>(Func<T> action, CancellationToken cancellationToken)

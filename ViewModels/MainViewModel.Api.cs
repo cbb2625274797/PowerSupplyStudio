@@ -17,7 +17,9 @@ public sealed partial class MainViewModel
     private bool _apiStopping;
     private bool _apiAutomationStartLease;
 
+#if LEGACY_PANEL_CHECK
     public ApiControlViewModel ApiControl { get; } = new();
+#endif
     internal IDeviceSession? ApiSession => Volatile.Read(ref _session);
     internal AutomationEngine ApiAutomationEngine => _automation;
     internal bool ApiIsInitialized => _apiInitialized;

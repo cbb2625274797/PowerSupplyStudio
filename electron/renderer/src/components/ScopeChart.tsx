@@ -3,6 +3,7 @@ import type { TelemetrySample } from '@shared/pss';
 import {
   SCOPE_CHANNELS,
   SCOPE_CHANNEL_BY_KEY,
+  SCOPE_STATISTICS,
   TIME_BASES,
   createEmptyStatsMap,
   formatAxisAge,
@@ -11,11 +12,14 @@ import {
   formatDuration,
   formatRangeValue,
   formatSigned,
+  formatStatisticValue,
   statsMapsEqual,
   type ScopeChannelKey,
   type ScopeStatisticKey,
   type ScopeStatsMap,
 } from './scopeModel';
+import { ScopeHistory, type ScopeTraceView, type TraceFrame, type TraceLane as LaneInfo } from './scopeTrace';
+import { ScopeWebGL } from './scopeWebGL';
 
 export interface ScopeChartHandle {
   zoomTo(seconds: number, fraction?: number): void;
@@ -42,6 +46,7 @@ interface ScopeChartProps {
   cursorChannel: ScopeChannelKey;
   stacked: boolean;
   showGrid: boolean;
+  smoothScroll: boolean;
   highlightChannel: ScopeChannelKey | null;
   onWindowChange: (seconds: number) => void;
   onStats: (stats: ScopeStatsMap) => void;
@@ -49,50 +54,20 @@ interface ScopeChartProps {
   onYStateChange?: (channels: ScopeChannelKey[]) => void;
 }
 
-interface LaneInfo {
-  low: number;
-  high: number;
-  top: number;
-  bottom: number;
-  left: number;
-  right: number;
-}
-
-interface ColumnBuffers {
-  columns: number;
-  min: Float64Array;
-  max: Float64Array;
-  minTime: Float64Array;
-  maxTime: Float64Array;
-  seen: Int32Array;
-  finite: Int32Array;
-}
-
-interface ColumnAggregator {
-  key: ScopeChannelKey;
-  channelIndex: number;
-  buffer: ColumnBuffers;
-  count: number;
-  sum: number;
-  sumSq: number;
-  min: number;
-  max: number;
-  last: number | null;
-  lastTime: number;
-}
-
-interface SampleBucket {
-  totalSeen: number;
-  data: Float64Array;
-}
-
-interface BucketCache {
-  buckets: Map<number, SampleBucket>;
-  oldestBucket: number;
-  firstTime: number;
-  lastTime: number;
-  firstSequence: number;
-  lastSequence: number;
+// Pointer events can arrive between a telemetry batch and its next waveform paint.
+// Read against the exact samples and time bounds already visible on screen.
+interface PaintedView {
+  samples: TelemetrySample[];
+  first: number;
+  end: number;
+  viewStart: number;
+  viewEnd: number;
+  newestRef: number | null;
+  frames: TraceFrame[];
+  paused: boolean;
+  offset: number;
+  windowSeconds: number;
+  stackedLabels: boolean;
 }
 
 interface DragYRange {
@@ -114,34 +89,28 @@ const PLOT_LEFT = 16;
 const PLOT_RIGHT = 16;
 const PLOT_TOP = 14;
 const PLOT_BOTTOM = 34;
-const MAX_COLUMNS = 1024;
-const MAX_CANVAS_BACKING_PIXELS = 2_500_000;
+const DIRECT_FOLLOW_SECONDS = 60;
 const GLOW_MAX_COLUMNS = 720;
 const ZOOM_DURATION = 260;
 const LAYOUT_DURATION = 240;
 const LIVE_EDGE_DURATION = 480;
 const META_UPDATE_INTERVAL = 180;
-// Once a view contains substantially more samples than visible columns, use the
-// incremental 50 ms cache when each bucket fits within one visible time column.
-const BUCKET_MS = 50;
-const BUCKET_STRIDE = 9;
-const BUCKET_COUNT = 0;
-const BUCKET_MIN = 1;
-const BUCKET_MAX = 2;
-const BUCKET_MIN_TIME = 3;
-const BUCKET_MAX_TIME = 4;
-const BUCKET_SUM = 5;
-const BUCKET_SUM_SQ = 6;
-const BUCKET_LAST = 7;
-const BUCKET_LAST_TIME = 8;
-const CHANNEL_COUNT = SCOPE_CHANNELS.length;
-const CHANNEL_INDEX = SCOPE_CHANNELS.reduce((result, channel, index) => {
-  result[channel.key] = index;
-  return result;
-}, {} as Record<ScopeChannelKey, number>);
 
 const clamp = (value: number, low: number, high: number) => Math.min(high, Math.max(low, value));
 const easeOutCubic = (t: number) => 1 - Math.pow(1 - t, 3);
+
+function fitCanvasText(context: CanvasRenderingContext2D, text: string, maxWidth: number): string {
+  if (context.measureText(text).width <= maxWidth) return text;
+  const suffix = '…';
+  let low = 0;
+  let high = text.length;
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    if (context.measureText(text.slice(0, middle) + suffix).width <= maxWidth) low = middle;
+    else high = middle - 1;
+  }
+  return low > 0 ? text.slice(0, low) + suffix : suffix;
+}
 
 function clampWindow(seconds: number): number {
   if (!Number.isFinite(seconds)) return TIME_BASES[5];
@@ -182,166 +151,27 @@ function floorIndex(samples: TelemetrySample[], first: number, end: number, time
   return clamp(low - 1, first, end - 1);
 }
 
-function normalizeSamples(input: TelemetrySample[]): TelemetrySample[] {
-  const filtered = input.filter((sample) => sample.sampledAt != null && Number.isFinite(sample.sampledAt));
-  let ordered = true;
-  for (let index = 1; index < filtered.length; index += 1) {
-    if (filtered[index].sampledAt! < filtered[index - 1].sampledAt!) {
-      ordered = false;
-      break;
+// Immutable samples shared with the previous, already ordered window need no
+// timestamp reads. Validate new entries (including the splice boundary) before
+// using binary search; a valid first/last timestamp alone is not sufficient.
+function prepareSamples(input: TelemetrySample[], previous: TelemetrySample[] = []): TelemetrySample[] {
+  if (!input.length || input === previous) return input;
+  const from = previous.indexOf(input[0]);
+  let index = 0;
+  if (from >= 0) {
+    const overlap = Math.min(previous.length - from, input.length);
+    while (index < overlap && input[index] === previous[from + index]) index += 1;
+  }
+  let priorTime = index ? input[index - 1].sampledAt! : -Infinity;
+  for (; index < input.length; index += 1) {
+    const time = input[index].sampledAt;
+    if (time == null || !Number.isFinite(time) || time < priorTime) {
+      return input.filter((sample) => Number.isFinite(sample.sampledAt))
+        .sort((left, right) => left.sampledAt! - right.sampledAt!);
     }
+    priorTime = time;
   }
-  return ordered ? filtered : filtered.slice().sort((left, right) => left.sampledAt! - right.sampledAt!);
-}
-
-/** Appends are already ordered by the renderer; only validate/sort on reset-like inputs. */
-function prepareSamples(input: TelemetrySample[], previous: TelemetrySample[]): TelemetrySample[] {
-  if (input.length === 0) return input;
-  const first = input[0];
-  const last = input[input.length - 1];
-  const firstTime = first.sampledAt;
-  const lastTime = last.sampledAt;
-  if (firstTime != null && Number.isFinite(firstTime)
-    && lastTime != null && Number.isFinite(lastTime)
-    && lastTime >= firstTime
-    && previous.length > 0) {
-    const previousFirstTime = previous[0].sampledAt;
-    const previousLastTime = previous[previous.length - 1].sampledAt;
-    if (previousLastTime != null && Number.isFinite(previousLastTime)
-      && lastTime >= previousLastTime
-      && (previousFirstTime == null || !Number.isFinite(previousFirstTime) || firstTime >= previousFirstTime)) {
-      return input;
-    }
-  }
-  return normalizeSamples(input);
-}
-
-function channelValueAt(channelIndex: number, sample: TelemetrySample): number | null {
-  let value: number | null | undefined;
-  switch (channelIndex) {
-    case 0: value = sample.voltageV; break;
-    case 1: value = sample.currentA; break;
-    case 2: value = sample.powerW; break;
-    case 3: value = sample.temperatureC; break;
-    case 4: value = sample.energyWh; break;
-    case 5: value = sample.capacityAh; break;
-    default: return null;
-  }
-  return value == null || !Number.isFinite(value) ? null : value;
-}
-
-function addSampleToBuckets(
-  sample: TelemetrySample,
-  buckets: Map<number, SampleBucket>,
-  calculateAverage: boolean,
-  calculateRms: boolean,
-): void {
-  const time = sample.sampledAt;
-  if (time == null || !Number.isFinite(time)) return;
-  const bucketId = Math.floor(time / BUCKET_MS);
-  let bucket = buckets.get(bucketId);
-  if (!bucket) {
-    bucket = { totalSeen: 0, data: new Float64Array(CHANNEL_COUNT * BUCKET_STRIDE) };
-    buckets.set(bucketId, bucket);
-  }
-  bucket.totalSeen += 1;
-  const data = bucket.data;
-  for (let channelIndex = 0; channelIndex < CHANNEL_COUNT; channelIndex += 1) {
-    const value = channelValueAt(channelIndex, sample);
-    if (value == null) continue;
-    const base = channelIndex * BUCKET_STRIDE;
-    const count = data[base + BUCKET_COUNT];
-    if (count === 0) {
-      data[base + BUCKET_MIN] = value;
-      data[base + BUCKET_MIN_TIME] = time;
-      data[base + BUCKET_MAX] = value;
-      data[base + BUCKET_MAX_TIME] = time;
-    } else {
-      if (value < data[base + BUCKET_MIN]) {
-        data[base + BUCKET_MIN] = value;
-        data[base + BUCKET_MIN_TIME] = time;
-      }
-      if (value > data[base + BUCKET_MAX]) {
-        data[base + BUCKET_MAX] = value;
-        data[base + BUCKET_MAX_TIME] = time;
-      }
-    }
-    data[base + BUCKET_COUNT] = count + 1;
-    if (calculateAverage) data[base + BUCKET_SUM] += value;
-    if (calculateRms) data[base + BUCKET_SUM_SQ] += value * value;
-    data[base + BUCKET_LAST] = value;
-    data[base + BUCKET_LAST_TIME] = time;
-  }
-}
-
-function buildBucketCache(
-  input: TelemetrySample[],
-  calculateAverage: boolean,
-  calculateRms: boolean,
-): BucketCache {
-  const buckets = new Map<number, SampleBucket>();
-  for (let index = 0; index < input.length; index += 1) {
-    addSampleToBuckets(input[index], buckets, calculateAverage, calculateRms);
-  }
-  const first = input[0];
-  const last = input[input.length - 1];
-  return {
-    buckets,
-    oldestBucket: first?.sampledAt != null ? Math.floor(first.sampledAt / BUCKET_MS) : 0,
-    firstTime: first?.sampledAt ?? 0,
-    lastTime: last?.sampledAt ?? 0,
-    firstSequence: first?.sequence ?? 0,
-    lastSequence: last?.sequence ?? 0,
-  };
-}
-
-function cacheMatchesSamples(cache: BucketCache, input: TelemetrySample[]): boolean {
-  if (input.length === 0) return cache.buckets.size === 0;
-  const first = input[0];
-  const last = input[input.length - 1];
-  if (first.sampledAt == null || last.sampledAt == null) return false;
-  return last.sequence >= cache.lastSequence
-    && first.sequence <= cache.lastSequence
-    && first.sequence >= cache.firstSequence
-    && last.sampledAt >= cache.lastTime
-    && first.sampledAt >= cache.firstTime;
-}
-
-function updateBucketCache(
-  cache: BucketCache,
-  input: TelemetrySample[],
-  calculateAverage: boolean,
-  calculateRms: boolean,
-): void {
-  if (input.length === 0) return;
-  const last = input[input.length - 1];
-  const lastSampledAt = last.sampledAt;
-  if (lastSampledAt == null) return;
-  let low = 0;
-  let high = input.length;
-  while (low < high) {
-    const middle = (low + high) >> 1;
-    if (input[middle].sequence <= cache.lastSequence) low = middle + 1;
-    else high = middle;
-  }
-  for (let index = low; index < input.length; index += 1) {
-    addSampleToBuckets(input[index], cache.buckets, calculateAverage, calculateRms);
-  }
-  cache.lastSequence = last.sequence;
-  cache.lastTime = lastSampledAt;
-  const first = input[0];
-  const firstTime = first.sampledAt;
-  if (firstTime != null) {
-    const oldestBucket = Math.floor(firstTime / BUCKET_MS);
-    if (oldestBucket > cache.oldestBucket) {
-      for (let id = cache.oldestBucket; id < oldestBucket; id += 1) cache.buckets.delete(id);
-      cache.oldestBucket = oldestBucket;
-    }
-    if (first.sequence > cache.firstSequence || firstTime > cache.firstTime) {
-      cache.firstSequence = first.sequence;
-      cache.firstTime = firstTime;
-    }
-  }
+  return input;
 }
 
 function pointInTriangle(px: number, py: number, ax: number, ay: number, bx: number, by: number, cx: number, cy: number): boolean {
@@ -370,7 +200,11 @@ function roundRectPath(context: CanvasRenderingContext2D, x: number, y: number, 
 
 export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function ScopeChart(props, ref) {
   const hostRef = useRef<HTMLDivElement>(null);
+  const gridRef = useRef<HTMLCanvasElement>(null);
+  const gpuRef = useRef<HTMLCanvasElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const readoutRef = useRef<HTMLCanvasElement>(null);
+  const interactionRef = useRef<HTMLCanvasElement>(null);
   const summaryRef = useRef<HTMLDivElement>(null);
   const propsRef = useRef(props);
   const callbacksRef = useRef({
@@ -404,9 +238,17 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
   useEffect(() => {
     const host = hostRef.current!;
     const canvas = canvasRef.current!;
+    const grid = gridRef.current!;
+    const readout = readoutRef.current!;
+    const interaction = interactionRef.current!;
     const summaryElement = summaryRef.current;
     const context = canvas.getContext('2d');
-    if (!host || !canvas || !context) return undefined;
+    const gridContext = grid.getContext('2d');
+    const readoutContext = readout.getContext('2d');
+    const interactionContext = interaction.getContext('2d');
+    if (!host || !context || !gridContext || !readoutContext || !interactionContext) return undefined;
+    const layers = [canvas, grid, readout, interaction];
+    const contexts = [context, gridContext, readoutContext, interactionContext];
 
     const reducedMotionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
     let reducedMotion = reducedMotionQuery.matches;
@@ -416,7 +258,7 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
     reducedMotionQuery.addEventListener?.('change', onReducedMotionChange);
 
     const initial = propsRef.current;
-    let samples: TelemetrySample[] = normalizeSamples(initial.samples);
+    let samples: TelemetrySample[] = prepareSamples(initial.samples);
     let paused = initial.paused;
     let showCursors = initial.showCursors;
     let cursorChannel = initial.cursorChannel;
@@ -424,8 +266,6 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
     let showGrid = initial.showGrid;
     let visibleKeys: ScopeChannelKey[] = [...initial.visibleChannels];
     let enabledStatistics: ScopeStatisticKey[] = [...initial.enabledStatistics];
-    let calculateAverage = enabledStatistics.includes('avg');
-    let calculateRms = enabledStatistics.includes('rms');
     let highlight: ScopeChannelKey | null = initial.highlightChannel;
 
     let targetWindow = clampWindow(initial.windowSeconds);
@@ -465,20 +305,27 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
 
     const yOverrides = new Map<ScopeChannelKey, { low: number; high: number }>();
     let lastManualYSignature = '';
-    let bucketCache: BucketCache | null = null;
+    const history = new ScopeHistory();
     let wheelYAccumulator = 0;
 
-    const buffers = new Map<ScopeChannelKey, ColumnBuffers>();
     let lastStats = createEmptyStatsMap();
     let lastViewInfo = '';
     let lastSummary = '';
     let lastMetaAt = -Infinity;
     let lastDrawAt = 0;
     let metaTimer: number | null = null;
+    let pendingMeta: { stats: ScopeStatsMap; info: string } | null = null;
     let rafId: number | null = null;
-    let lastIdlePaint = 0;
+    let painted: PaintedView | undefined;
+    let wavePending = false;
+    let interactionPending = false;
+    let gridKey = '';
+    let readoutKey = '';
+    let hoverBounds: [number, number] | undefined;
+    let cursorsPainted = false;
     let disposed = false;
 
+    const gpu = new ScopeWebGL(gpuRef.current!, scheduleDraw);
     const latestTime = () => (samples.length ? samples[samples.length - 1].sampledAt! : null);
     const viewSamples = () => paused ? pausedSamples ?? samples : samples;
 
@@ -575,32 +422,13 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
       return { keys: [...visibleKeys], fraction };
     }
 
-    function getBuffers(key: ScopeChannelKey, columns: number): ColumnBuffers {
-      let existing = buffers.get(key);
-      if (!existing || existing.columns !== columns) {
-        existing = {
-          columns,
-          min: new Float64Array(columns),
-          max: new Float64Array(columns),
-          minTime: new Float64Array(columns),
-          maxTime: new Float64Array(columns),
-          seen: new Int32Array(columns),
-          finite: new Int32Array(columns),
-        };
-        buffers.set(key, existing);
-      }
-      existing.seen.fill(0);
-      existing.finite.fill(0);
-      return existing;
-    }
-
     function resetCursorsInternal(): void {
       cursorAgeA = offset + currentWindow * 0.7;
       cursorAgeB = offset + currentWindow * 0.3;
       cursorY1 = Number.NaN;
       cursorY2 = Number.NaN;
       seedY = true;
-      scheduleDraw();
+      scheduleInteraction();
     }
 
     function clearCursorsInternal(): void {
@@ -610,7 +438,7 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
       cursorY2 = Number.NaN;
       seedY = false;
       if (dragMode === 'cursor') endDrag();
-      scheduleDraw();
+      scheduleInteraction();
     }
 
     function zoomTo(seconds: number, fraction = 0.5): void {
@@ -657,15 +485,10 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
         if (pausedEnd == null && next.length > 0) {
           pausedSamples = next.slice();
           pausedEnd = latestTime();
-          bucketCache = null;
+          history.reset();
           scheduleDraw();
         }
         return;
-      }
-      if (bucketCache !== null) {
-        if (next.length === 0) bucketCache = null;
-        else if (cacheMatchesSamples(bucketCache, next)) updateBucketCache(bucketCache, next, calculateAverage, calculateRms);
-        else bucketCache = null;
       }
       samples = next;
       const latest = latestTime();
@@ -675,7 +498,10 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
         scheduleDraw();
         return;
       }
-      if (!hadSamples || previousLatest == null || latest < displayEnd || latest - displayEnd > 8000) {
+      // A GPU frame can show the whole batch immediately. Repeatedly restarting
+      // the live-edge easing otherwise leaves even a short view behind the data.
+      const followDirectly = !propsRef.current.smoothScroll || gpu.available || targetWindow >= DIRECT_FOLLOW_SECONDS;
+      if (followDirectly || reducedMotion || !hadSamples || previousLatest == null || latest < displayEnd || latest - displayEnd > 8000) {
         displayEnd = latest;
         endAnim = null;
       } else if (latest > displayEnd + 1) {
@@ -683,7 +509,7 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
           from: displayEnd,
           to: latest,
           startedAt: performance.now(),
-          duration: reducedMotion ? 0 : LIVE_EDGE_DURATION,
+          duration: LIVE_EDGE_DURATION,
         };
       }
       scheduleDraw();
@@ -702,7 +528,7 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
         paused = false;
         pausedSamples = null;
         pausedEnd = null;
-        bucketCache = null;
+        history.reset();
         offset = 0;
         endAnim = null;
         const latest = latestTime();
@@ -730,7 +556,6 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
       showCursors = nextShow;
       if (nextShow) resetCursorsInternal();
       else clearCursorsInternal();
-      scheduleDraw();
     }
 
     function applyCursorChannel(nextChannel: ScopeChannelKey): void {
@@ -738,29 +563,33 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
       cursorChannel = nextChannel;
       if (dragMode === 'cursor') endDrag();
       seedY = showCursors;
-      scheduleDraw();
+      scheduleInteraction();
     }
 
     function sync(previous: ScopeChartProps, next: ScopeChartProps): void {
       if (previous.enabledStatistics !== next.enabledStatistics) {
         enabledStatistics = [...next.enabledStatistics];
-        const nextCalculateAverage = enabledStatistics.includes('avg');
-        const nextCalculateRms = enabledStatistics.includes('rms');
-        if (calculateAverage !== nextCalculateAverage || calculateRms !== nextCalculateRms) bucketCache = null;
-        calculateAverage = nextCalculateAverage;
-        calculateRms = nextCalculateRms;
         lastStats = createEmptyStatsMap();
         scheduleDraw();
       }
-      if (previous.sampleEpoch !== next.sampleEpoch) bucketCache = null;
+      if (previous.sampleEpoch !== next.sampleEpoch) {
+        history.reset();
+        scheduleDraw();
+      }
       if (previous.samples !== next.samples) setSamples(next.samples);
+      if (previous.smoothScroll && !next.smoothScroll && endAnim) {
+        displayEnd = latestTime() ?? endAnim.to;
+        endAnim = null;
+        scheduleDraw();
+      }
       if (previous.paused !== next.paused) applyPaused(next.paused);
       if (previous.showCursors !== next.showCursors) applyCursors(next.showCursors);
       if (previous.cursorChannel !== next.cursorChannel) applyCursorChannel(next.cursorChannel);
       if (previous.stacked !== next.stacked) applyLayout(next.stacked);
       if (previous.showGrid !== next.showGrid) {
         showGrid = next.showGrid;
-        scheduleDraw();
+        gridKey = '';
+        requestFrame();
       }
       if (previous.visibleChannels !== next.visibleChannels) {
         visibleKeys = [...next.visibleChannels];
@@ -768,29 +597,41 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
       }
       if (previous.highlightChannel !== next.highlightChannel) {
         highlight = next.highlightChannel;
-        scheduleDraw();
+        if (!stacked || layoutAnim) scheduleDraw();
       }
       if (previous.windowSeconds !== next.windowSeconds && next.windowSeconds !== targetWindow) {
         zoomTo(next.windowSeconds, 0.5);
       }
     }
 
+    function requestFrame(): void {
+      if (!disposed && rafId === null) rafId = window.requestAnimationFrame(tick);
+    }
+
     function scheduleDraw(): void {
-      if (disposed) return;
-      if (rafId === null) rafId = window.requestAnimationFrame(tick);
+      wavePending = true;
+      requestFrame();
+    }
+
+    function scheduleInteraction(): void {
+      interactionPending = true;
+      requestFrame();
     }
 
     function tick(now: number): void {
       rafId = null;
-      // Cap redraws at ~30 fps even while the live-edge animation keeps the chart moving;
-      // this matches the 33 ms sample cadence and avoids burning a full GPU core at monitor refresh.
-      if (lastDrawAt > 0 && now - lastDrawAt < 30) {
-        scheduleDraw();
-        return;
+      if (disposed) return;
+      // GL is event-driven: render batches and gestures at the next refresh,
+      // without spinning between them. Keep the Canvas fallback and idle sweep capped.
+      if (wavePending && (!painted || now - lastDrawAt >= 30 || (painted.frames.length > 0 && gpu.available))) {
+        wavePending = false;
+        lastDrawAt = now;
+        if (draw(now)) scheduleDraw();
+      } else {
+        if (painted && !gridKey) drawGrid(painted);
+        if (painted && interactionPending) drawInteraction(painted);
+        if (wavePending) requestFrame();
       }
-      lastDrawAt = now;
-      const keepGoing = draw(now);
-      if (keepGoing) scheduleDraw();
     }
 
     function hitCursor(x: number, y: number): CursorId | null {
@@ -890,7 +731,7 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
           dragYHeight = stacked ? plot.h / Math.max(1, visibleKeys.length) : plot.h;
           updateCursorStyle(point.x, point.y);
           hover.inside = false;
-          scheduleDraw();
+          scheduleInteraction();
           return;
         }
         endDrag();
@@ -903,7 +744,7 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
           dragCursorId = hit;
           updateCursorStyle(point.x, point.y);
           hover.inside = false;
-          scheduleDraw();
+          scheduleInteraction();
           return;
         }
       }
@@ -922,7 +763,7 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
       if (dragMode !== 'none' && event.pointerId === dragPointerId && event.buttons === 0) {
         endDrag();
         updateCursorStyle(point.x, point.y);
-        scheduleDraw();
+        scheduleInteraction();
         return;
       }
       if (dragMode === 'cursor' && dragCursorId) {
@@ -943,7 +784,7 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
           }
         }
         hover.inside = false;
-        scheduleDraw();
+        scheduleInteraction();
         return;
       }
       if (dragMode === 'ypan') {
@@ -989,7 +830,7 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
       const changed = inside !== hover.inside || Math.abs(point.x - hover.x) > 0.1 || Math.abs(point.y - hover.y) > 0.1;
       hover = { inside, x: point.x, y: point.y };
       updateCursorStyle(point.x, point.y);
-      if (changed) scheduleDraw();
+      if (changed && !showCursors) scheduleInteraction();
     }
 
     function onPointerUp(event: PointerEvent): void {
@@ -998,13 +839,13 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
       endDrag();
       const point = localPoint(event);
       updateCursorStyle(point.x, point.y);
-      if (wasDragging) scheduleDraw();
+      if (wasDragging) scheduleInteraction();
     }
 
     function onPointerLeave(): void {
       hover.inside = false;
       if (dragMode === 'none') canvas.style.cursor = 'default';
-      scheduleDraw();
+      if (!showCursors) scheduleInteraction();
     }
 
     function onDoubleClick(event: MouseEvent): void {
@@ -1022,7 +863,7 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
         paused = false;
         pausedSamples = null;
         pausedEnd = null;
-        bucketCache = null;
+        history.reset();
         offset = 0;
         endAnim = null;
         const latest = latestTime();
@@ -1091,14 +932,15 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
     function drawCursorX(
       ctx: CanvasRenderingContext2D,
       plot: { x: number; y: number; w: number; h: number },
+      view: PaintedView,
       age: number,
       id: 'X1' | 'X2',
       accent: string,
     ): void {
       if (!Number.isFinite(age)) return;
-      const secondsAgo = age - offset;
-      if (secondsAgo < 0 || secondsAgo > currentWindow) return;
-      const x = plot.x + (1 - clamp(secondsAgo / currentWindow, 0, 1)) * plot.w;
+      const secondsAgo = age - view.offset;
+      if (secondsAgo < 0 || secondsAgo > view.windowSeconds) return;
+      const x = plot.x + (1 - clamp(secondsAgo / view.windowSeconds, 0, 1)) * plot.w;
       ctx.save();
       ctx.strokeStyle = accent;
       ctx.globalAlpha = 0.72;
@@ -1167,24 +1009,17 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
       else cursorGeometry.Y2 = y;
     }
 
-    function buildCursorSummary(
-      first: number,
-      end: number,
-      viewEnd: number,
-      newestRef: number | null,
-      range: number,
-    ): string {
-      if (!showCursors) return '';
-      const arr = viewSamples();
+    function buildCursorSummary(view: PaintedView): string {
+      const { samples: arr, first, end, newestRef } = view;
       const hasA = Number.isFinite(cursorAgeA);
       const hasB = Number.isFinite(cursorAgeB);
       if (!hasA && !hasB) return '';
-      if (range < 1 || arr.length === 0) return '';
-      const history = newestRef != null ? Math.max(0, (newestRef - arr[0].sampledAt!) / 1000) : 0;
-      const indexA = hasA && newestRef != null && cursorAgeA <= history + 1e-9
+      if (end <= first) return '';
+      const historySeconds = newestRef != null ? Math.max(0, (newestRef - arr[0].sampledAt!) / 1000) : 0;
+      const indexA = hasA && newestRef != null && cursorAgeA <= historySeconds + 1e-9
         ? floorIndex(arr, first, end, newestRef - cursorAgeA * 1000)
         : -1;
-      const indexB = hasB && newestRef != null && cursorAgeB <= history + 1e-9
+      const indexB = hasB && newestRef != null && cursorAgeB <= historySeconds + 1e-9
         ? floorIndex(arr, first, end, newestRef - cursorAgeB * 1000)
         : -1;
       const parts: string[] = [];
@@ -1196,8 +1031,8 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
       if (indexA >= 0) {
         const sampleA = arr[indexA];
         const sampleB = indexB >= 0 ? arr[indexB] : null;
-        for (const channel of SCOPE_CHANNELS) {
-          if (!visibleKeys.includes(channel.key)) continue;
+        for (const frame of view.frames) {
+          const channel = SCOPE_CHANNEL_BY_KEY[frame.key];
           const valueA = channel.selector(sampleA);
           if (valueA == null) continue;
           if (sampleB) {
@@ -1219,23 +1054,13 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
           parts.push(`ΔY ${formatSigned(cursorY1 - cursorY2, activeDef.decimals)} ${activeDef.unit}`);
         }
       }
-      // Keep viewEnd referenced so the summary stays tied to the rendered window.
-      void viewEnd;
       return parts.join('   ');
     }
 
-    function drawHoverTooltip(
-      ctx: CanvasRenderingContext2D,
-      plot: { x: number; y: number; w: number; h: number },
-      first: number,
-      end: number,
-      viewStart: number,
-      viewEnd: number,
-      frames: Array<{ key: ScopeChannelKey; label: string; unit: string; color: string; colorRgb: string; decimals: number; lane: LaneInfo | null; count: number }>,
-    ): void {
-      if (!hover.inside || showCursors || dragMode !== 'none' || end <= first) return;
-      if (hover.x < plot.x || hover.x > plot.x + plot.w || hover.y < plot.y || hover.y > plot.y + plot.h) return;
-      const arr = viewSamples();
+    function drawHoverTooltip(ctx: CanvasRenderingContext2D, view: PaintedView): void {
+      const { samples: arr, first, end, viewStart, viewEnd, frames } = view;
+      const plot = plotGeometry();
+      if (!pointInPlot(hover.x, hover.y) || end <= first) return;
       const timeSpan = Math.max(1, viewEnd - viewStart);
       const hoverTime = viewStart + ((hover.x - plot.x) / Math.max(1, plot.w)) * timeSpan;
       let nearest = lowerBound(arr, hoverTime);
@@ -1244,6 +1069,8 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
       if (nearest < first || nearest >= end) return;
       const sample = arr[nearest];
       const sampleTime = sample.sampledAt!;
+      const markerX = plot.x + clamp((sampleTime - viewStart) / timeSpan, 0, 1) * plot.w;
+      hoverBounds = [Math.min(hover.x, markerX) - 6, Math.max(hover.x, markerX) + 6];
 
       ctx.save();
       ctx.strokeStyle = 'rgba(213, 204, 255, 0.34)';
@@ -1257,13 +1084,16 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
 
       const rows: Array<{ label: string; value: string; color: string }> = [];
       for (const frame of frames) {
-        if (frame.count === 0 || !frame.lane) continue;
+        if (!frame.lane) continue;
         const def = SCOPE_CHANNEL_BY_KEY[frame.key];
         if (!def) continue;
         const value = def.selector(sample);
         if (value == null) continue;
-        const x = plot.x + clamp((sampleTime - viewStart) / timeSpan, 0, 1) * plot.w;
-        const fraction = clamp((value - frame.lane.low) / Math.max(1e-9, frame.lane.high - frame.lane.low), 0, 1);
+        // Keep the raw tooltip value even when the marker is outside a manual Y range.
+        rows.push({ label: def.label, value: `${formatChannelValue(def, value)} ${def.unit}`, color: def.color });
+        if (value < frame.lane.low || value > frame.lane.high) continue;
+        const x = markerX;
+        const fraction = (value - frame.lane.low) / Math.max(1e-9, frame.lane.high - frame.lane.low);
         const y = frame.lane.bottom - fraction * (frame.lane.bottom - frame.lane.top);
         ctx.beginPath();
         ctx.arc(x, y, 3.2, 0, Math.PI * 2);
@@ -1273,7 +1103,6 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
         ctx.arc(x, y, 1.2, 0, Math.PI * 2);
         ctx.fillStyle = '#ffffff';
         ctx.fill();
-        rows.push({ label: def.label, value: `${formatChannelValue(def, value)} ${def.unit}`, color: def.color });
       }
       if (rows.length === 0) {
         ctx.restore();
@@ -1303,6 +1132,8 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
       if (boxY + boxHeight > plot.y + plot.h - 6) boxY = hover.y - boxHeight - 16;
       boxY = clamp(boxY, plot.y + 6, plot.y + plot.h - boxHeight - 6);
 
+      hoverBounds[0] = Math.min(hoverBounds[0], boxX - 3);
+      hoverBounds[1] = Math.max(hoverBounds[1], boxX + boxWidth + 3);
       roundRectPath(ctx, boxX, boxY, boxWidth, boxHeight, 9);
       ctx.fillStyle = 'rgba(15, 14, 21, 0.94)';
       ctx.fill();
@@ -1335,25 +1166,232 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
       ctx.restore();
     }
 
+    function clipPlot(ctx: CanvasRenderingContext2D): void {
+      const plot = plotGeometry();
+      ctx.save();
+      roundRectPath(ctx, plot.x, plot.y, plot.w, plot.h, 10);
+      ctx.clip();
+    }
+
+    function drawGrid(view: PaintedView): void {
+      const { paused, offset, windowSeconds: currentWindow, frames, stackedLabels } = view;
+      const separators = showGrid && stackedLabels ? frames.map(({ lane }) => lane?.top) : [];
+      const key = [showGrid, paused, offset, currentWindow, ...separators].join('/');
+      if (gridKey === key) return;
+      gridKey = key;
+      const ctx = gridContext!;
+      const plot = plotGeometry();
+      ctx.clearRect(0, 0, cssWidth, cssHeight);
+      // Plot backdrop
+      ctx.save();
+      roundRectPath(ctx, plot.x, plot.y, plot.w, plot.h, 10);
+      const background = ctx.createLinearGradient(plot.x, plot.y, plot.x + plot.w, plot.y + plot.h);
+      background.addColorStop(0, 'rgba(9, 9, 14, 0.58)');
+      background.addColorStop(1, 'rgba(18, 16, 27, 0.46)');
+      ctx.fillStyle = background;
+      ctx.fill();
+      ctx.restore();
+
+      clipPlot(ctx);
+      if (showGrid) {
+        ctx.strokeStyle = 'rgba(221, 215, 240, 0.055)';
+        ctx.lineWidth = 1;
+        for (let index = 0; index <= 10; index += 1) {
+          const x = plot.x + (plot.w * index) / 10;
+          ctx.beginPath();
+          ctx.moveTo(x, plot.y);
+          ctx.lineTo(x, plot.y + plot.h);
+          ctx.stroke();
+        }
+        for (let index = 0; index <= 6; index += 1) {
+          const y = plot.y + (plot.h * index) / 6;
+          ctx.beginPath();
+          ctx.moveTo(plot.x, y);
+          ctx.lineTo(plot.x + plot.w, y);
+          ctx.stroke();
+        }
+      }
+      for (const y of separators) {
+        if (y == null) continue;
+        ctx.strokeStyle = 'rgba(221, 215, 240, 0.07)';
+        ctx.beginPath();
+        ctx.moveTo(plot.x, y);
+        ctx.lineTo(plot.x + plot.w, y);
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      // Plot border.
+      roundRectPath(ctx, plot.x, plot.y, plot.w, plot.h, 10);
+      ctx.strokeStyle = 'rgba(221, 215, 240, 0.11)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+
+      // Time axis labels.
+      ctx.font = '12px "Cascadia Mono", Consolas, monospace';
+      ctx.fillStyle = '#8d889b';
+      ctx.textBaseline = 'top';
+      const axisOffset = paused ? offset : 0;
+      for (let index = 0; index <= 5; index += 1) {
+        const fraction = index / 5;
+        const x = plot.x + plot.w * fraction;
+        const age = axisOffset + currentWindow * (1 - fraction);
+        const label = index === 5 && age < 0.0005
+          ? (paused || offset > 0 ? '0 s' : '现在')
+          : formatAxisAge(age);
+        if (index === 0) ctx.textAlign = 'left';
+        else if (index === 5) ctx.textAlign = 'right';
+        else ctx.textAlign = 'center';
+        ctx.fillText(label, x, plot.y + plot.h + 9);
+      }
+    }
+
+    function drawReadouts(view: PaintedView, nextStats: ScopeStatsMap): void {
+      const ctx = readoutContext!;
+      const plot = plotGeometry();
+      const rows = [];
+      if (view.stackedLabels) {
+        for (const frame of view.frames) {
+          const lane = frame.lane;
+          if (!lane) continue;
+          const def = SCOPE_CHANNEL_BY_KEY[frame.key];
+          const laneRange = lane.high - lane.low;
+          const manualY = yOverrides.has(frame.key) ? ' · Y手动' : '';
+          const stat = nextStats[frame.key];
+          const readoutParts = enabledStatistics.map((key) => {
+            const definition = SCOPE_STATISTICS.find((item) => item.key === key);
+            const value = stat[key];
+            return definition && value != null ? `${definition.label} ${formatStatisticValue(def, key, value)}` : '';
+          }).filter(Boolean);
+          const readout = `${def.label}${manualY}  ${formatChannelValue(def, stat.last)} ${def.unit}${readoutParts.length ? ` · ${readoutParts.join(' · ')}` : ''}`;
+          const axisText = `Y上限 ${formatRangeValue(lane.high, laneRange)} ${def.unit}`;
+          const bottomText = formatRangeValue(lane.low, laneRange);
+          rows.push({ def, lane, readout, axisText, bottomText });
+        }
+      }
+      // Cache formatted strings: an invisible decimal change needs no repaint.
+      const key = 'rows:' + rows.map(({ lane, readout, axisText, bottomText }) =>
+        [lane.top, lane.bottom, readout, axisText, bottomText].join('/')).join('|');
+      if (key === readoutKey) return;
+      readoutKey = key;
+      ctx.clearRect(0, 0, cssWidth, cssHeight);
+      if (rows.length === 0) return;
+      clipPlot(ctx);
+      for (const { def, lane, readout, axisText, bottomText } of rows) {
+        const laneHeightPixels = Math.max(1, lane.bottom - lane.top);
+        const compactLane = laneHeightPixels < 40;
+        const rowHeight = compactLane ? 10 : 16;
+        const rowTop = lane.top + (compactLane ? 1 : 4);
+        const rowY = rowTop + rowHeight / 2;
+        ctx.font = `${compactLane ? 8 : 10}px "Cascadia Mono", Consolas, monospace`;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+
+        const axisWidth = Math.min(ctx.measureText(axisText).width + 12, Math.max(1, plot.w - 10));
+        const readoutMaxWidth = Math.max(1, plot.w - axisWidth - 34);
+        const fittedReadout = fitCanvasText(ctx, readout, readoutMaxWidth);
+        const readoutWidth = Math.min(ctx.measureText(fittedReadout).width, readoutMaxWidth);
+        roundRectPath(ctx, plot.x + 5, rowTop, readoutWidth + 18, rowHeight, compactLane ? 3 : 5);
+        ctx.fillStyle = 'rgba(9, 9, 14, 0.76)';
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(plot.x + 11, rowY, compactLane ? 2 : 2.5, 0, Math.PI * 2);
+        ctx.fillStyle = def.color;
+        ctx.fill();
+        ctx.fillStyle = '#ddd9ea';
+        ctx.fillText(fittedReadout, plot.x + 17, rowY);
+
+        roundRectPath(ctx, plot.x + plot.w - axisWidth - 5, rowTop, axisWidth, rowHeight, compactLane ? 3 : 5);
+        ctx.fillStyle = 'rgba(9, 9, 14, 0.68)';
+        ctx.fill();
+        ctx.textAlign = 'right';
+        ctx.fillStyle = '#b7b2c6';
+        ctx.fillText(axisText, plot.x + plot.w - 11, rowY, Math.max(1, axisWidth - 12));
+
+        const bottomWidth = Math.min(ctx.measureText(bottomText).width + 12, Math.max(1, plot.w - 10));
+        const bottomHeight = compactLane ? 10 : 16;
+        const bottomTop = lane.bottom - bottomHeight - (compactLane ? 1 : 4);
+        roundRectPath(ctx, plot.x + 5, bottomTop, bottomWidth, bottomHeight, compactLane ? 3 : 5);
+        ctx.fillStyle = 'rgba(9, 9, 14, 0.58)';
+        ctx.fill();
+        ctx.textAlign = 'left';
+        ctx.fillStyle = 'rgba(160, 155, 178, 0.9)';
+        ctx.fillText(bottomText, plot.x + 11, bottomTop + bottomHeight / 2, Math.max(1, bottomWidth - 12));
+      }
+      ctx.restore();
+    }
+
+    function drawInteraction(view: PaintedView): void {
+      interactionPending = false;
+      const ctx = interactionContext!;
+      const plot = plotGeometry();
+      const accent = '#c5b9ff';
+      // Clear just the previous hover band, including sample dots across gaps.
+      if (cursorsPainted) ctx.clearRect(0, 0, cssWidth, cssHeight);
+      else if (hoverBounds) ctx.clearRect(hoverBounds[0], 0, hoverBounds[1] - hoverBounds[0], cssHeight);
+      hoverBounds = undefined;
+      cursorsPainted = false;
+      cursorGeometry = {};
+      let summary = '';
+      if (showCursors && view.frames.length) {
+        // Seed Y cursors once a lane exists.
+        if (seedY) {
+          const lane = lastLanes.get(cursorChannel);
+          if (lane && lane.high > lane.low) {
+            const span = lane.high - lane.low;
+            cursorY1 = lane.low + (span * 2) / 3;
+            cursorY2 = lane.low + span / 3;
+            seedY = false;
+          }
+        }
+        clipPlot(ctx);
+        drawCursorX(ctx, plot, view, cursorAgeA, 'X1', accent);
+        drawCursorX(ctx, plot, view, cursorAgeB, 'X2', accent);
+        const activeLane = lastLanes.get(cursorChannel);
+        if (activeLane) {
+          drawCursorY(ctx, activeLane, cursorY1, 'Y1', accent);
+          drawCursorY(ctx, activeLane, cursorY2, 'Y2', accent);
+        }
+        ctx.restore();
+        cursorsPainted = true;
+        summary = buildCursorSummary(view);
+      } else if (!showCursors && hover.inside && dragMode === 'none' && view.frames.length) {
+        clipPlot(ctx);
+        drawHoverTooltip(ctx, view);
+        ctx.restore();
+      }
+      if (summary !== lastSummary) {
+        lastSummary = summary;
+        if (summaryElement) summaryElement.textContent = summary;
+      }
+    }
+
     function draw(now: number): boolean {
       if (disposed) return false;
       const nextWidth = host.clientWidth;
       const nextHeight = host.clientHeight;
       if (nextWidth < 2 || nextHeight < 2) return false;
-      // Cap high-DPI backing-store work without undersampling below CSS resolution.
-      const deviceRatio = Math.min(window.devicePixelRatio || 1, 2);
-      const pixelBudgetRatio = Math.sqrt(MAX_CANVAS_BACKING_PIXELS / (nextWidth * nextHeight));
-      const ratio = Math.min(deviceRatio, Math.max(1, pixelBudgetRatio));
+      // Match the display's physical pixels, including fractional Windows scaling.
+      const ratio = window.devicePixelRatio || 1;
       const backingWidth = Math.max(1, Math.round(nextWidth * ratio));
       const backingHeight = Math.max(1, Math.round(nextHeight * ratio));
-      if (canvas.width !== backingWidth || canvas.height !== backingHeight) {
-        canvas.width = backingWidth;
-        canvas.height = backingHeight;
+      const scaleX = backingWidth / nextWidth;
+      if (cssWidth !== nextWidth || cssHeight !== nextHeight || canvas.width !== backingWidth || canvas.height !== backingHeight) {
+        for (const layer of layers) {
+          if (layer.width !== backingWidth) layer.width = backingWidth;
+          if (layer.height !== backingHeight) layer.height = backingHeight;
+        }
+        cssWidth = nextWidth;
+        cssHeight = nextHeight;
+        for (const layer of contexts) layer.setTransform(scaleX, 0, 0, backingHeight / cssHeight, 0, 0);
+        gridKey = '';
+        readoutKey = '';
+        // A change of CSS size and DPI can leave the backing dimensions unchanged.
+        if (hoverBounds || cursorsPainted) interactionContext!.clearRect(0, 0, cssWidth, cssHeight);
+        hoverBounds = undefined;
+        cursorsPainted = false;
       }
-      cssWidth = nextWidth;
-      cssHeight = nextHeight;
       const ctx = context!;
-      ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
       ctx.clearRect(0, 0, cssWidth, cssHeight);
 
       let animating = false;
@@ -1397,16 +1435,6 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
       const plot = plotGeometry();
       const accent = '#c5b9ff';
 
-      // Plot backdrop
-      ctx.save();
-      roundRectPath(ctx, plot.x, plot.y, plot.w, plot.h, 10);
-      const background = ctx.createLinearGradient(plot.x, plot.y, plot.x + plot.w, plot.y + plot.h);
-      background.addColorStop(0, 'rgba(9, 9, 14, 0.58)');
-      background.addColorStop(1, 'rgba(18, 16, 27, 0.46)');
-      ctx.fillStyle = background;
-      ctx.fill();
-      ctx.restore();
-
       const visibleDefs = SCOPE_CHANNELS.filter((channel) => visibleKeys.includes(channel.key));
       const visibleCount = visibleDefs.length;
       const showMinimum = enabledStatistics.includes('min');
@@ -1414,6 +1442,11 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
       const showAverage = enabledStatistics.includes('avg');
       const showRms = enabledStatistics.includes('rms');
       const showPeakToPeak = enabledStatistics.includes('peakToPeak');
+      const showStddev = enabledStatistics.includes('stddev');
+      const showAbsolutePeak = enabledStatistics.includes('absolutePeak');
+      const showCoefficientOfVariation = enabledStatistics.includes('coefficientOfVariation');
+      const showCrestFactor = enabledStatistics.includes('crestFactor');
+      const showWindowDelta = enabledStatistics.includes('windowDelta');
       const hasView = !paused || pausedEnd != null;
       const viewEnd = paused
         ? (pausedEnd != null ? pausedEnd - offset * 1000 : displayEnd || Date.now())
@@ -1423,52 +1456,31 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
       const arr = viewSamples();
       let first = 0;
       let end = 0;
-      if (hasView && arr.length >= 2) {
+      if (hasView && arr.length >= 1) {
         first = lowerBound(arr, viewStart);
         end = upperBound(arr, viewEnd);
       }
       const range = Math.max(0, end - first);
 
-      let frames: Array<{
-        key: ScopeChannelKey;
-        label: string;
-        unit: string;
-        color: string;
-        colorRgb: string;
-        decimals: number;
-        lane: LaneInfo | null;
-        count: number;
-      }> = [];
-      let nextStats = createEmptyStatsMap();
-      let summaryText = '';
+      const frames: TraceFrame[] = [];
+      const nextStats = createEmptyStatsMap();
+      const drawStackedLabels = overlay <= 0.01;
+      clipPlot(ctx);
 
-      // Grid and plot content are clipped to the rounded plot area.
-      ctx.save();
-      roundRectPath(ctx, plot.x, plot.y, plot.w, plot.h, 10);
-      ctx.clip();
+      const timeSpan = Math.max(1, viewEnd - viewStart);
+      const columns = Math.max(8, Math.round(plot.w * scaleX));
+      const rolling = currentWindow >= DIRECT_FOLLOW_SECONDS && !zoomAnim && range > 1500;
+      const traceView: ScopeTraceView = {
+        samples: arr, first, end, startMs: viewStart, spanMs: timeSpan, columns,
+        channels: visibleDefs, statistics: enabledStatistics, rolling,
+      };
+      const useGPU = gpu.available;
+      const aggregators = history.update(traceView, !useGPU);
+      const canDraw = aggregators.some((agg) => agg.count > 0);
+      if (!canDraw) gpu.clear();
+      lastLanes = new Map();
 
-      if (showGrid) {
-        ctx.strokeStyle = 'rgba(221, 215, 240, 0.055)';
-        ctx.lineWidth = 1;
-        for (let index = 0; index <= 10; index += 1) {
-          const x = plot.x + (plot.w * index) / 10;
-          ctx.beginPath();
-          ctx.moveTo(x, plot.y);
-          ctx.lineTo(x, plot.y + plot.h);
-          ctx.stroke();
-        }
-        for (let index = 0; index <= 6; index += 1) {
-          const y = plot.y + (plot.h * index) / 6;
-          ctx.beginPath();
-          ctx.moveTo(plot.x, y);
-          ctx.lineTo(plot.x + plot.w, y);
-          ctx.stroke();
-        }
-      }
-
-      const canDraw = visibleCount > 0 && range >= 1 && arr.length >= 2;
-      if (!canDraw) lastLanes = new Map();
-
+      let gpuPainted = false;
       if (visibleCount === 0) {
         ctx.font = '14px "Segoe UI Variable", "Segoe UI", sans-serif';
         ctx.fillStyle = '#8a8695';
@@ -1478,13 +1490,6 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
       } else if (!canDraw) {
         const idle = !paused && !reducedMotion;
         if (idle) {
-          if (now - lastIdlePaint < 32 && animating === false) {
-            // Keep the idle sweep around 30 fps instead of spinning at full refresh rate.
-            ctx.restore();
-            updateMeta(now, nextStats, `${formatDuration(targetWindow)} / 屏`, '');
-            return true;
-          }
-          lastIdlePaint = now;
           const phase = ((now / 1000) % 3.2) / 3.2;
           const beamX = plot.x + phase * plot.w;
           const beamWidth = plot.w * 0.18;
@@ -1507,139 +1512,13 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
         ctx.textBaseline = 'middle';
         ctx.fillText(paused ? '当前视窗无数据' : '等待遥测数据…', plot.x + plot.w / 2, plot.y + plot.h / 2 + (idle ? 24 : 0));
       } else {
-        const timeSpan = Math.max(1, viewEnd - viewStart);
-        const columns = Math.max(8, Math.min(MAX_COLUMNS, Math.floor(plot.w)));
-        lastLanes = new Map();
         const spacing = (plot.h / visibleCount) * (1 - overlay);
         const laneHeight = spacing + plot.h * overlay;
         const focus = !stacked && highlight && visibleKeys.includes(highlight) ? highlight : null;
-        const drawStackedLabels = overlay <= 0.01;
 
-        frames = [];
-        const aggregators: ColumnAggregator[] = visibleDefs.map((def) => ({
-          key: def.key,
-          channelIndex: CHANNEL_INDEX[def.key],
-          buffer: getBuffers(def.key, columns),
-          count: 0,
-          sum: 0,
-          sumSq: 0,
-          min: Number.POSITIVE_INFINITY,
-          max: Number.NEGATIVE_INFINITY,
-          last: null,
-          lastTime: Number.NEGATIVE_INFINITY,
-        }));
-
-        const ingestSample = (index: number): void => {
-          const sample = arr[index];
-          const sampleTime = sample.sampledAt!;
-          const column = clamp(Math.floor(((sampleTime - viewStart) / timeSpan) * (columns - 1)), 0, columns - 1);
-          for (let ai = 0; ai < aggregators.length; ai += 1) {
-            const agg = aggregators[ai];
-            const buffer = agg.buffer;
-            buffer.seen[column] += 1;
-            const value = channelValueAt(agg.channelIndex, sample);
-            if (value == null) continue;
-            if (buffer.finite[column] === 0) {
-              buffer.min[column] = value;
-              buffer.max[column] = value;
-              buffer.minTime[column] = sampleTime;
-              buffer.maxTime[column] = sampleTime;
-            } else {
-              if (value < buffer.min[column]) {
-                buffer.min[column] = value;
-                buffer.minTime[column] = sampleTime;
-              }
-              if (value > buffer.max[column]) {
-                buffer.max[column] = value;
-                buffer.maxTime[column] = sampleTime;
-              }
-            }
-            buffer.finite[column] += 1;
-            agg.count += 1;
-            if (calculateAverage) agg.sum += value;
-            if (calculateRms) agg.sumSq += value * value;
-            if (value < agg.min) agg.min = value;
-            if (value > agg.max) agg.max = value;
-            if (sampleTime >= agg.lastTime) {
-              agg.lastTime = sampleTime;
-              agg.last = value;
-            }
-          }
-        };
-
-        const bucketFitsColumn = BUCKET_MS <= timeSpan / Math.max(1, columns - 1);
-        if (range > Math.max(1500, columns * 2) && bucketFitsColumn) {
-          if (bucketCache === null || !cacheMatchesSamples(bucketCache, arr)) {
-            bucketCache = buildBucketCache(arr, calculateAverage, calculateRms);
-          }
-          const cache = bucketCache;
-          const viewFirstBucket = Math.floor(viewStart / BUCKET_MS);
-          const viewLastBucket = Math.floor(viewEnd / BUCKET_MS);
-          const oldestBucket = Math.floor(arr[0].sampledAt! / BUCKET_MS);
-          const startBucket = Math.max(viewFirstBucket, oldestBucket);
-          const endBucket = viewLastBucket;
-          for (let bucketId = startBucket; bucketId <= endBucket; bucketId += 1) {
-            if (bucketId === startBucket || bucketId === endBucket) {
-              const bucketStart = bucketId * BUCKET_MS;
-              const bucketEnd = bucketStart + BUCKET_MS;
-              const lo = Math.max(first, lowerBound(arr, Math.max(viewStart, bucketStart)));
-              const hi = bucketEnd <= viewEnd
-                ? Math.min(end, lowerBound(arr, bucketEnd))
-                : Math.min(end, upperBound(arr, viewEnd));
-              for (let index = lo; index < hi; index += 1) ingestSample(index);
-              continue;
-            }
-            const bucket = cache.buckets.get(bucketId);
-            if (!bucket || bucket.totalSeen === 0) continue;
-            const midpoint = (bucketId + 0.5) * BUCKET_MS;
-            const column = clamp(Math.floor(((midpoint - viewStart) / timeSpan) * (columns - 1)), 0, columns - 1);
-            const data = bucket.data;
-            for (let ai = 0; ai < aggregators.length; ai += 1) {
-              const agg = aggregators[ai];
-              const buffer = agg.buffer;
-              buffer.seen[column] += bucket.totalSeen;
-              const base = agg.channelIndex * BUCKET_STRIDE;
-              const count = data[base + BUCKET_COUNT];
-              if (count <= 0) continue;
-              const bucketMin = data[base + BUCKET_MIN];
-              const bucketMax = data[base + BUCKET_MAX];
-              const bucketMinTime = data[base + BUCKET_MIN_TIME];
-              const bucketMaxTime = data[base + BUCKET_MAX_TIME];
-              if (buffer.finite[column] === 0) {
-                buffer.min[column] = bucketMin;
-                buffer.max[column] = bucketMax;
-                buffer.minTime[column] = bucketMinTime;
-                buffer.maxTime[column] = bucketMaxTime;
-              } else {
-                if (bucketMin < buffer.min[column]) {
-                  buffer.min[column] = bucketMin;
-                  buffer.minTime[column] = bucketMinTime;
-                }
-                if (bucketMax > buffer.max[column]) {
-                  buffer.max[column] = bucketMax;
-                  buffer.maxTime[column] = bucketMaxTime;
-                }
-              }
-              buffer.finite[column] += count;
-              agg.count += count;
-              if (calculateAverage) agg.sum += data[base + BUCKET_SUM];
-              if (calculateRms) agg.sumSq += data[base + BUCKET_SUM_SQ];
-              if (bucketMin < agg.min) agg.min = bucketMin;
-              if (bucketMax > agg.max) agg.max = bucketMax;
-              const lastTime = data[base + BUCKET_LAST_TIME];
-              if (lastTime >= agg.lastTime) {
-                agg.lastTime = lastTime;
-                agg.last = data[base + BUCKET_LAST];
-              }
-            }
-          }
-        } else {
-          for (let index = first; index < end; index += 1) ingestSample(index);
-        }
-
-        let laneIndex = 0;
-        for (const agg of aggregators) {
-          const def = SCOPE_CHANNELS[agg.channelIndex];
+        for (let laneIndex = 0; laneIndex < aggregators.length; laneIndex += 1) {
+          const agg = aggregators[laneIndex];
+          const def = visibleDefs[laneIndex];
           const count = agg.count;
           const laneTop = plot.y + laneIndex * spacing;
           const laneBottom = laneTop + laneHeight;
@@ -1647,6 +1526,7 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
           if (count > 0) {
             const minimum = agg.min;
             const maximum = agg.max;
+            const absolutePeak = Math.max(Math.abs(minimum), Math.abs(maximum));
             const span = maximum - minimum;
             let low = minimum;
             let high = maximum;
@@ -1673,81 +1553,56 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
               avg: showAverage ? agg.sum / count : null,
               rms: showRms ? Math.sqrt(agg.sumSq / count) : null,
               peakToPeak: showPeakToPeak ? maximum - minimum : null,
+              stddev: showStddev ? Math.sqrt(Math.max(0, agg.m2 / count)) : null,
+              absolutePeak: showAbsolutePeak ? absolutePeak : null,
+              coefficientOfVariation: showCoefficientOfVariation && Math.abs(agg.mean) > absolutePeak * 1e-12
+                ? Math.sqrt(Math.max(0, agg.m2 / count)) / Math.abs(agg.mean) * 100 : null,
+              crestFactor: showCrestFactor && Math.sqrt(agg.sumSq / count) > absolutePeak * 1e-12
+                ? absolutePeak / Math.sqrt(agg.sumSq / count) : null,
+              windowDelta: showWindowDelta && agg.first != null && agg.last != null ? agg.last - agg.first : null,
               count,
             };
           }
-          laneIndex += 1;
-          frames.push({
-            key: def.key, label: def.label, unit: def.unit, color: def.color, colorRgb: def.colorRgb,
-            decimals: def.decimals, lane, count,
-          });
+          const dim = focus !== null && def.key !== focus && overlay > 0.5;
+          const lineWidth = dim ? 1.4 : focus === def.key ? 2.3 : 1.7;
+          frames.push({ key: def.key, lane, dim, lineWidth, glow: !dim && columns < GLOW_MAX_COLUMNS });
         }
 
-        // Seed Y cursors once a lane exists.
-        if (showCursors && seedY) {
-          const lane = lastLanes.get(cursorChannel);
-          if (lane && lane.high > lane.low) {
-            const span = lane.high - lane.low;
-            cursorY1 = lane.low + (span * 2) / 3;
-            cursorY2 = lane.low + span / 3;
-            seedY = false;
-          }
+        // Render waveforms and head markers. Labels and grid have their own layers.
+        if (useGPU) {
+          gpuPainted = gpu.paint(traceView, frames, history.retained, cssWidth, cssHeight, backingWidth, backingHeight);
+          // Allocation or context loss can occur mid-frame. Build the fallback
+          // cells now, without waiting for a new sample (the view may be paused).
+          if (!gpuPainted) history.update(traceView);
         }
-
-        // Traces, lane separators and labels.
-        for (const frame of frames) {
-          if (frame.count === 0 || !frame.lane) continue;
+        for (let channel = 0; channel < frames.length; channel += 1) {
+          const frame = frames[channel];
+          if (!frame.lane) continue;
           const def = SCOPE_CHANNEL_BY_KEY[frame.key];
-          const buffer = buffers.get(frame.key)!;
           const lane = frame.lane;
           const laneSpan = Math.max(1e-9, lane.high - lane.low);
           const laneHeightPixels = Math.max(1, lane.bottom - lane.top);
-          const dim = focus !== null && frame.key !== focus && overlay > 0.5;
           ctx.save();
-          if (dim) ctx.globalAlpha = 0.17;
-          ctx.beginPath();
-          let started = false;
-          for (let column = 0; column < columns; column += 1) {
-            if (buffer.finite[column] === 0) {
-              if (buffer.seen[column] > 0) started = false;
-              continue;
-            }
-            const x = plot.x + (column * plot.w) / Math.max(1, columns - 1);
-            const yMin = clamp(lane.bottom - ((buffer.min[column] - lane.low) / laneSpan) * laneHeightPixels, lane.top, lane.bottom);
-            const yMax = clamp(lane.bottom - ((buffer.max[column] - lane.low) / laneSpan) * laneHeightPixels, lane.top, lane.bottom);
-            const minFirst = buffer.minTime[column] <= buffer.maxTime[column];
-            const firstY = minFirst ? yMin : yMax;
-            const lastY = minFirst ? yMax : yMin;
-            if (!started) {
-              ctx.moveTo(x, firstY);
-              started = true;
-            } else {
-              ctx.lineTo(x, firstY);
-            }
-            if (Math.abs(lastY - firstY) > 0.05) {
-              ctx.lineTo(x, lastY);
-            }
+          if (frame.dim) ctx.globalAlpha = 0.17;
+          if (yOverrides.has(frame.key)) {
+            ctx.beginPath();
+            ctx.rect(lane.left, lane.top, lane.right - lane.left, lane.bottom - lane.top);
+            ctx.clip();
           }
-          ctx.lineJoin = 'round';
-          ctx.lineCap = 'round';
-          if (!dim && columns < GLOW_MAX_COLUMNS) {
-            ctx.strokeStyle = `rgba(${frame.colorRgb}, 0.15)`;
-            ctx.lineWidth = 4.6;
-            ctx.stroke();
+          if (!gpuPainted) {
+            history.paint(ctx, channel, lane, scaleX, backingHeight / cssHeight, frame.lineWidth,
+              frame.glow, !layoutAnim);
           }
-          ctx.strokeStyle = def.color;
-          ctx.lineWidth = dim ? 1.4 : focus === frame.key ? 2.3 : 1.7;
-          ctx.stroke();
 
           // Live head dot.
           const headSample = arr[end - 1];
           const headValue = def.selector(headSample);
-          if (headValue != null && Number.isFinite(headValue)) {
+          if (headValue != null && headValue >= lane.low && headValue <= lane.high) {
             const headX = plot.x + clamp((headSample.sampledAt! - viewStart) / timeSpan, 0, 1) * plot.w;
-            const headY = clamp(lane.bottom - ((headValue - lane.low) / laneSpan) * laneHeightPixels, lane.top, lane.bottom);
+            const headY = lane.bottom - ((headValue - lane.low) / laneSpan) * laneHeightPixels;
             ctx.beginPath();
             ctx.arc(headX, headY, 7, 0, Math.PI * 2);
-            ctx.fillStyle = `rgba(${frame.colorRgb}, 0.26)`;
+            ctx.fillStyle = `rgba(${def.colorRgb}, 0.26)`;
             ctx.fill();
             ctx.beginPath();
             ctx.arc(headX, headY, 3.2, 0, Math.PI * 2);
@@ -1759,78 +1614,11 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
             ctx.fill();
           }
           ctx.restore();
-
-          if (drawStackedLabels) {
-            if (showGrid) {
-              ctx.strokeStyle = 'rgba(221, 215, 240, 0.07)';
-              ctx.lineWidth = 1;
-              ctx.beginPath();
-              ctx.moveTo(plot.x, lane.top);
-              ctx.lineTo(plot.x + plot.w, lane.top);
-              ctx.stroke();
-            }
-            const laneRange = lane.high - lane.low;
-            const manualY = yOverrides.has(frame.key) ? ' · Y手动' : '';
-            const stat = nextStats[frame.key];
-            const readout = `${def.label}${manualY}  ${formatChannelValue(def, stat.last)} ${def.unit} · 最小 ${formatChannelValue(def, stat.min)} · 最大 ${formatChannelValue(def, stat.max)} · 平均 ${formatChannelValue(def, stat.avg)} · 有效值 ${formatChannelValue(def, stat.rms)}`;
-            const compactLane = laneHeightPixels < 40;
-            const rowHeight = compactLane ? 10 : 16;
-            const rowTop = lane.top + (compactLane ? 1 : 4);
-            const rowY = rowTop + rowHeight / 2;
-            ctx.font = `${compactLane ? 8 : 10}px "Cascadia Mono", Consolas, monospace`;
-            ctx.textAlign = 'left';
-            ctx.textBaseline = 'middle';
-
-            const axisText = `Y上限 ${formatRangeValue(lane.high, laneRange)} ${def.unit}`;
-            const axisWidth = Math.min(ctx.measureText(axisText).width + 12, Math.max(1, plot.w - 10));
-            const readoutMaxWidth = Math.max(1, plot.w - axisWidth - 34);
-            const readoutWidth = Math.min(ctx.measureText(readout).width, readoutMaxWidth);
-            roundRectPath(ctx, plot.x + 5, rowTop, readoutWidth + 18, rowHeight, compactLane ? 3 : 5);
-            ctx.fillStyle = 'rgba(9, 9, 14, 0.76)';
-            ctx.fill();
-            ctx.beginPath();
-            ctx.arc(plot.x + 11, rowY, compactLane ? 2 : 2.5, 0, Math.PI * 2);
-            ctx.fillStyle = def.color;
-            ctx.fill();
-            ctx.fillStyle = '#ddd9ea';
-            ctx.fillText(readout, plot.x + 17, rowY, readoutMaxWidth);
-
-            roundRectPath(ctx, plot.x + plot.w - axisWidth - 5, rowTop, axisWidth, rowHeight, compactLane ? 3 : 5);
-            ctx.fillStyle = 'rgba(9, 9, 14, 0.68)';
-            ctx.fill();
-            ctx.textAlign = 'right';
-            ctx.fillStyle = '#b7b2c6';
-            ctx.fillText(axisText, plot.x + plot.w - 11, rowY, Math.max(1, axisWidth - 12));
-
-            const bottomText = formatRangeValue(lane.low, laneRange);
-            const bottomWidth = Math.min(ctx.measureText(bottomText).width + 12, Math.max(1, plot.w - 10));
-            const bottomHeight = compactLane ? 10 : 16;
-            const bottomTop = lane.bottom - bottomHeight - (compactLane ? 1 : 4);
-            roundRectPath(ctx, plot.x + 5, bottomTop, bottomWidth, bottomHeight, compactLane ? 3 : 5);
-            ctx.fillStyle = 'rgba(9, 9, 14, 0.58)';
-            ctx.fill();
-            ctx.textAlign = 'left';
-            ctx.fillStyle = 'rgba(160, 155, 178, 0.9)';
-            ctx.fillText(bottomText, plot.x + 11, bottomTop + bottomHeight / 2, Math.max(1, bottomWidth - 12));
-          }
         }
-
-        // Hover readout dots and tooltip.
-        drawHoverTooltip(ctx, plot, first, end, viewStart, viewEnd, frames);
       }
 
-      // Cursor handles and summary.
-      cursorGeometry = {};
-      if (showCursors && canDraw) {
-        drawCursorX(ctx, plot, cursorAgeA, 'X1', accent);
-        drawCursorX(ctx, plot, cursorAgeB, 'X2', accent);
-        const activeLane = lastLanes.get(cursorChannel);
-        if (activeLane) {
-          drawCursorY(ctx, activeLane, cursorY1, 'Y1', accent);
-          drawCursorY(ctx, activeLane, cursorY2, 'Y2', accent);
-        }
-        summaryText = buildCursorSummary(first, end, viewEnd, newestRef, range);
-      }
+      const renderer = gpuPainted ? 'webgl2' : 'canvas2d';
+      if (canvas.dataset.renderer !== renderer) canvas.dataset.renderer = renderer;
 
       // Zoom marker.
       if (zoomAnim) {
@@ -1863,72 +1651,54 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
         ctx.restore();
       }
 
-
       ctx.restore(); // end plot clip
 
-      // Plot border.
-      roundRectPath(ctx, plot.x, plot.y, plot.w, plot.h, 10);
-      ctx.strokeStyle = 'rgba(221, 215, 240, 0.11)';
-      ctx.lineWidth = 1;
-      ctx.stroke();
-
-      // Time axis labels.
-      ctx.font = '12px "Cascadia Mono", Consolas, monospace';
-      ctx.fillStyle = '#8d889b';
-      ctx.textBaseline = 'top';
-      const axisOffset = paused ? offset : 0;
-      for (let index = 0; index <= 5; index += 1) {
-        const fraction = index / 5;
-        const x = plot.x + plot.w * fraction;
-        const age = axisOffset + currentWindow * (1 - fraction);
-        const label = index === 5 && age < 0.0005
-          ? (paused || offset > 0 ? '0 s' : '现在')
-          : formatAxisAge(age);
-        if (index === 0) ctx.textAlign = 'left';
-        else if (index === 5) ctx.textAlign = 'right';
-        else ctx.textAlign = 'center';
-        ctx.fillText(label, x, plot.y + plot.h + 9);
-      }
-
+      painted = {
+        samples: arr, first, end, viewStart, viewEnd, newestRef, frames,
+        paused, offset, windowSeconds: currentWindow, stackedLabels: drawStackedLabels,
+      };
+      drawGrid(painted);
+      drawReadouts(painted, nextStats);
+      // Hover readout dots and tooltip.
+      drawInteraction(painted);
       if (visibleCount > 0 && canDraw) {
         const rate = range > 1
           ? (range - 1) / Math.max(0.001, (arr[end - 1].sampledAt! - arr[first].sampledAt!) / 1000)
           : 0;
         const info = `${formatDuration(targetWindow)} / 屏${rate > 0 ? ` · ${Number(rate.toFixed(1))} Hz · ${range} 点` : ''}`;
-        updateMeta(now, nextStats, info, summaryText);
+        updateMeta(now, nextStats, info);
       } else {
-        updateMeta(now, nextStats, `${formatDuration(targetWindow)} / 屏`, '');
+        updateMeta(now, nextStats, `${formatDuration(targetWindow)} / 屏`);
       }
 
       return animating;
     }
 
-    function updateMeta(now: number, nextStats: ScopeStatsMap, info: string, summary: string): void {
-      if (summary !== lastSummary) {
-        lastSummary = summary;
-        if (summaryElement) summaryElement.textContent = summary;
-      }
+    function updateMeta(now: number, nextStats: ScopeStatsMap, info: string): void {
+      // Publish the most recently painted frame, not another full canvas redraw.
+      pendingMeta = { stats: nextStats, info };
+      if (metaTimer !== null) return;
+      const delay = META_UPDATE_INTERVAL - (now - lastMetaAt);
+      if (delay <= 0) publishMeta();
+      else metaTimer = window.setTimeout(publishMeta, delay);
+    }
+
+    function publishMeta(): void {
+      metaTimer = null;
+      if (disposed || !pendingMeta) return;
+      const { stats: nextStats, info } = pendingMeta;
+      pendingMeta = null;
       const statsChanged = !statsMapsEqual(nextStats, lastStats);
       const infoChanged = info !== lastViewInfo;
       if (!statsChanged && !infoChanged) return;
-      if (now - lastMetaAt >= META_UPDATE_INTERVAL) {
-        lastMetaAt = now;
-        if (statsChanged) {
-          lastStats = nextStats;
-          callbacksRef.current.onStats(nextStats);
-        }
-        if (infoChanged) {
-          lastViewInfo = info;
-          callbacksRef.current.onViewInfo(info);
-        }
-        return;
+      lastMetaAt = performance.now();
+      if (statsChanged) {
+        lastStats = nextStats;
+        callbacksRef.current.onStats(nextStats);
       }
-      if (metaTimer === null) {
-        const delay = Math.max(0, META_UPDATE_INTERVAL - (now - lastMetaAt));
-        metaTimer = window.setTimeout(() => {
-          metaTimer = null;
-          scheduleDraw();
-        }, delay);
+      if (infoChanged) {
+        lastViewInfo = info;
+        callbacksRef.current.onViewInfo(info);
       }
     }
 
@@ -1938,10 +1708,17 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
       cursorAgeB = offset + currentWindow * 0.3;
       seedY = true;
     }
-    scheduleDraw();
-
     const observer = new ResizeObserver(() => scheduleDraw());
     observer.observe(host);
+    // Switching monitors can change DPR without resizing a paused chart's CSS box.
+    let resolution: MediaQueryList | undefined;
+    function watchResolution(): void {
+      resolution?.removeEventListener('change', watchResolution);
+      resolution = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+      resolution.addEventListener('change', watchResolution);
+      scheduleDraw();
+    }
+    watchResolution();
 
     canvas.addEventListener('pointerdown', onPointerDown);
     canvas.addEventListener('pointermove', onPointerMove);
@@ -1965,6 +1742,9 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
     return () => {
       disposed = true;
       observer.disconnect();
+      gpu.dispose();
+      history.reset();
+      resolution?.removeEventListener('change', watchResolution);
       if (rafId !== null) window.cancelAnimationFrame(rafId);
       if (metaTimer !== null) window.clearTimeout(metaTimer);
       canvas.removeEventListener('pointerdown', onPointerDown);
@@ -1993,12 +1773,17 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
   return (
     <div className="scope-chart-frame">
       <div className="scope-chart-stage" ref={hostRef}>
+        <canvas ref={gridRef} data-layer="grid" aria-hidden="true" />
+        <canvas ref={gpuRef} data-layer="gpu" aria-hidden="true"
+          style={{ clipPath: `inset(${PLOT_TOP}px ${PLOT_RIGHT}px ${PLOT_BOTTOM}px ${PLOT_LEFT}px round 10px)` }} />
         <canvas
           ref={canvasRef}
           className="scope-canvas"
           role="img"
           aria-label="多通道示波器：滚轮缩放，按住拖动平移，双击回到实时，支持 X/Y 游标测量"
         />
+        <canvas ref={readoutRef} data-layer="readout" aria-hidden="true" />
+        <canvas ref={interactionRef} data-layer="interaction" aria-hidden="true" />
       </div>
       <div className="scope-cursor-summary" ref={summaryRef} />
     </div>

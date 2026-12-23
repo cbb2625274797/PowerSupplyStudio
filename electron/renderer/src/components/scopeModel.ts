@@ -111,7 +111,7 @@ export function formatClock(ms: number): string {
   return `${hours}:${minutes}:${seconds}.${millis}`;
 }
 
-export type ScopeStatisticKey = 'min' | 'max' | 'avg' | 'rms' | 'peakToPeak';
+export type ScopeStatisticKey = 'min' | 'max' | 'avg' | 'rms' | 'peakToPeak' | 'stddev' | 'absolutePeak' | 'coefficientOfVariation' | 'crestFactor' | 'windowDelta';
 
 export const SCOPE_STATISTICS: ReadonlyArray<{ key: ScopeStatisticKey; label: string }> = [
   { key: 'min', label: '最小值' },
@@ -119,9 +119,14 @@ export const SCOPE_STATISTICS: ReadonlyArray<{ key: ScopeStatisticKey; label: st
   { key: 'avg', label: '平均值' },
   { key: 'rms', label: '有效值' },
   { key: 'peakToPeak', label: '峰峰值' },
+  { key: 'stddev', label: '标准差 / AC RMS' },
+  { key: 'absolutePeak', label: '绝对峰值' },
+  { key: 'coefficientOfVariation', label: '变异系数' },
+  { key: 'crestFactor', label: '峰值因数' },
+  { key: 'windowDelta', label: '窗内变化' },
 ];
 
-export const DEFAULT_SCOPE_STATISTICS: ScopeStatisticKey[] = SCOPE_STATISTICS.map((statistic) => statistic.key);
+export const DEFAULT_SCOPE_STATISTICS: ScopeStatisticKey[] = ['min', 'max', 'avg', 'rms', 'peakToPeak'];
 
 export interface ScopeChannelStats {
   last: number | null;
@@ -130,6 +135,11 @@ export interface ScopeChannelStats {
   avg: number | null;
   rms: number | null;
   peakToPeak: number | null;
+  stddev: number | null;
+  absolutePeak: number | null;
+  coefficientOfVariation: number | null;
+  crestFactor: number | null;
+  windowDelta: number | null;
   count: number;
 }
 
@@ -142,8 +152,20 @@ export const EMPTY_CHANNEL_STATS: ScopeChannelStats = {
   avg: null,
   rms: null,
   peakToPeak: null,
+  stddev: null,
+  absolutePeak: null,
+  coefficientOfVariation: null,
+  crestFactor: null,
+  windowDelta: null,
   count: 0,
 };
+
+export function formatStatisticValue(channel: ScopeChannelDef, key: ScopeStatisticKey, value: number | null | undefined): string {
+  if (value == null || !Number.isFinite(value)) return '--';
+  if (key === 'coefficientOfVariation') return `${value.toFixed(2)}%`;
+  if (key === 'crestFactor') return value.toFixed(3);
+  return `${value.toFixed(channel.decimals)} ${channel.unit}`;
+}
 
 export function createEmptyStatsMap(): ScopeStatsMap {
   return SCOPE_CHANNELS.reduce((result, channel) => {
@@ -162,6 +184,11 @@ export function statsMapsEqual(a: ScopeStatsMap, b: ScopeStatsMap): boolean {
       && Object.is(left.max, right.max)
       && Object.is(left.avg, right.avg)
       && Object.is(left.rms, right.rms)
-      && Object.is(left.peakToPeak, right.peakToPeak);
+      && Object.is(left.peakToPeak, right.peakToPeak)
+      && Object.is(left.stddev, right.stddev)
+      && Object.is(left.absolutePeak, right.absolutePeak)
+      && Object.is(left.coefficientOfVariation, right.coefficientOfVariation)
+      && Object.is(left.crestFactor, right.crestFactor)
+      && Object.is(left.windowDelta, right.windowDelta);
   });
 }

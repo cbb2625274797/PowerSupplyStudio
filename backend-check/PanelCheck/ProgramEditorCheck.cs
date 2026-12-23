@@ -154,10 +154,10 @@ internal static partial class Program
             host.Show();
             editor.UpdateLayout();
             await Dispatcher.Yield(DispatcherPriority.ContextIdle);
-            var endOutputCheckBox = Visuals<CheckBox>(editor).Single(checkBox =>
-                checkBox.GetBindingExpression(CheckBox.IsCheckedProperty)?.ParentBinding.Path.Path == "Automation.Sequence.OutputOffAtEnd");
-            Check(!sequence.OutputOffAtEnd && endOutputCheckBox.IsChecked == false,
-                "new sequences leave the end-output option unchecked in the bound editor");
+            Check(Visuals<TextBlock>(editor).Any(text => text.Text == "自然完成恢复运行前状态") &&
+                  !Visuals<CheckBox>(editor).Any(checkBox =>
+                      checkBox.GetBindingExpression(CheckBox.IsCheckedProperty)?.ParentBinding.Path.Path == "Automation.Sequence.OutputOffAtEnd"),
+                "sequence editor describes startup-state restoration instead of offering the legacy output option");
             var lists = Visuals<ListBox>(editor).ToArray();
             var groupList = lists.Single(list => list.ItemsSource == sequence.Groups);
             var stepItems = Visuals<ItemsControl>(editor).Single(items => items.ItemsSource == group.Steps);

@@ -1,4 +1,7 @@
-import { app, BrowserWindow, ipcMain, protocol } from 'electron';
+import { app, BrowserWindow, clipboard, ipcMain, protocol } from 'electron';
+import { copyText, makeAgentPrompt } from './src/agentAccess';
+import { createDp200Bridge, Dp200Error, dp200HostError } from './src/dp200Bridge';
+import type { AgentCopyStatus, Dp200Api, Dp200Reply } from './src/shared/pss';
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import type {
@@ -13,6 +16,7 @@ import type {
   Telemetry,
   TelemetrySample,
   TriggerCapture,
+  TriggerSamples,
   TriggerConfig,
   TriggerStatus,
 } from './src/shared/pss';
@@ -23,7 +27,7 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_SCHEME = 'pss';
-const DEV_RENDERER_ORIGIN = process.env.ELECTRON_RENDERER_URL
+const DEV_RENDERER_ORIGIN = !app.isPackaged && process.env.ELECTRON_RENDERER_URL
   ? new URL(process.env.ELECTRON_RENDERER_URL).origin
   : null;
 const PRODUCTION_CSP = [
@@ -46,11 +50,9 @@ protocol.registerSchemesAsPrivileged([
   },
 ]);
 
-/**
- * Integration seam for the backend host process. A future adapter can implement
- * this interface; this scaffold deliberately has no network or device adapter.
- */
 interface HostBridge {
+  readonly dp200: Dp200Api;
+  getApiVersion(): Promise<string>;
   getState(): Promise<AppState>;
   getLatest(): Promise<Telemetry | null>;
   getSamples(query?: SampleQuery): Promise<import('./src/shared/pss').TelemetryBatch>;
@@ -62,12 +64,15 @@ interface HostBridge {
   getTriggerConfig(): Promise<TriggerConfig | null>;
   getTriggerStatus(): Promise<TriggerStatus>;
   getTriggerCaptures(): Promise<TriggerCapture[]>;
+  getTriggerSamples(captureId: string, cursor: number, limit: number): Promise<TriggerSamples>;
   action(action: HostAction): Promise<ActionResult>;
 }
 
 interface HostBootstrapCredentials {
   endpoint: string;
   token: string;
+  desktopTools: boolean;
+  instanceId: string | null;
 }
 
 interface ApiState {
@@ -82,9 +87,12 @@ interface ApiState {
   isScanning: boolean;
   isBusy: boolean;
   isRecording: boolean;
+  recordingFileName?: string | null;
+  replayFileName?: string | null;
   isAutomationRunning: boolean;
   model: string | null;
   transport: string | null;
+  maskedSerial: string | null;
   fault: string | null;
   outputOn: boolean | null;
   voltageSetpoint: number | null;
@@ -112,7 +120,11 @@ function timestamp(value: unknown): number | null {
 function mapTelemetry(value: unknown): Telemetry | null {
   if (value == null) return null;
   const sample = record(value);
+  const modes = ['Off', 'Cv', 'Cc', 'Fault'];
+  const mode = sample.mode;
   return {
+    mode: typeof mode === 'number' && Number.isInteger(mode) ? modes[mode] ?? null
+      : typeof mode === 'string' && modes.includes(mode) ? mode : null,
     voltageV: typeof sample.voltage === 'number' ? sample.voltage : null,
     currentA: typeof sample.current === 'number' ? sample.current : null,
     powerW: typeof sample.power === 'number' ? sample.power : null,
@@ -142,8 +154,13 @@ function mapState(value: unknown): AppState {
     fault: fault ? { active: true, code: 'FAULT', message: fault, occurredAt: null } : { active: false, code: null, message: null, occurredAt: null },
     outputEnabled: state.outputOn,
     setpoint: state.voltageSetpoint == null || state.currentSetpoint == null ? null : { voltageV: state.voltageSetpoint, currentLimitA: state.currentSetpoint },
-    protections: state.limits ? { ovpV: state.limits.ovp, ocpA: state.limits.ocp, otpC: null } : null,
+    protections: state.limits ? { ovpV: state.limits.ovp, ocpA: state.limits.ocp, oppW: state.limits.opp, otpC: null } : null,
+    transport: state.transport ?? null,
+    maskedSerial: state.maskedSerial ?? null,
+    sampleRateHz: Number.isFinite(state.sampleRateHz) ? state.sampleRateHz : null,
     recording: state.isRecording,
+    recordingFileName: state.isRecording ? state.recordingFileName ?? null : null,
+    replayFileName: state.isReplaying ? state.replayFileName ?? null : null,
     capturedAt: Date.now(),
     sessionId: state.sessionId && state.sessionId !== 'none' ? state.sessionId : null,
     sourceKind: state.sourceKind,
@@ -159,14 +176,29 @@ function mapState(value: unknown): AppState {
   };
 }
 
+function checkCaptureId(id: unknown): asserts id is string {
+  if (typeof id !== 'string' || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id) || !/[1-9a-f]/i.test(id))
+    throw new Error('无效的捕获编号。');
+}
+
+// JSON key order is immaterial; group and step order is significant.
+function sameProgram(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object' || Array.isArray(a) !== Array.isArray(b)) return false;
+  return Object.keys(a).length === Object.keys(b).length && Object.entries(a).every(([key, value]) =>
+    Object.hasOwn(b, key) && sameProgram(value, (b as Record<string, unknown>)[key]));
+}
+
 class HttpHostBridge implements HostBridge {
   private state: AppState | null = null;
   private cursor = 0;
   private epoch: string | null = null;
 
+  readonly dp200 = createDp200Bridge((path, method, body) => this.request(path, method, body, method === 'PUT', true));
+
   constructor(private readonly credentials: HostBootstrapCredentials) {}
 
-  private async request(pathname: string, method = 'GET', body?: unknown, idempotent = false): Promise<unknown> {
+  private async request(pathname: string, method = 'GET', body?: unknown, idempotent = false, dp200 = false): Promise<unknown> {
     const url = new URL(pathname, this.credentials.endpoint);
     if (url.origin !== new URL(this.credentials.endpoint).origin || url.hostname !== '127.0.0.1' || url.protocol !== 'http:')
       throw new Error('宿主桥接拒绝了非本地回环地址。');
@@ -188,11 +220,19 @@ class HttpHostBridge implements HostBridge {
     const text = await response.text();
     let payload: unknown;
     try { payload = text ? JSON.parse(text) as unknown : null; } catch { throw new Error('本地宿主服务返回了无效 JSON。'); }
+    if (dp200 && response.status !== 200) throw dp200HostError(record(payload).code);
     if (!response.ok) {
       const error = record(payload);
       throw new Error(typeof error.message === 'string' ? error.message : `本地宿主请求失败（${response.status}）。`);
     }
     return payload;
+  }
+
+  async getApiVersion(): Promise<string> {
+    const contract = record(await this.request('/openapi.json'));
+    const version = record(contract.info).version;
+    if (contract.openapi !== '3.1.0' || typeof version !== 'string') throw new Error('API 契约不可用。');
+    return version;
   }
 
   private async mutate(pathname: string, method: 'POST' | 'PUT', body: unknown): Promise<ActionResult> {
@@ -259,15 +299,17 @@ class HttpHostBridge implements HostBridge {
   }
 
   async getDevices(): Promise<import('./src/shared/pss').Device[]> {
-    return (await this.request('/api/v1/ble/devices')) as import('./src/shared/pss').Device[];
+    const rows = await this.request('/api/v1/ble/devices');
+    return (Array.isArray(rows) ? rows : []).map(row => ({ ...row, lastSeenUtc: timestamp(row.lastSeenUtc) ?? 0 }));
   }
 
   async getReplayFiles(): Promise<import('./src/shared/pss').ReplayFile[]> {
-    return (await this.request('/api/v1/replay/files')) as import('./src/shared/pss').ReplayFile[];
+    const rows = await this.request('/api/v1/replay/files');
+    return (Array.isArray(rows) ? rows : []).map(row => ({ ...row, lastWriteUtc: timestamp(row.lastWriteUtc) ?? 0 }));
   }
 
   async getLogs(): Promise<LogEntry[]> {
-    const values = await this.request('/api/v1/logs?limit=100');
+    const values = await this.request('/api/v1/logs?limit=200');
     return (Array.isArray(values) ? values : []).map((value, index) => {
       const log = record(value);
       const raw = String(log.level ?? 'INFO').toLowerCase();
@@ -284,18 +326,79 @@ class HttpHostBridge implements HostBridge {
       const item = record(value);
       return { id: String(item.id), sessionId: String(item.sessionId), sourceKind: String(item.sourceKind), reason: String(item.reason),
         triggeredAt: timestamp(item.triggeredAt) ?? Date.now(), completedAt: timestamp(item.completedAt), isComplete: Boolean(item.isComplete),
+        triggerIndex: Number(item.triggerIndex), preTriggerComplete: item.preTriggerComplete === true,
+        postTriggerComplete: item.postTriggerComplete === true,
+        incompleteReason: typeof item.incompleteReason === 'string' ? item.incompleteReason : null,
+        configuration: (item.configuration ?? null) as TriggerConfig | null,
         sampleCount: Number(item.sampleCount) || 0, csvFileName: typeof item.csvFileName === 'string' ? item.csvFileName : null };
     });
   }
 
+  async getTriggerSamples(captureId: string, cursor: number, limit: number): Promise<TriggerSamples> {
+    checkCaptureId(captureId);
+    if (!Number.isSafeInteger(cursor) || cursor < 0 || cursor > 500000 || !Number.isInteger(limit) || limit < 1 || limit > 2000)
+      throw new Error('无效的捕获分页参数。');
+    const data = record(await this.request(`/api/v1/trigger/samples?captureId=${captureId}&cursor=${cursor}&limit=${limit}`));
+    const { samples, total, nextCursor } = data;
+    if (data.captureId !== captureId || !Array.isArray(samples) || typeof total !== 'number' || !Number.isInteger(total)
+      || total < cursor || total > 500000 || samples.length !== Math.min(limit, total - cursor) || nextCursor !== cursor + samples.length)
+      throw new Error('捕获数据不完整，请重新选择记录。');
+    return { captureId, total, nextCursor, samples: samples.map((row, i) => mapSample(record(row), cursor + i)) };
+  }
+
   async action(action: HostAction): Promise<ActionResult> {
+    if ('expectedSessionId' in action && this.session() !== action.expectedSessionId)
+      throw new Error('设备会话已切换，未发送操作。');
     switch (action.type) {
+      case 'save-trigger-capture': return this.mutate('/api/v1/trigger/save', 'POST', { captureId: action.captureId });
+      case 'save-local-preset': {
+        const { index, name, voltage, current, enabled } = action.preset;
+        const result = record(await this.request(`/api/v1/settings/presets/${index}`, 'PUT', { name, voltage, current, enabled }, true));
+        const saved = Array.isArray(result.presets) && result.presets.find(row => row?.index === index);
+        if (!saved || saved.name !== name || saved.enabled !== enabled || saved.voltage !== voltage || saved.current !== current)
+          throw new Error('本地预设保存结果未确认，请刷新核对。');
+        return { ok: true, commandSent: false, message: '本地预设已保存。', confirmedPreset: action.preset };
+      }
+      case 'simulation-limits':
+      case 'clear-simulation-fault': {
+        if (this.state?.sourceKind !== 'simulation' || this.state.isReplaying || !this.state.canControl || this.state.isAutomationRunning)
+          throw new Error('仅支持空闲的宿主仿真会话。');
+        const { expectedSessionId } = action;
+        if (action.type === 'clear-simulation-fault') return this.mutate('/api/v1/control/fault/clear', 'POST', { expectedSessionId });
+        const { ovp, ocp, opp } = action;
+        return this.mutate('/api/v1/control/limits', 'PUT', { expectedSessionId, ovp, ocp, opp });
+      }
       case 'set-output': return this.mutate('/api/v1/control/output', 'PUT', { expectedSessionId: this.session(), enabled: action.enabled });
       case 'emergency-stop': {
-        const result = await this.mutate('/api/v1/control/emergency-stop', 'POST', { expectedSessionId: this.session() });
-        return { ...result, message: '紧急关闭输出已确认。' };
+        const { expectedSessionId } = action;
+        const result = record(await this.request('/api/v1/control/emergency-stop', 'POST', { expectedSessionId }, true));
+        const readback = result.state ? mapState(result.state) : null;
+        if (result.outcome !== 'confirmed' || result.sessionId !== expectedSessionId || readback?.sessionId !== expectedSessionId
+          || readback.outputEnabled !== false) throw new Error('紧急关断未确认，请立即检查设备。未自动重试。');
+        const current = await this.getState();
+        if (current.sessionId !== expectedSessionId || current.outputEnabled !== false)
+          throw new Error('输出关闭状态未确认，请立即检查设备。未自动重试。');
+        return { ok: true, commandSent: true, message: '已确认输出关闭。' };
       }
-      case 'set-setpoint': return this.mutate('/api/v1/control/setpoints', 'PUT', { expectedSessionId: this.session(), voltage: action.setpoint.voltageV, current: action.setpoint.currentLimitA });
+      case 'set-setpoint': {
+        const { expectedSessionId, baseline, setpoint } = action;
+        const state = this.state;
+        if (!state || this.session() !== expectedSessionId || state.connection.mode !== 'connected'
+          || !state.hasTelemetry || state.isBusy || state.isReplaying || state.isAutomationRunning || state.fault?.active
+          || (!state.canControl && state.controlSurface !== 'dp200-dedicated-edit'))
+          throw new Error('会话已切换或设备暂不可控，未发送设定值。');
+        if (state.setpoint?.voltageV !== baseline.voltageV || state.setpoint.currentLimitA !== baseline.currentLimitA)
+          throw new Error('设备设定已变化，未覆盖新值。请核对当前设定。');
+        const result = record(await this.request('/api/v1/control/setpoints', 'PUT', {
+          expectedSessionId, voltage: setpoint.voltageV, current: setpoint.currentLimitA,
+        }, true));
+        const confirmed = result.state ? mapState(result.state) : null;
+        if (result.outcome !== 'confirmed' || confirmed?.sessionId !== expectedSessionId
+          || confirmed.setpoint?.voltageV !== setpoint.voltageV || confirmed.setpoint.currentLimitA !== setpoint.currentLimitA)
+          throw new Error('设定值回读未确认，请核对设备面板。未自动重试。');
+        return { ok: true, message: '设定值已确认。', commandSent: true,
+          confirmedSetpoint: { sessionId: expectedSessionId, setpoint: confirmed.setpoint } };
+      }
       case 'set-recording': return this.mutate(`/api/v1/recording/${action.enabled ? 'start' : 'stop'}`, 'POST', { expectedSessionId: this.session() });
       case 'apply-preset': return this.mutate(`/api/v1/settings/presets/${action.presetId}/apply`, 'POST', { expectedSessionId: this.session() });
       case 'save-settings': await this.mutate('/api/v1/settings/save', 'POST', {}); return { ok: true, message: '设置已保存。', commandSent: false };
@@ -309,7 +412,11 @@ class HttpHostBridge implements HostBridge {
         await this.request(`/api/v1/automation/programs/${program}`, 'PUT', value, true);
         return { ok: true, message: `${program} 程序已保存。`, commandSent: false };
       }
-      case 'run-automation': return this.mutate('/api/v1/automation/run', 'POST', { expectedSessionId: this.session(), program: action.program });
+      case 'run-automation': {
+        const programs = record(await this.request('/api/v1/automation/programs'));
+        if (!sameProgram(programs[action.program], action.expectedProgram)) throw new Error('宿主程序与当前编辑内容不同，未运行。请先保存并核对。');
+        return this.mutate('/api/v1/automation/run', 'POST', { expectedSessionId: action.expectedSessionId, program: action.program });
+      }
       case 'stop-automation': return this.mutate('/api/v1/automation/stop', 'POST', { expectedSessionId: this.session() });
       case 'save-trigger-config': return this.mutate('/api/v1/trigger/config', 'PUT', action.config);
       case 'arm-trigger': return this.mutate(`/api/v1/trigger/${action.enabled ? 'arm' : 'disarm'}`, 'POST', { expectedSessionId: this.session() });
@@ -328,7 +435,7 @@ class HttpHostBridge implements HostBridge {
 
 
 function resolveBackendExecutable(): string | null {
-  const configuredPath = process.env.PSS_BACKEND_EXE?.trim();
+  const configuredPath = !app.isPackaged && process.env.PSS_BACKEND_EXE?.trim();
   const candidate = configuredPath
     ? path.resolve(configuredPath)
     : app.isPackaged
@@ -383,6 +490,7 @@ class HostController {
       return;
     }
     this.child = child;
+    child.stdin?.on('error', () => undefined); // A host exiting during a write closes its pipe.
     this.statusDetail = '宿主进程正在启动，等待初始化信息。';
 
     let stdoutBuffer = '';
@@ -464,7 +572,8 @@ class HostController {
       const endpoint = new URL(record.endpoint);
       if (endpoint.protocol !== 'http:' || endpoint.hostname !== '127.0.0.1' || endpoint.port === ''
         || endpoint.pathname !== '/' || endpoint.search !== '' || endpoint.hash !== '' || endpoint.username !== '' || endpoint.password !== '') return;
-      this.bootstrap = { endpoint: endpoint.toString(), token: record.token };
+      const instanceId = typeof record.instanceId === 'string' && /^[a-f0-9]{32}$/.test(record.instanceId) ? record.instanceId : null;
+      this.bootstrap = { endpoint: endpoint.toString(), token: record.token, desktopTools: record.desktopTools === true, instanceId };
       this.bridge = new HttpHostBridge(this.bootstrap);
       this.autoRestartAttempts = 0;
       this.processExited = false;
@@ -498,6 +607,26 @@ class HostController {
         finish();
       }
     });
+  }
+
+  async copyAgentPrompt(): Promise<AgentCopyStatus> {
+    const { child, bridge, bootstrap } = this;
+    if (!child || !bridge || !bootstrap || this.shuttingDown) return 'offline';
+    if (!bootstrap.instanceId) return 'discovery-error';
+    let version: string;
+    try { version = await bridge.getApiVersion(); } catch { return 'offline'; }
+    // The host may have been restarted while the contract request was in flight.
+    if (child !== this.child || bootstrap !== this.bootstrap || this.shuttingDown) return 'offline';
+    try {
+      return copyText(clipboard, makeAgentPrompt(child.spawnfile, bootstrap.instanceId, version));
+    } catch {
+      return 'bundle-error';
+    }
+  }
+
+  copyApiToken(): AgentCopyStatus {
+    if (!this.child || !this.bridge || !this.bootstrap || this.shuttingDown) return 'offline';
+    return copyText(clipboard, this.bootstrap.token);
   }
 
   async restart(): Promise<void> {
@@ -541,7 +670,7 @@ class HostController {
   }
 
   getState(): Promise<AppState> {
-    if (this.bridge) return this.bridge.getState();
+    if (this.bridge) return this.bridge.getState().then(state => ({ ...state, desktopTools: !!this.bootstrap?.desktopTools }));
     const receivedBootstrap = this.bootstrap !== null;
     return Promise.resolve({
       connection: { mode: 'disconnected', hostBridge: this.bridgeStatus, deviceName: null, detail: receivedBootstrap ? '正在等待宿主状态。' : this.statusDetail },
@@ -557,6 +686,11 @@ class HostController {
 
   getSamples(query?: SampleQuery): Promise<import('./src/shared/pss').TelemetryBatch> {
     return this.bridge?.getSamples(query) ?? Promise.resolve({ epoch: '', lostSamples: 0, samples: [] });
+  }
+
+  get dp200(): Dp200Api {
+    if (!this.bridge || this.shuttingDown) throw new Dp200Error('本地宿主未连接，无法读写设备。');
+    return this.bridge.dp200;
   }
 
   getSettings(): Promise<SystemSettings | null> {
@@ -607,15 +741,41 @@ class HostController {
     return this.bridge?.getTriggerCaptures() ?? Promise.resolve([]);
   }
 
+  async getTriggerSamples(id: string, cursor: number, limit: number) {
+    const bridge = this.bridge;
+    if (!bridge) throw new Error('宿主未连接。');
+    const result = await bridge.getTriggerSamples(id, cursor, limit);
+    if (bridge !== this.bridge) throw new Error('宿主已切换，请重新选择捕获。');
+    return result;
+  }
+
+  async openDesktopTool(tool: unknown): Promise<void> {
+    if (tool !== 'log' && tool !== 'device' && tool !== 'simulation') throw new Error('未知的桌面工具。');
+    const child = this.child;
+    const pipe = child?.stdin;
+    if (!this.bootstrap?.desktopTools || !this.bridge || this.shuttingDown || !pipe?.writable || pipe.destroyed)
+      throw new Error('当前宿主不支持此工具，请检查版本。');
+    await new Promise<void>((resolve, reject) => {
+      pipe.write(`open-${tool}-tools
+`, error => {
+        if (error || this.child !== child) reject(new Error('宿主工具未能启动。'));
+        else resolve();
+      });
+    });
+  }
+
   async action(action: HostAction): Promise<ActionResult> {
-    if (!this.bridge) return NO_HOST_ACTION_RESULT;
+    const bridge = this.bridge;
+    if (!bridge) return NO_HOST_ACTION_RESULT;
     if (action.type === 'set-output' || action.type === 'set-setpoint' || action.type === 'apply-preset' || action.type === 'emergency-stop'
       || action.type === 'set-recording' || action.type === 'run-automation' || action.type === 'stop-automation'
       || action.type === 'arm-trigger' || action.type === 'connect-device' || action.type === 'disconnect-device'
+      || action.type === 'simulation-limits' || action.type === 'clear-simulation-fault'
       || action.type === 'start-simulation' || action.type === 'start-replay' || action.type === 'stop-replay') {
       await this.getState();
     }
-    return this.bridge.action(action);
+    if (this.bridge !== bridge) throw new Error('宿主已切换，操作取消。');
+    return bridge.action(action);
   }
 }
 
@@ -634,15 +794,19 @@ function validateHostAction(input: unknown): HostAction {
   if (typeof value.type !== 'string') throw new Error('已拒绝未指定类型的 IPC 操作。');
   const keysByType: Record<HostAction['type'], string[]> = {
     'set-output': ['type', 'enabled'],
-    'emergency-stop': ['type'],
-    'set-setpoint': ['type', 'setpoint'],
+    'emergency-stop': ['type', 'expectedSessionId'],
+    'save-local-preset': ['type', 'preset'],
+    'save-trigger-capture': ['type', 'captureId'],
+    'simulation-limits': ['type', 'expectedSessionId', 'ovp', 'ocp', 'opp'],
+    'clear-simulation-fault': ['type', 'expectedSessionId'],
+    'set-setpoint': ['type', 'setpoint', 'expectedSessionId', 'baseline'],
     'set-recording': ['type', 'enabled'],
     'apply-preset': ['type', 'presetId'],
     'save-settings': ['type'],
     'update-refresh': ['type', 'meterIndex', 'waveIndex'],
     'save-automation': ['type', 'program', 'programs'],
-    'run-automation': ['type', 'program'],
-    'stop-automation': ['type'],
+    'run-automation': ['type', 'program', 'expectedSessionId', 'expectedProgram'],
+    'stop-automation': ['type', 'expectedSessionId'],
     'save-trigger-config': ['type', 'config'],
     'arm-trigger': ['type', 'enabled'],
     'scan-devices': ['type'],
@@ -654,17 +818,36 @@ function validateHostAction(input: unknown): HostAction {
   };
   const type = value.type as HostAction['type'];
   const keys = keysByType[type];
-  if (!keys) throw new Error('已拒绝未知的 IPC 操作。');
+  if (!Object.hasOwn(keysByType, type)) throw new Error('已拒绝未知的 IPC 操作。');
   assertExactKeys(value, keys);
+  if (keys.includes('expectedSessionId') && (typeof value.expectedSessionId !== 'string' || !/^[a-f0-9]{32}$/i.test(value.expectedSessionId)))
+    throw new Error('设备会话无效。');
+  if (type === 'save-trigger-capture') checkCaptureId(value.captureId);
+  if (type === 'simulation-limits' && ![value.ovp, value.ocp, value.opp].every(x => typeof x === 'number' && Number.isFinite(x) && x > 0))
+    throw new Error('仿真限值必须是正数。');
+  if (type === 'save-local-preset') {
+    const preset = record(value.preset);
+    assertExactKeys(preset, ['index', 'name', 'voltage', 'current', 'enabled']);
+    if (typeof preset.index !== 'number' || !Number.isInteger(preset.index) || preset.index < 0 || preset.index > 9
+      || typeof preset.name !== 'string' || !preset.name.trim() || preset.name.length > 64 || typeof preset.enabled !== 'boolean'
+      || typeof preset.voltage !== 'number' || !Number.isFinite(preset.voltage) || preset.voltage < 0 || preset.voltage > 30
+      || typeof preset.current !== 'number' || !Number.isFinite(preset.current) || preset.current < 0 || preset.current > 10)
+      throw new Error('本地预设名称、编号或范围无效。');
+    preset.name = preset.name.trim();
+  }
 
   if (type === 'set-output' || type === 'set-recording' || type === 'arm-trigger') {
     if (typeof value.enabled !== 'boolean') throw new Error('已拒绝非布尔类型的 IPC 操作值。');
   } else if (type === 'set-setpoint') {
-    const setpoint = record(value.setpoint);
-    assertExactKeys(setpoint, ['voltageV', 'currentLimitA']);
-    if (typeof setpoint.voltageV !== 'number' || !Number.isFinite(setpoint.voltageV)
-      || typeof setpoint.currentLimitA !== 'number' || !Number.isFinite(setpoint.currentLimitA))
-      throw new Error('已拒绝无效的 IPC 设定值。');
+    if (typeof value.expectedSessionId !== 'string' || !value.expectedSessionId || value.expectedSessionId === 'none')
+      throw new Error('缺少有效的设备会话。');
+    for (const pair of [value.setpoint, value.baseline]) {
+      const setpoint = record(pair);
+      assertExactKeys(setpoint, ['voltageV', 'currentLimitA']);
+      if (typeof setpoint.voltageV !== 'number' || !Number.isFinite(setpoint.voltageV)
+        || typeof setpoint.currentLimitA !== 'number' || !Number.isFinite(setpoint.currentLimitA))
+        throw new Error('已拒绝无效的 IPC 设定值。');
+    }
   } else if (type === 'apply-preset') {
     if (typeof value.presetId !== 'number' || !Number.isInteger(value.presetId) || value.presetId < 0 || value.presetId > 9)
       throw new Error('已拒绝无效的预设索引。');
@@ -673,7 +856,8 @@ function validateHostAction(input: unknown): HostAction {
       || ![0, 1, 2].includes(Number(value.waveIndex)) || !Number.isInteger(value.waveIndex))
       throw new Error('已拒绝无效的采样索引。');
   } else if (type === 'save-automation' || type === 'run-automation') {
-    if (!['sequence', 'sweep', 'timer'].includes(String(value.program))) throw new Error('已拒绝未知的自动化程序。');
+    if (type === 'run-automation') record(value.expectedProgram);
+    if (typeof value.program !== 'string' || !['sequence', 'sweep', 'timer'].includes(value.program)) throw new Error('已拒绝未知的自动化程序。');
     if (type === 'save-automation') {
       const programs = record(value.programs);
       assertExactKeys(programs, ['sequence', 'sweep', 'timer']);
@@ -706,7 +890,8 @@ function validateSampleQuery(input: unknown): SampleQuery | undefined {
 function isTrustedRendererUrl(rawUrl: string): boolean {
   try {
     const url = new URL(rawUrl);
-    if (url.protocol === `${APP_SCHEME}:` && url.hostname === 'app') return true;
+    if (url.username || url.password) return false;
+    if (url.protocol === `${APP_SCHEME}:` && url.host === 'app') return true;
     if (!DEV_RENDERER_ORIGIN || url.origin !== DEV_RENDERER_ORIGIN) return false;
     return url.protocol === 'http:'
       && (url.hostname === 'localhost' || url.hostname === '127.0.0.1');
@@ -732,6 +917,28 @@ function registerIpcHandlers(): void {
     });
   };
 
+  const onDp200 = <K extends keyof Dp200Api>(
+    method: K, count: Parameters<Dp200Api[K]>['length'],
+    call: (api: Dp200Api, ...args: Parameters<Dp200Api[K]>) => ReturnType<Dp200Api[K]>,
+  ) => {
+    type Snapshot = Awaited<ReturnType<Dp200Api[K]>>;
+    on(IPC_CHANNELS[method], async (...args: Parameters<Dp200Api[K]>): Promise<Dp200Reply<Snapshot>> => {
+      try {
+        if (args.length !== count) throw new Dp200Error('设备请求参数数量不正确。');
+        const api = hostController.dp200;
+        const snapshot = await call(api, ...args);
+        if (api !== hostController.dp200) throw new Dp200Error('宿主已切换，请重新读取设备。');
+        return { ok: true, snapshot };
+      } catch (error) {
+        return { ok: false, message: error instanceof Dp200Error ? error.message : '设备通信未完成，请重新读取并核对设备状态。' };
+      }
+    });
+  };
+  onDp200('readDp200Settings', 1, (api, ...args) => api.readDp200Settings(...args));
+  onDp200('readDp200Presets', 1, (api, ...args) => api.readDp200Presets(...args));
+  onDp200('saveDp200Settings', 3, (api, ...args) => api.saveDp200Settings(...args));
+  onDp200('saveDp200Preset', 4, (api, ...args) => api.saveDp200Preset(...args));
+
   on(IPC_CHANNELS.getState, () => hostController.getState());
   on(IPC_CHANNELS.getLatest, () => hostController.getLatest());
   on(IPC_CHANNELS.getSamples, (query: unknown) => hostController.getSamples(validateSampleQuery(query)));
@@ -742,7 +949,11 @@ function registerIpcHandlers(): void {
   on(IPC_CHANNELS.getLogs, () => hostController.getLogs());
   on(IPC_CHANNELS.getTriggerConfig, () => hostController.getTriggerConfig());
   on(IPC_CHANNELS.getTriggerStatus, () => hostController.getTriggerStatus());
+  on(IPC_CHANNELS.getTriggerSamples, (id: string, cursor: number, limit: number) => hostController.getTriggerSamples(id, cursor, limit));
+  on(IPC_CHANNELS.openDesktopTool, (tool: unknown) => hostController.openDesktopTool(tool));
   on(IPC_CHANNELS.getTriggerCaptures, () => hostController.getTriggerCaptures());
+  on(IPC_CHANNELS.copyAgentPrompt, () => hostController.copyAgentPrompt());
+  on(IPC_CHANNELS.copyApiToken, () => hostController.copyApiToken());
   on(IPC_CHANNELS.restartHost, () => hostController.restart());
   on(IPC_CHANNELS.action, (action: unknown) => hostController.action(validateHostAction(action)));
 }
@@ -817,13 +1028,16 @@ function createWindow(): BrowserWindow {
     },
   });
 
+  // Clipboard access is limited to the fixed main-process copy operations.
+  window.webContents.session.setPermissionCheckHandler(() => false);
+  window.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   window.webContents.on('will-navigate', (event, targetUrl) => {
     if (!isTrustedRendererUrl(targetUrl)) event.preventDefault();
   });
   window.once('ready-to-show', () => window.show());
 
-  const devRendererUrl = process.env.ELECTRON_RENDERER_URL;
+  const devRendererUrl = !app.isPackaged && process.env.ELECTRON_RENDERER_URL;
   if (devRendererUrl && isTrustedRendererUrl(devRendererUrl)) {
     void window.loadURL(devRendererUrl);
   } else {
@@ -861,6 +1075,10 @@ app.on('will-quit', () => {
   ipcMain.removeHandler(IPC_CHANNELS.getLatest);
   ipcMain.removeHandler(IPC_CHANNELS.getSamples);
   ipcMain.removeHandler(IPC_CHANNELS.getSettings);
+  ipcMain.removeHandler(IPC_CHANNELS.readDp200Settings);
+  ipcMain.removeHandler(IPC_CHANNELS.readDp200Presets);
+  ipcMain.removeHandler(IPC_CHANNELS.saveDp200Settings);
+  ipcMain.removeHandler(IPC_CHANNELS.saveDp200Preset);
   ipcMain.removeHandler(IPC_CHANNELS.getAutomation);
   ipcMain.removeHandler(IPC_CHANNELS.getDevices);
   ipcMain.removeHandler(IPC_CHANNELS.getReplayFiles);
@@ -868,6 +1086,10 @@ app.on('will-quit', () => {
   ipcMain.removeHandler(IPC_CHANNELS.getTriggerConfig);
   ipcMain.removeHandler(IPC_CHANNELS.getTriggerStatus);
   ipcMain.removeHandler(IPC_CHANNELS.getTriggerCaptures);
+  ipcMain.removeHandler(IPC_CHANNELS.getTriggerSamples);
+  ipcMain.removeHandler(IPC_CHANNELS.openDesktopTool);
+  ipcMain.removeHandler(IPC_CHANNELS.copyAgentPrompt);
+  ipcMain.removeHandler(IPC_CHANNELS.copyApiToken);
   ipcMain.removeHandler(IPC_CHANNELS.restartHost);
   ipcMain.removeHandler(IPC_CHANNELS.action);
 });

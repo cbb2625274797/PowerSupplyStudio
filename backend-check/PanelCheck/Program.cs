@@ -47,6 +47,8 @@ internal static partial class Program
             {
                 if (string.Equals(Environment.GetEnvironmentVariable("PSS_PANEL_CHECK"), "hardware", StringComparison.OrdinalIgnoreCase))
                     await Run(testProgramEditor: false);
+                else if (string.Equals(Environment.GetEnvironmentVariable("PSS_PANEL_CHECK"), "api", StringComparison.OrdinalIgnoreCase))
+                    await TestApiControl();
                 else if (string.Equals(Environment.GetEnvironmentVariable("PSS_PANEL_CHECK"), "composition", StringComparison.OrdinalIgnoreCase))
                     await TestComposition();
                 else if (string.Equals(Environment.GetEnvironmentVariable("PSS_PANEL_CHECK"), "scope", StringComparison.OrdinalIgnoreCase))

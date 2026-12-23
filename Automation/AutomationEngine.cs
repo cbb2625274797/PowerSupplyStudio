@@ -468,6 +468,7 @@ public sealed class SweepProgram : ObservableObject, ISweepProgram
     public double Stop { get => _stop; set => SetProperty(ref _stop, value); }
     public double Step { get => _step; set => SetProperty(ref _step, value); }
     public double DwellSeconds { get => _dwellSeconds; set => SetProperty(ref _dwellSeconds, value); }
+    // Kept for persisted/API compatibility; natural completion restores the confirmed startup state.
     public bool OutputOffAtEnd { get => _outputOffAtEnd; set => SetProperty(ref _outputOffAtEnd, value); }
 
     internal SweepSnapshot CreateSnapshot() => new(Target, Start, Stop, Step, DwellSeconds, OutputOffAtEnd);
@@ -481,6 +482,7 @@ public sealed class TimerProgram : ObservableObject, ITimerProgram
     private bool _outputOffAtEnd = true;
 
     public double TotalSeconds { get => _totalSeconds; set => SetProperty(ref _totalSeconds, value); }
+    // Kept for persisted/API compatibility; natural completion restores the confirmed startup state.
     public bool OutputOffAtEnd { get => _outputOffAtEnd; set => SetProperty(ref _outputOffAtEnd, value); }
 
     internal TimerSnapshot CreateSnapshot() => new(TotalSeconds, OutputOffAtEnd);
@@ -933,7 +935,7 @@ public sealed class AutomationEngine : ObservableObject, IAutomationEngine, IAsy
 
     internal async Task<bool> StartApiRunAsync(string program, CancellationToken cancellationToken)
     {
-        Func<IDeviceSession, CancellationToken, Task<RunPolicy>> action = program switch
+        Func<IDeviceSession, CancellationToken, Task> action = program switch
         {
             "sequence" => RunSequenceCoreAsync,
             "sweep" => RunSweepCoreAsync,
@@ -960,7 +962,7 @@ public sealed class AutomationEngine : ObservableObject, IAutomationEngine, IAsy
     private Task RunSweepAsync() => RunAsync(RunSweepCoreAsync);
     private Task RunTimerAsync() => RunAsync(RunTimerCoreAsync);
 
-    private async Task RunAsync(Func<IDeviceSession, CancellationToken, Task<RunPolicy>> action,
+    private async Task RunAsync(Func<IDeviceSession, CancellationToken, Task> action,
         TaskCompletionSource<bool>? accepted = null)
     {
         using var cancellation = new CancellationTokenSource();
@@ -1025,14 +1027,24 @@ public sealed class AutomationEngine : ObservableObject, IAutomationEngine, IAsy
         bool close = false;
         string status = "已停止";
         Dp200AutomationTiming? closeTiming = null;
+        Dp200AutomationTiming? restoreTiming = null;
         try
         {
+            cancellation.Token.ThrowIfCancellationRequested();
+            var startupSnapshot = CaptureStartupSnapshot(session);
+            cancellation.Token.ThrowIfCancellationRequested();
             await SetRunStateAsync("运行中", 0, "准备中", true).ConfigureAwait(false);
             accepted?.TrySetResult(true);
-            var policy = await action(session, cancellation.Token).ConfigureAwait(false);
+            await action(session, cancellation.Token).ConfigureAwait(false);
             cancellation.Token.ThrowIfCancellationRequested();
             EnsureSessionHealthy(session);
-            close = policy.OutputOffAtEnd;
+
+            await SetRunStateAsync("正在恢复启动状态", Progress, null, true).ConfigureAwait(false);
+            await ExecuteSerializedAsync(session, ct => RestoreStartupSnapshotAsync(session, startupSnapshot, ct,
+                    value => restoreTiming = value),
+                cancellation.Token, AutomationCommandTimeout, retryKnownBusy: false).ConfigureAwait(false);
+            cancellation.Token.ThrowIfCancellationRequested();
+            EnsureSessionHealthy(session);
             completed = true;
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
@@ -1077,7 +1089,8 @@ public sealed class AutomationEngine : ObservableObject, IAutomationEngine, IAsy
             if (completed)
             {
                 status = "已完成";
-                Publish(new AutomationEvent(DateTimeOffset.UtcNow, "INFO", "自动化已完成。"));
+                Publish(new AutomationEvent(DateTimeOffset.UtcNow, "INFO",
+                    $"自动化已完成，已恢复启动时确认的输出和设定值。{FormatDp200Timing(restoreTiming)}"));
             }
             try { await SetRunStateAsync(status, completed ? 1 : Progress, null, false).ConfigureAwait(false); }
             finally
@@ -1096,7 +1109,76 @@ public sealed class AutomationEngine : ObservableObject, IAutomationEngine, IAsy
         }
     }
 
-    private async Task<RunPolicy> RunSequenceCoreAsync(IDeviceSession session, CancellationToken token)
+    private AutomationStartupSnapshot CaptureStartupSnapshot(IDeviceSession session)
+    {
+        EnsureSessionHealthy(session);
+        AutomationStartupSnapshot snapshot;
+        if (session is BleSession ble)
+        {
+            var reading = ble.LiveReading;
+            if (!ble.CanEditOutput || reading is null || !Dp200Edit.ValidCachedAutomationSnapshot(reading)
+                || reading.ProtectionCode != 0)
+                throw new InvalidOperationException("无法取得当前 DP200 会话有效且无故障的启动状态读回。");
+
+            var meter = reading.Meter!.Value;
+            snapshot = new AutomationStartupSnapshot(meter.OutputOn, reading.SetMillivolts / 1000d,
+                reading.SetMilliamps / 1000d, reading.SetMillivolts, reading.SetMilliamps);
+        }
+        else
+        {
+            var output = session.OutputEnabled;
+            var voltage = session.VoltageSetpoint;
+            var current = session.CurrentSetpoint;
+            if (!double.IsFinite(voltage) || voltage is < 0 or > 30
+                || !double.IsFinite(current) || current is < 0 or > 10)
+                throw new InvalidOperationException("无法取得有限且有效的启动设定值。");
+
+            snapshot = new AutomationStartupSnapshot(output, voltage, current, null, null);
+            if (session.OutputEnabled != output || session.VoltageSetpoint != voltage
+                || session.CurrentSetpoint != current)
+                throw new InvalidOperationException("启动状态在读取期间发生变化，未开始自动化。");
+        }
+
+        EnsureSessionHealthy(session);
+        return snapshot;
+    }
+
+    private async Task RestoreStartupSnapshotAsync(IDeviceSession session, AutomationStartupSnapshot snapshot,
+        CancellationToken cancellationToken, Action<Dp200AutomationTiming>? timing = null)
+    {
+        EnsureSessionHealthy(session);
+        if (session is IDp200AutomationChannel dp200)
+        {
+            if (session is not BleSession ble || snapshot.Dp200Millivolts is not { } millivolts
+                || snapshot.Dp200Milliamps is not { } milliamps)
+                throw new InvalidOperationException("DP200 启动快照与当前设备会话不匹配。");
+
+            await dp200.ApplyAutomationEditAsync(snapshot.VoltageVolts, snapshot.CurrentAmps,
+                snapshot.OutputEnabled, cancellationToken, timing: timing).ConfigureAwait(false);
+            EnsureSessionHealthy(session);
+            var reading = ble.LiveReading;
+            if (reading is null || !Dp200Edit.ValidCachedAutomationSnapshot(reading)
+                || reading.ProtectionCode != 0 || reading.Meter?.OutputOn != snapshot.OutputEnabled
+                || reading.SetMillivolts != millivolts || reading.SetMilliamps != milliamps)
+                throw new InvalidOperationException("DP200 恢复后的 ACK/读回状态与启动快照不一致；未重试，请检查面板。");
+        }
+        else
+        {
+            await ApplyGenericEditAsync(session, snapshot.VoltageVolts, snapshot.CurrentAmps,
+                snapshot.OutputEnabled, cancellationToken).ConfigureAwait(false);
+            EnsureSessionHealthy(session);
+            if (session.OutputEnabled != snapshot.OutputEnabled || session.VoltageSetpoint != snapshot.VoltageVolts
+                || session.CurrentSetpoint != snapshot.CurrentAmps)
+                throw new InvalidOperationException("恢复后的输出或设定值读回与启动快照不一致；未重试。");
+        }
+
+        EnsureSessionHealthy(session);
+    }
+
+    private sealed record AutomationStartupSnapshot(bool OutputEnabled, double VoltageVolts, double CurrentAmps,
+        int? Dp200Millivolts, int? Dp200Milliamps);
+
+    private async Task RunSequenceCoreAsync(IDeviceSession session, CancellationToken token)
     {
         var snapshot = await _sequence.CreateSnapshotAsync().ConfigureAwait(false);
         var totalSteps = SequenceProgram.ValidateSnapshot(snapshot, requireSteps: true);
@@ -1175,10 +1257,10 @@ public sealed class AutomationEngine : ObservableObject, IAutomationEngine, IAsy
             }
         }
 
-        return new RunPolicy(snapshot.OutputOffAtEnd);
+        return;
     }
 
-    private async Task<RunPolicy> RunSweepCoreAsync(IDeviceSession session, CancellationToken token)
+    private async Task RunSweepCoreAsync(IDeviceSession session, CancellationToken token)
     {
         var snapshot = _sweep.CreateSnapshot();
         ValidateSweep(snapshot, out var stepCount);
@@ -1209,10 +1291,10 @@ public sealed class AutomationEngine : ObservableObject, IAutomationEngine, IAsy
             await SetProgressAsync((double)(index + 1) / stepCount).ConfigureAwait(false);
         }
 
-        return new RunPolicy(snapshot.OutputOffAtEnd);
+        return;
     }
 
-    private async Task<RunPolicy> RunTimerCoreAsync(IDeviceSession session, CancellationToken token)
+    private async Task RunTimerCoreAsync(IDeviceSession session, CancellationToken token)
     {
         var snapshot = _timer.CreateSnapshot();
         ValidateTimer(snapshot);
@@ -1230,7 +1312,7 @@ public sealed class AutomationEngine : ObservableObject, IAutomationEngine, IAsy
             await Task.Delay(delay, token).ConfigureAwait(false);
         }
 
-        return new RunPolicy(snapshot.OutputOffAtEnd);
+        return;
     }
 
     private async Task ExecuteSerializedAsync(
@@ -1238,7 +1320,8 @@ public sealed class AutomationEngine : ObservableObject, IAutomationEngine, IAsy
         Func<CancellationToken, Task> command,
         CancellationToken cancellationToken,
         TimeSpan timeout,
-        bool allowFault = false)
+        bool allowFault = false,
+        bool retryKnownBusy = true)
     {
         if (!await _writeGate.WaitAsync(timeout, cancellationToken).ConfigureAwait(false))
         {
@@ -1270,7 +1353,7 @@ public sealed class AutomationEngine : ObservableObject, IAutomationEngine, IAsy
                     await operation.WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
                     return;
                 }
-                catch (AutomationBusyException) when (session is not IDp200AutomationChannel && attempt < maximumAttempts)
+                catch (AutomationBusyException) when (retryKnownBusy && session is not IDp200AutomationChannel && attempt < maximumAttempts)
                 {
                     await Task.Delay(TimeSpan.FromMilliseconds(150 * attempt), cancellationToken).ConfigureAwait(false);
                 }
@@ -1658,5 +1741,4 @@ public sealed class AutomationEngine : ObservableObject, IAutomationEngine, IAsy
         }
     }
 
-    private sealed record RunPolicy(bool OutputOffAtEnd);
 }
