@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { flushSync } from 'react-dom';
 import {
   Activity,
   AudioWaveform,
@@ -17,6 +18,7 @@ import { DevicePage, ScopePage, SystemPage } from './pages/InstrumentPages';
 import { AutomationPage } from './pages/AutomationPage';
 import { TriggerPage } from './pages/TriggerPage';
 import { Dashboard } from './pages/Dashboard';
+import { latestFromWave } from './latestFromWave';
 import { useDp200Config } from './useDp200Config';
 import type { HostSnapshot, PageContext, PageId, PreviewState } from './pageTypes';
 import './styles/global.css';
@@ -48,7 +50,9 @@ const initialSnapshot: HostSnapshot = {
 const defaultPreviewSetpoint: OutputSetpoint = { voltageV: 12, currentLimitA: 1.5 };
 
 function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : '无法读取本地宿主桥接。';
+  if (!(error instanceof Error)) return '无法读取本地宿主桥接。';
+  const message = error.message.replace(/^Error invoking remote method '[^']+': Error: /, '').trim();
+  return message || '操作未完成，请稍候重试。';
 }
 
 function previewTelemetry(clock: number, preview: PreviewState): Telemetry {
@@ -101,7 +105,7 @@ function previewSamples(clock: number, preview: PreviewState): TelemetrySample[]
   return list;
 }
 
-const MAX_RETAINED_SAMPLES = 36000;
+const MAX_RETAINED_SAMPLES = 100000;
 
 function mergeTelemetryBatch(current: TelemetrySample[], batch: TelemetryBatch, previousEpoch: string | null): { samples: TelemetrySample[]; epoch: string } {
   const lastSequence = current.length ? current[current.length - 1].sequence : null;
@@ -154,6 +158,9 @@ export function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
     try { return window.localStorage.getItem('pss.sidebar.collapsed') === '1'; } catch { return false; }
   });
+  const shellRef = useRef<HTMLDivElement>(null);
+  const sidebarMotionTimer = useRef<number | null>(null);
+  const sidebarTransition = useRef<ViewTransition | null>(null);
   const [snapshot, setSnapshot] = useState<HostSnapshot>(initialSnapshot);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -215,12 +222,71 @@ export function App() {
     toastTimer.current = window.setTimeout(() => setToast(null), 4200);
   }, []);
 
+  const endSidebarMotion = useCallback(() => {
+    if (sidebarMotionTimer.current !== null) {
+      window.clearTimeout(sidebarMotionTimer.current);
+      sidebarMotionTimer.current = null;
+    }
+    shellRef.current?.classList.remove('sidebar-animating');
+  }, []);
+
+  const beginSidebarMotion = useCallback((fallbackMs: number) => {
+    shellRef.current?.classList.add('sidebar-animating');
+    if (sidebarMotionTimer.current !== null) window.clearTimeout(sidebarMotionTimer.current);
+    sidebarMotionTimer.current = window.setTimeout(() => {
+      sidebarMotionTimer.current = null;
+      if (!sidebarTransition.current) shellRef.current?.classList.remove('sidebar-animating');
+    }, fallbackMs);
+  }, []);
+
   const toggleSidebar = useCallback(() => {
-    setSidebarCollapsed((collapsed) => {
+    const update = () => setSidebarCollapsed((collapsed) => {
       const next = !collapsed;
       try { window.localStorage.setItem('pss.sidebar.collapsed', next ? '1' : '0'); } catch { /* storage unavailable */ }
       return next;
     });
+    if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+      || window.matchMedia?.('(max-width: 930px)').matches) {
+      update();
+      return;
+    }
+    if (typeof document.startViewTransition !== 'function') {
+      // Keep the CSS width fallback for older engines.
+      flushSync(update);
+      beginSidebarMotion(310);
+      return;
+    }
+    sidebarTransition.current?.skipTransition?.();
+    let transition: ViewTransition;
+    try {
+      transition = document.startViewTransition(() => {
+        flushSync(update);
+        beginSidebarMotion(700);
+      });
+    } catch {
+      flushSync(update);
+      beginSidebarMotion(310);
+      return;
+    }
+    sidebarTransition.current = transition;
+    const finish = () => {
+      if (sidebarTransition.current !== transition) return;
+      sidebarTransition.current = null;
+      endSidebarMotion();
+    };
+    transition.finished.then(finish, finish);
+  }, [beginSidebarMotion, endSidebarMotion]);
+
+  useEffect(() => {
+    if (typeof document.startViewTransition !== 'function') return undefined;
+    document.documentElement.classList.add('view-transition-ready');
+    return () => document.documentElement.classList.remove('view-transition-ready');
+  }, []);
+
+  useEffect(() => () => {
+    sidebarTransition.current?.skipTransition?.();
+    sidebarTransition.current = null;
+    if (sidebarMotionTimer.current !== null) window.clearTimeout(sidebarMotionTimer.current);
   }, []);
 
   const hostBridge = snapshot.state?.connection.hostBridge;
@@ -375,7 +441,8 @@ export function App() {
         setSnapshot((current) => {
           const merged = mergeTelemetryBatch(current.samples, batch, current.sampleEpoch);
           if (merged.samples === current.samples && merged.epoch === current.sampleEpoch) return current;
-          return { ...current, samples: merged.samples, sampleEpoch: merged.epoch, latest: merged.samples[merged.samples.length - 1] ?? null };
+          const latest = latestFromWave(current, merged.samples.at(-1), merged.epoch);
+          return { ...current, samples: merged.samples, sampleEpoch: merged.epoch, latest };
         });
       } catch {
         // Transient fast-path failure; the slow poll reports connectivity and payload errors.
@@ -565,24 +632,22 @@ export function App() {
       : snapshot.state?.connection.hostBridge === 'bootstrap-requested' ? '宿主启动中' : '宿主离线';
 
   return (
-    <div className={`app-shell ${sidebarCollapsed ? 'sidebar-is-collapsed' : ''} ${activePage === 'scope' ? 'scope-page-active' : ''}`}>
+    <div ref={shellRef} className={`app-shell ${sidebarCollapsed ? 'sidebar-is-collapsed' : ''} ${activePage === 'scope' ? 'scope-page-active' : ''}`}>
       <div ref={cursorGlowRef} className="cursor-glow" aria-hidden="true" />
       <aside className={`sidebar glass-rail ${sidebarCollapsed ? 'sidebar-collapsed' : ''}`}>
-        {sidebarCollapsed ? (
-          <div className="sidebar-collapsed-head">
-            <button className="sidebar-toggle sidebar-toggle-open" onClick={toggleSidebar} aria-label="展开侧栏" title="展开侧栏">
-              <PanelLeftOpen size={17} />
-            </button>
-          </div>
-        ) : (
-          <div className="brand-lockup">
+        <span className="sidebar-surface" aria-hidden="true" />
+        <div className="sidebar-head">
+          <div className="brand-lockup" aria-hidden={sidebarCollapsed}>
             <div className="brand-mark"><Zap size={18} fill="currentColor" strokeWidth={1.4} /></div>
             <div><strong>电源</strong><span>工作室 <i>桌面版</i></span></div>
-            <button className="sidebar-toggle" onClick={toggleSidebar} aria-label="收起侧栏" title="收起侧栏">
-              <PanelLeftClose size={15} />
+          </div>
+          <div className="sidebar-toggle-slot">
+            <button className="sidebar-toggle" onClick={toggleSidebar} aria-label={sidebarCollapsed ? '展开侧栏' : '收起侧栏'} title={sidebarCollapsed ? '展开侧栏' : '收起侧栏'}>
+              <PanelLeftClose className="sidebar-toggle-close" size={15} />
+              <PanelLeftOpen className="sidebar-toggle-open" size={17} />
             </button>
           </div>
-        )}
+        </div>
         <div className="nav-section-label">仪表</div>
         <nav className="primary-nav" aria-label="主导航" style={{ '--nav-index': activeNavIndex } as CSSProperties}>
           <span className="nav-active-pill" aria-hidden="true" />

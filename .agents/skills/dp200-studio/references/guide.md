@@ -42,14 +42,14 @@
 
 | 子命令 | 方法与路径 | 要点 |
 |---|---|---|
-| `openapi` | `GET /openapi.json` | 根路径；本版 OpenAPI 3.1.0、API 1.4.0，共 45 项操作。版本或必需操作不匹配时停止，使用该版本随包 Skill。 |
+| `openapi` | `GET /openapi.json` | 根路径；本版 OpenAPI 3.1.0、API 1.4.0，共 50 项操作。版本或必需操作不匹配时停止，使用该版本随包 Skill。 |
 | `state` | `GET /api/v1/state` | `sourceKind` 为 `none`、`hardware`、`simulation` 或 `replay`。检查 `sessionId`、`isConnected`、`isSimulated`、`isReplaying`、`hasTelemetry`、`controlSurface`、`canControl`、`fault`、`outputOn`、`voltageSetpoint`、`currentSetpoint`、`limits`。 |
 | `latest` | `GET /api/v1/telemetry/latest` | `{sourceKind,sample}`；无有效样本时 `sample` 可为 null。实测电压/电流不是设定值。 |
 | `samples` | `GET /api/v1/telemetry/samples` | `--cursor` ≥0，`--limit` 1–2000（默认 200），`--epoch` 可选 GUID。返回 `{sourceKind,epoch,requestedCursor,nextCursor,oldestCursor,lostSamples,samples}`。 |
 | `logs` | `GET /api/v1/logs` | `--limit` 1–200（默认 100）；`{timestamp,level,message}` 数组，服务脱敏路径与地址、消息最长 512 字符。只摘要必要信息。 |
 
 - `state` 还给出 `model`、`transport`、`maskedSerial`、`sampleRateHz`、`isScanning`、`isBusy`、`isRecording`、`isAutomationRunning`、`automationStatus`、`automationProgress`。`isBusy=false` 不代表自动化已结束。没有有效实时读数时，输出、故障和保护不能靠默认值推断。
-- 样本字段为 `timestamp,voltage,current,power,temperature,energyWh,capacityAh,outputOn,mode`。核对来源与时间。分页首次省略 epoch，之后传响应的 `epoch` 与 `nextCursor`。缺失或不同 epoch 从当前 `oldestCursor` 起读，不是 409；变更时分段，不拼接旧数据。同 epoch 内 `lostSamples>0` 要报告缺口。
+- 样本字段为 `timestamp,voltage,current,power,temperature,energyWh,capacityAh,outputOn,mode,workSeconds`。`workSeconds` 是设备累计统计秒数。核对来源与时间。分页首次省略 epoch，之后传响应的 `epoch` 与 `nextCursor`。缺失或不同 epoch 从当前 `oldestCursor` 起读，不是 409；变更时分段，不拼接旧数据。同 epoch 内 `lostSamples>0` 要报告缺口。
 
 ## BLE、仿真与会话切换
 
@@ -114,11 +114,18 @@
 | `dp200-presets` | `GET /api/v1/dp200/presets` | 同上；返回 `{sessionId,revision,activeIndex,groups}`，十组 M0–M9，活动组未知时 `activeIndex=null`。 |
 | `dp200-settings-update --revision <版本>` | `PUT /api/v1/dp200/settings` | `{expectedSessionId,expectedRevision,patch}`；返回 Operation 加 `settings`。 |
 | `dp200-preset-update --revision <版本> --index <组号>` | `PUT /api/v1/dp200/presets` | `{expectedSessionId,expectedRevision,index,patch}`；`index` 整数 0–9，只改该组，不选择或应用组。返回 Operation 加 `activeIndex,groups`。 |
+| `dp200-preset-select --revision <版本> --index <组号>` | `POST /api/v1/dp200/presets/{index}/select` | `{expectedSessionId,expectedRevision}`；启用已确认非活动组为当前组，不修改组数值。返回 Operation 加 `activeIndex,groups`。要求输出已关闭、无故障；仅 USB HID 支持。 |
+| `dp200-statistics-clear --session <ID>` | `POST /api/v1/dp200/statistics/clear` | `{expectedSessionId}`；清除累计时间/容量/能量统计，不改设定值或输出开关。要求输出已关闭、无故障。返回 Operation。 |
+| `dp200-details` | `GET /api/v1/dp200/details` | 仅查询参数 `expectedSessionId`；返回 `{sessionId,details}`，序列号已脱敏。只读；BLE 仅含部分字段，完整字段与 `sdkVersion/channelState/droppedSamples` 仅 USB HID 提供。 |
+| `dp200-bluetooth-name` | `GET /api/v1/dp200/bluetooth-name` | 仅查询参数 `expectedSessionId`；返回 `{sessionId,revision,name}`。仅 USB HID 支持；每次读取生成新版本。 |
+| `dp200-bluetooth-name-update --revision <版本> --name <名称>` | `PUT /api/v1/dp200/bluetooth-name` | `{expectedSessionId,expectedRevision,name}`；名称为 1–19 个可打印 ASCII 字符且首尾不留空白。返回 Operation 加 `name`。仅 USB HID 支持；无故障即可，输出可开启；改名后需用新广播名称重新发现设备。 |
 
 1. 取同会话、同资源最新 GET 的 `revision`（32 位十六进制）。新读会替换旧版本，即使数值没变。会话、采集身份或设备配置变化可使基线失效。不要在 PUT 前自动刷新并替换已核对的版本；写事务一旦开始即消耗版本，失败或超时也不要复用。
 2. PUT 不带查询参数。`patch` 仅含用户指定且要变更的字段，至少一项；禁止 null、重复字段、未知字段和无变化提交。下表中除布尔项外均为整数；CLI 布尔值写 `true` 或 `false`。
-3. 所有写入要求无故障。保护、开机行为、面板锁和任何预设修改都要求输出**已经关闭**；只有仅调亮度、暗屏或音量时允许输出开启。不要为满足条件自动关输出。自动化运行不一概禁止这两个资源的 GET/PUT；它们与程序步骤按单笔事务串行，不锁住整段程序，仍要防范状态变化、紧急接管和 `busy`。
+3. 所有写入要求无故障。保护、开机行为、面板锁、预设修改/启用和统计清零都要求输出**已经关闭**；仅调亮度、暗屏、音量或 USB HID 蓝牙改名时允许输出开启。不要为满足条件自动关输出。自动化运行不一概禁止这两个资源的 GET/PUT；它们与程序步骤按单笔事务串行，不锁住整段程序，仍要防范状态变化、紧急接管和 `busy`。
 4. 后端校验设备基线、ACK、整份配置和仪表读回，客户端再 GET 同资源比对。版本过期、保护条件变化或核对失败均停止，不用新的版本或幂等键补发。
+5. `dp200-details` 是只读设备信息，不消耗版本；`supportsPresetSelection`、`supportsBluetoothName`、`supportsStatisticsClear` 等能力位表示当前连接是否支持对应功能，不支持的写会返回 `409 unsupported_feature`（BLE 不支持预设启用和蓝牙改名）。读取详情或蓝牙名称不要求输出关闭；蓝牙改名要求无故障，输出可开启。
+6. `dp200-preset-select` 和 `dp200-bluetooth-name-update` 完成后客户端会重新 GET 同资源核对 `activeIndex/groups` 或 `name`；`dp200-statistics-clear` 以已确认读回为准，不追加其他写入。
 
 | 字段 | CLI 选项 | 单位、范围与额外约束 |
 |---|---|---|
@@ -181,4 +188,4 @@
 - `429` 并发或幂等键容量限制、`503` 宿主停止或不可用、`500` 内部错误：停止提交。`409 operation_unconfirmed`、`504 operation_unknown` 或任何写后结果不明按上文只读复核，禁止自动重试。
 - 契约未给所有成功响应定义 schema，例如 `automation/stop` 和 `replay/start`、`replay/stop`；本版后端返回 Operation。缺失 schema 不等于没有接口，也不能据此虚构能力。
 
-维护者：按 `Api/openapi.json`、实际路由和后端实现核对全部 45 项操作，区分 Electron 页面、原生工具和 API 能力。`& .\bin\dp200.exe --self-test` 仅用临时模拟服务和离线数据，不能代替首次接入或真机验证。
+维护者：按 `Api/openapi.json`、实际路由和后端实现核对全部 50 项操作，区分 Electron 页面、原生工具和 API 能力。`& .\bin\dp200.exe --self-test` 仅用临时模拟服务和离线数据，不能代替首次接入或真机验证。

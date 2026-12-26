@@ -26,8 +26,8 @@ public sealed partial class MainViewModel
     }
     private void UpdateRefresh()
     {
-        if (_session is BleSession ble)
-            ble.SetRefresh(WaveIndex switch { 0 => 10, 2 => 100, _ => 50 },
+        if (_session is IDp200Session dp200)
+            dp200.SetRefresh(WaveIndex switch { 0 => 10, 2 => 100, _ => 50 },
                 MeterIndex switch { 0 => 0, 2 => 100, _ => 200 });
     }
 
@@ -59,7 +59,7 @@ public sealed partial class MainViewModel
     private void SyncOutputPanel(bool reset = false)
     {
         SyncHardwareSource();
-        var ble = _session as BleSession;
+        var ble = _session as IDp200Session;
         var live = !IsReplaying && ReferenceEquals(TelemetrySource, ble) ? ble?.LiveReading : null;
         bool simulated = !IsReplaying && IsSimulated && CanControl;
         bool ready = simulated || (live != null && ble!.CanEditOutput);
@@ -115,7 +115,7 @@ public sealed partial class MainViewModel
             OutputMessage = "请输入 0–30 V、0–10 A，最多三位小数";
             return;
         }
-        if (_session is BleSession ble)
+        if (_session is IDp200Session ble)
             await SendEditAsync(ble, null, mv, ma);
         else if (_session is SimulatedSession)
         {
@@ -126,7 +126,7 @@ public sealed partial class MainViewModel
         }
     }
 
-    private async Task<bool> SendEditAsync(BleSession ble, bool? enabled, int? mv = null, int? ma = null,
+    private async Task<bool> SendEditAsync(IDp200Session ble, bool? enabled, int? mv = null, int? ma = null,
         bool throwOnError = false, bool allowBusy = false, CancellationToken cancellationToken = default)
     {
         var displayed = enabled == null ? _draftBase ?? _displayed : _displayed;

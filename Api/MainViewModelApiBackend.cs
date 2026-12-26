@@ -24,7 +24,12 @@ public sealed class MainViewModelApiBackend(MainViewModel viewModel, bool hardwa
         ExecuteReadAsync(CreateState, cancellationToken);
 
     public Task<ApiTelemetryResponse> GetLatestTelemetryAsync(CancellationToken cancellationToken) =>
-        ExecuteReadAsync(() => new ApiTelemetryResponse(SourceKind(), _vm.HasTelemetry ? _vm.Ring.Latest : null), cancellationToken);
+        ExecuteReadAsync(() =>
+        {
+            // Standalone meter replies update live statistics without adding a waveform point.
+            var meter = (_vm.TelemetrySource as IDp200Session)?.LiveReading?.Meter;
+            return new ApiTelemetryResponse(SourceKind(), _vm.HasTelemetry ? meter ?? _vm.Ring.Latest : null);
+        }, cancellationToken);
 
     public Task<ApiTelemetryBatchResponse> GetTelemetrySamplesAsync(long cursor, int limit, Guid? epoch, CancellationToken cancellationToken) =>
         ExecuteReadAsync(() =>
@@ -38,6 +43,7 @@ public sealed class MainViewModelApiBackend(MainViewModel viewModel, bool hardwa
     // device snapshots (including opaque fields) on the server, not client-supplied baselines.
     private (string Session, string Revision, Dp200DeviceSettings Value)? _settingsBaseline;
     private (string Session, string Revision, Dp200DevicePresets Value)? _presetsBaseline;
+    private (string Session, string Revision, string Name)? _bluetoothNameBaseline;
 
     private static ApiDp200Settings SettingsOf(Dp200DeviceSettings s) => new(s.OverpowerDeciwatts,
         s.OverheatCelsius, s.ReverseProtectionEnabled, s.BacklightLevel, s.ScreenOffLevel, s.VolumeLevel, s.AutoOutputEnabled, s.PanelLocked);
@@ -108,10 +114,96 @@ public sealed class MainViewModelApiBackend(MainViewModel viewModel, bool hardwa
             return new ApiDp200PresetsOperation(operationId, expectedSessionId, "confirmed", CreateState(), after.ActiveIndex, GroupsOf(after));
         }, token);
 
+    public Task<ApiDp200PresetsOperation> SelectDp200PresetAsync(Guid operationId, string expectedSessionId,
+        string expectedRevision, int index, CancellationToken token) => ExecuteDeviceOperationAsync(async () =>
+        {
+            if (index is < 0 or > 9) throw ApiRequestException.Invalid("Preset group must be between 0 and 9.");
+            var ble = RequireDp200(expectedSessionId, true);
+            if (!ble.SupportsPresetSelection)
+                throw ApiRequestException.Conflict("unsupported_feature", "This session does not support selecting device presets.");
+            if (_presetsBaseline is not { } snapshot || snapshot.Session != expectedSessionId ||
+                snapshot.Revision != expectedRevision || !ble.IsCurrentSnapshot(snapshot.Value))
+                throw StaleSettings();
+            if (snapshot.Value.ActiveIndex == index)
+                throw ApiRequestException.Invalid("That preset group is already active.");
+            _presetsBaseline = null;
+            var after = await Dp200TransactionAsync(ble, expectedSessionId,
+                ct => ble.SelectDevicePresetAsync(snapshot.Value, index, ct), token);
+            if (after.ActiveIndex != index) throw UnconfirmedDp200();
+            _vm.AcceptDevicePresets(ble, after);
+            return new ApiDp200PresetsOperation(operationId, expectedSessionId, "confirmed", CreateState(), after.ActiveIndex, GroupsOf(after));
+        }, token);
+
+    public Task<ApiOperationResponse> ClearDp200StatisticsAsync(Guid operationId, string expectedSessionId,
+        CancellationToken token) => ExecuteDeviceOperationAsync(async () =>
+        {
+            var ble = RequireDp200(expectedSessionId, true);
+            if (!ble.SupportsStatisticsClear)
+                throw ApiRequestException.Conflict("unsupported_feature", "This session does not support clearing statistics.");
+            await Dp200TransactionAsync(ble, expectedSessionId, ble.ClearStatisticsAsync, token);
+            return new ApiOperationResponse(operationId, expectedSessionId, "confirmed", CreateState());
+        }, token);
+
+    public Task<ApiDp200DetailsSnapshot> ReadDp200DetailsAsync(string expectedSessionId, CancellationToken token) =>
+        ExecuteDeviceOperationAsync(async () =>
+        {
+            var ble = RequireDp200(expectedSessionId);
+            var details = await Dp200TransactionAsync(ble, expectedSessionId, ble.ReadDeviceDetailsAsync, token);
+            return new ApiDp200DetailsSnapshot(expectedSessionId, DetailsOf(ble, details));
+        }, token);
+
+    public Task<ApiDp200BluetoothNameSnapshot> ReadDp200BluetoothNameAsync(string expectedSessionId, CancellationToken token) =>
+        ExecuteDeviceOperationAsync(async () =>
+        {
+            var ble = RequireDp200(expectedSessionId);
+            if (!ble.SupportsBluetoothName)
+                throw ApiRequestException.Conflict("unsupported_feature", "This session does not support Bluetooth name changes.");
+            var name = await Dp200TransactionAsync(ble, expectedSessionId, ble.ReadBluetoothNameAsync, token);
+            var revision = Guid.NewGuid().ToString("N");
+            _bluetoothNameBaseline = (expectedSessionId, revision, name);
+            return new ApiDp200BluetoothNameSnapshot(expectedSessionId, revision, name);
+        }, token);
+
+    public Task<ApiDp200BluetoothNameOperation> WriteDp200BluetoothNameAsync(Guid operationId, string expectedSessionId,
+        string expectedRevision, string name, CancellationToken token) => ExecuteDeviceOperationAsync(async () =>
+        {
+            if (string.IsNullOrWhiteSpace(name) || name.Length > 19 || name.Any(character => character is < ' ' or > '~'))
+                throw ApiRequestException.Invalid("Bluetooth name must be 1-19 printable ASCII characters.");
+            var ble = RequireDp200(expectedSessionId, false);
+            if (!ble.SupportsBluetoothName)
+                throw ApiRequestException.Conflict("unsupported_feature", "This session does not support Bluetooth name changes.");
+            if (_bluetoothNameBaseline is not { } snapshot || snapshot.Session != expectedSessionId ||
+                snapshot.Revision != expectedRevision)
+                throw StaleSettings();
+            if (StringComparer.Ordinal.Equals(snapshot.Name, name))
+                throw ApiRequestException.Invalid("No Bluetooth name change would be made.");
+            _bluetoothNameBaseline = null;
+            var readback = await Dp200TransactionAsync(ble, expectedSessionId, async ct =>
+            {
+                await ble.WriteBluetoothNameAsync(name, ct);
+                return await ble.ReadBluetoothNameAsync(ct);
+            }, token);
+            if (!StringComparer.Ordinal.Equals(readback, name)) throw UnconfirmedDp200();
+            var revision = Guid.NewGuid().ToString("N");
+            _bluetoothNameBaseline = (expectedSessionId, revision, readback);
+            return new ApiDp200BluetoothNameOperation(operationId, expectedSessionId, "confirmed", CreateState(), readback);
+        }, token);
+
+    private static ApiDp200Details DetailsOf(IDp200Session session, Dp200DeviceDetails details) => new(
+        details.Model, details.DeviceType, details.HardwareVersionRaw, details.FirmwareVersionRaw,
+        details.FirmwareCount, details.RunFlag, details.Year, details.Month, details.Day,
+        details.BootVersion, details.AppVersion, MaskSerial(details.SerialNumber), details.Transport,
+        details.SdkVersion, details.ChannelState, details.DroppedSamples, details.FullMetadata,
+        session.SupportsPresetSelection, session.SupportsBluetoothName, session.SupportsStatisticsClear,
+        session.SupportsFullDeviceDetails, session.SupportsChannelState, session.SupportsDroppedSamples);
+
+    private static string? MaskSerial(string? serial) =>
+        string.IsNullOrWhiteSpace(serial) || serial == "--" ? null : serial.Length <= 4 ? "****" : new string('*', Math.Min(8, serial.Length - 4)) + serial[^4..];
+
     // A GET also enters the serialized transaction queue: it is a real device read, not the UI draft.
-    private BleSession RequireDp200(string sessionId, bool? requiresOff = null)
+    private IDp200Session RequireDp200(string sessionId, bool? requiresOff = null)
     {
-        if (RequireSession(sessionId) is not BleSession { IsMeasuring: true, HasTelemetry: true, Info.Model: "DP200" } ble
+        if (RequireSession(sessionId) is not IDp200Session { IsMeasuring: true, HasTelemetry: true, Info.Model: "DP200" } ble
             || !ReferenceEquals(_vm.TelemetrySource, ble) || ble.LiveReading is not { Meter: { } meter } live)
             throw ApiRequestException.Conflict("not_controllable", "A verified live DP200 measurement channel is required.");
         if (requiresOff.HasValue && (live.ProtectionCode != 0 || ble.FaultText != null))
@@ -121,7 +213,7 @@ public sealed class MainViewModelApiBackend(MainViewModel viewModel, bool hardwa
         return ble;
     }
 
-    private async Task<T> Dp200TransactionAsync<T>(BleSession source, string sessionId,
+    private async Task<T> Dp200TransactionAsync<T>(IDp200Session source, string sessionId,
         Func<CancellationToken, Task<T>> transaction, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
@@ -263,7 +355,7 @@ public sealed class MainViewModelApiBackend(MainViewModel viewModel, bool hardwa
             if (_vm.IsScanning)
                 throw ApiRequestException.Conflict("busy", "Stop BLE scanning before disconnecting the BLE session.");
             var session = RequireSession(expectedSessionId);
-            if (session is not BleSession)
+            if (session is not IDp200Session)
                 throw ApiRequestException.Conflict("not_ble_session", "BLE disconnect requires a connected BLE session.");
             await _vm.ApiDisconnectSessionAsync(session, cancellationToken);
             var state = await SnapshotStateAsync();
@@ -297,7 +389,7 @@ public sealed class MainViewModelApiBackend(MainViewModel viewModel, bool hardwa
                     token => simulated.SetOutputAsync(enabled, token), allowFault: false);
                 if (simulated.OutputEnabled != enabled) throw ApiRequestException.Conflict("operation_unconfirmed", "Output state was not confirmed by the session.");
             }
-            else if (session is BleSession ble)
+            else if (session is IDp200Session ble)
             {
                 if (!ble.IsMeasuring || !ble.CanEditOutput)
                     throw ApiRequestException.Conflict("not_controllable", "DP200 dedicated measurement/edit channel is not ready.");
@@ -358,7 +450,7 @@ public sealed class MainViewModelApiBackend(MainViewModel viewModel, bool hardwa
                 if (Math.Abs(simulated.VoltageSetpoint - voltage) > 0.0005 || Math.Abs(simulated.CurrentSetpoint - current) > 0.0005)
                     throw ApiRequestException.Conflict("operation_unconfirmed", "Simulation did not retain the requested setpoints.");
             }
-            else if (session is BleSession ble)
+            else if (session is IDp200Session ble)
             {
                 if (!ble.IsMeasuring || !ble.CanEditOutput)
                     throw ApiRequestException.Conflict("not_controllable", "DP200 dedicated measurement/edit channel is not ready.");
@@ -433,7 +525,7 @@ public sealed class MainViewModelApiBackend(MainViewModel viewModel, bool hardwa
         var session = RequireSession(expectedSessionId);
         if (!(session.CanControl || session is IDp200AutomationChannel { CanEditOutput: true })
             || !_vm.HasTelemetry || !ReferenceEquals(_vm.TelemetrySource, session)
-            || session.FaultText is not null || session is BleSession { IsMeasuring: false })
+            || session.FaultText is not null || session is IDp200Session { IsMeasuring: false })
             throw ApiRequestException.Conflict("not_controllable", "A healthy live control session is required to run automation.");
 
         try
@@ -720,8 +812,8 @@ public sealed class MainViewModelApiBackend(MainViewModel viewModel, bool hardwa
         catch (ApiRequestException exception) when (exception.Code == "no_device")
         { throw ApiRequestException.Conflict("no_live_telemetry", "A current live non-replay telemetry session is required."); }
         if (!ReferenceEquals(_vm.TelemetrySource, session)
-            || session is BleSession { IsMeasuring: false }
-            || session is BleSession { HasTelemetry: false })
+            || session is IDp200Session { IsMeasuring: false }
+            || session is IDp200Session { HasTelemetry: false })
             throw ApiRequestException.Conflict("no_live_telemetry", "A current live non-replay telemetry session is required.");
         return session;
     }
@@ -786,10 +878,9 @@ public sealed class MainViewModelApiBackend(MainViewModel viewModel, bool hardwa
         var session = _vm.ApiSession;
         var sessionId = GetSessionId(session);
         var sourceKind = _vm.IsReplaying ? "replay" : _vm.IsSimulated ? "simulation" : session?.IsConnected == true ? "hardware" : "none";
-        var dedicated = session is BleSession { IsConnected: true, IsMeasuring: true };
-        var serial = session?.Info.Serial;
-        var masked = string.IsNullOrWhiteSpace(serial) || serial == "--" ? null : serial.Length <= 4 ? "****" : new string('*', Math.Min(8, serial.Length - 4)) + serial[^4..];
-        var live = session is BleSession { HasTelemetry: true } ble ? ble.LiveReading : null;
+        var dedicated = session is IDp200Session { IsConnected: true, IsMeasuring: true };
+        var masked = MaskSerial(session?.Info.Serial);
+        var live = session is IDp200Session { HasTelemetry: true } ble ? ble.LiveReading : null;
         return new ApiStateResponse(sessionId, sourceKind, _vm.IsReplaying ? "none" : dedicated ? "dp200-dedicated-edit" : _vm.CanControl ? "simulation-generic" : "none",
             _vm.IsConnected, _vm.IsSimulated, _vm.IsReplaying, _vm.CanControl && !_vm.IsReplaying, _vm.HasTelemetry,
             _vm.IsScanning, _vm.IsBusy, _vm.IsRecording, _vm.Automation.IsRunning,
@@ -927,13 +1018,14 @@ public sealed class MainViewModelApiBackend(MainViewModel viewModel, bool hardwa
     private string GetSessionId(IDeviceSession? session)
     {
         // Restarting measurement on the same BLE connection is a new acquisition.
-        var identity = (session as BleSession)?.MeasurementIdentity ?? session;
+        var identity = (session as IDp200Session)?.MeasurementIdentity ?? session;
         if (!ReferenceEquals(_lastSession, identity))
         {
             _lastSession = identity;
             _sessionId = session == null ? null : Guid.NewGuid().ToString("N");
             _settingsBaseline = null;
             _presetsBaseline = null;
+            _bluetoothNameBaseline = null;
         }
         return _sessionId ?? "none";
     }

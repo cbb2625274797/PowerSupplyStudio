@@ -1,11 +1,13 @@
+using PowerSupplyStudio.Core;
+
 namespace PowerSupplyStudio.Bluetooth;
 
 public sealed partial class BleSession
 {
     // Only MeasureAsync consumes this slot, mutually exclusive with _edit. A read
     // of unchanged fields can share a baseline between UI and API. Writes consume it.
-    internal object? MeasurementIdentity => _measurement is { IsCancellationRequested: false } active ? active : null;
-    internal bool IsCurrentSnapshot(object? value)
+    public object? MeasurementIdentity => _measurement is { IsCancellationRequested: false } active ? active : null;
+    public bool IsCurrentSnapshot(object? value)
     {
         lock (_stateGate)
             return value != null && (ReferenceEquals(value, _settingsSnapshot) || ReferenceEquals(value, _presetsSnapshot));
@@ -14,10 +16,10 @@ public sealed partial class BleSession
     private Dp200DevicePresets? _presetsSnapshot;
     private DeviceRequest? _deviceRequest;
 
-    internal Task<Dp200DeviceSettings> ReadDeviceSettingsAsync(CancellationToken cancellationToken = default) =>
+    public Task<Dp200DeviceSettings> ReadDeviceSettingsAsync(CancellationToken cancellationToken = default) =>
         QueueDeviceRequest<Dp200DeviceSettings>(null, null, false, cancellationToken);
 
-    internal Task<Dp200DeviceSettings> WriteDeviceSettingsAsync(Dp200DeviceSettings displayed,
+    public Task<Dp200DeviceSettings> WriteDeviceSettingsAsync(Dp200DeviceSettings displayed,
         Dp200SettingsPatch patch, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(displayed);
@@ -28,14 +30,14 @@ public sealed partial class BleSession
             patch.RequiresOff, cancellationToken);
     }
 
-    internal Task<Dp200DevicePresets> ReadDevicePresetsAsync(CancellationToken cancellationToken = default) =>
+    public Task<Dp200DevicePresets> ReadDevicePresetsAsync(CancellationToken cancellationToken = default) =>
         QueueDeviceRequest<Dp200DevicePresets>(null, null, false, cancellationToken);
 
     internal Task<Dp200DevicePresets> WriteDevicePresetProtectionAsync(Dp200DevicePresets displayed, int index,
         int? ovpMillivolts, int? ocpMilliamps, CancellationToken cancellationToken = default) =>
         WriteDevicePresetAsync(displayed, index, null, null, ovpMillivolts, ocpMilliamps, cancellationToken);
 
-    internal Task<Dp200DevicePresets> WriteDevicePresetAsync(Dp200DevicePresets displayed, int index,
+    public Task<Dp200DevicePresets> WriteDevicePresetAsync(Dp200DevicePresets displayed, int index,
         int? setMillivolts, int? setMilliamps, int? ovpMillivolts, int? ocpMilliamps,
         CancellationToken cancellationToken = default)
     {
@@ -57,8 +59,14 @@ public sealed partial class BleSession
             if (_measurement is not { IsCancellationRequested: false } || !HasTelemetry || Info.Model != "DP200" ||
                 _edit != null || _deviceRequest != null)
                 throw new InvalidOperationException("等待 DP200 专用通道就绪或上一条指令完成。");
-            bool presets = typeof(T) == typeof(Dp200DevicePresets);
-            object? snapshot = presets ? _presetsSnapshot : _settingsSnapshot;
+            var resource = typeof(T) == typeof(Dp200DeviceDetails) ? DeviceResource.Identity
+                : typeof(T) == typeof(Dp200DevicePresets) ? DeviceResource.Presets : DeviceResource.Settings;
+            object? snapshot = resource switch
+            {
+                DeviceResource.Presets => _presetsSnapshot,
+                DeviceResource.Settings => _settingsSnapshot,
+                _ => null
+            };
             if (change != null)
             {
                 if (!ReferenceEquals(displayed, snapshot) || snapshot == null)
@@ -66,16 +74,18 @@ public sealed partial class BleSession
                 if (!CanEditOutput || _fault != null || (requiresOff && _output))
                     throw new InvalidOperationException("需要有效读数且无故障；除背光、音量和暗屏外，修改前须关闭输出。");
             }
-            if (presets) _presetsSnapshot = null;
-            else _settingsSnapshot = null;
-            request = new DeviceRequest(presets, snapshot, change, requiresOff, cancellationToken);
+            if (resource == DeviceResource.Presets) _presetsSnapshot = null;
+            if (resource == DeviceResource.Settings) _settingsSnapshot = null;
+            request = new DeviceRequest(resource, snapshot, change, requiresOff, cancellationToken);
             Volatile.Write(ref _deviceRequest, request);
             WakeLoop();
         }
         return (T)await request.Completion.Task.ConfigureAwait(false);
     }
 
-    private sealed class DeviceRequest(bool presets, object? displayed, DeviceChange? change, bool requiresOff,
+    private enum DeviceResource { Settings, Presets, Identity }
+
+    private sealed class DeviceRequest(DeviceResource resource, object? displayed, DeviceChange? change, bool requiresOff,
         CancellationToken caller)
     {
         internal readonly TaskCompletionSource<object> Completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -125,6 +135,13 @@ public sealed partial class BleSession
                 catch (OperationCanceledException ex) when (ex.CancellationToken == dispatch && !lifetime.IsCancellationRequested)
                 { throw new InvalidOperationException("设备设置已取消或过期，未下发。", ex); }
             }
+            if (resource == DeviceResource.Identity)
+            {
+                var identity = await Dispatch(Dp200Protocol.DeviceQuery(), token).ConfigureAwait(false);
+                CheckCaller();
+                return identity;
+            }
+            var presets = resource == DeviceResource.Presets;
             var before = await ReadAsync(presets, frame => Dispatch(frame, token)).ConfigureAwait(false);
             CheckCaller();
             if (change == null) return displayed != null && Matches(displayed, before) ? displayed : before;
@@ -166,7 +183,16 @@ public sealed partial class BleSession
             {
                 token.ThrowIfCancellationRequested();
                 if (!HasTelemetry) throw new InvalidOperationException("采集中断，设备设置未确认。");
-                if (result is Dp200DeviceSettings settings) _settingsSnapshot = settings;
+                if (result is Dp200Reply identity)
+                {
+                    if (identity is not { Command: 0x10, IsBootloader: false, Info: { Model: "DP200" } info, Details: { } details }
+                        || info.Serial != _info.Serial)
+                        throw new InvalidOperationException("设备身份与当前连接不符，请重新连接。");
+                    _info = info;
+                    _deviceDetails = details;
+                    result = details;
+                }
+                else if (result is Dp200DeviceSettings settings) _settingsSnapshot = settings;
                 else _presetsSnapshot = (Dp200DevicePresets)result;
                 _deviceRequest = null;
                 request.Completion.TrySetResult(result);

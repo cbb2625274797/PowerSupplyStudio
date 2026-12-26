@@ -103,11 +103,17 @@
             "type": "boolean"
           },
           "recordingFileName": {
-            "type": ["string", "null"],
+            "type": [
+              "string",
+              "null"
+            ],
             "description": "Active recording CSV basename only."
           },
           "replayFileName": {
-            "type": ["string", "null"],
+            "type": [
+              "string",
+              "null"
+            ],
             "description": "Active replay CSV basename only."
           },
           "isAutomationRunning": {
@@ -1618,6 +1624,275 @@
           "expectedSessionId": {
             "type": "string",
             "pattern": "^[0-9a-fA-F]{32}$"
+          }
+        }
+      },
+      "Dp200Details": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "model",
+          "deviceType",
+          "hardwareVersionRaw",
+          "firmwareVersionRaw",
+          "firmwareCount",
+          "runFlag",
+          "year",
+          "month",
+          "day",
+          "bootVersion",
+          "appVersion",
+          "serialNumber",
+          "transport",
+          "sdkVersion",
+          "channelState",
+          "droppedSamples",
+          "fullMetadata",
+          "supportsPresetSelection",
+          "supportsBluetoothName",
+          "supportsStatisticsClear",
+          "supportsFullDeviceDetails",
+          "supportsChannelState",
+          "supportsDroppedSamples"
+        ],
+        "properties": {
+          "model": {
+            "type": "string"
+          },
+          "deviceType": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "hardwareVersionRaw": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "firmwareVersionRaw": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "firmwareCount": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "runFlag": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "year": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "month": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "day": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "bootVersion": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "appVersion": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "serialNumber": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "transport": {
+            "type": "string"
+          },
+          "sdkVersion": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "channelState": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "droppedSamples": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "fullMetadata": {
+            "type": "boolean"
+          },
+          "supportsPresetSelection": {
+            "type": "boolean"
+          },
+          "supportsBluetoothName": {
+            "type": "boolean"
+          },
+          "supportsStatisticsClear": {
+            "type": "boolean"
+          },
+          "supportsFullDeviceDetails": {
+            "type": "boolean"
+          },
+          "supportsChannelState": {
+            "type": "boolean"
+          },
+          "supportsDroppedSamples": {
+            "type": "boolean"
+          }
+        }
+      },
+      "Dp200DetailsSnapshot": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "sessionId",
+          "details"
+        ],
+        "properties": {
+          "sessionId": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{32}$"
+          },
+          "details": {
+            "$ref": "#/components/schemas/Dp200Details"
+          }
+        }
+      },
+      "Dp200SessionRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "expectedSessionId"
+        ],
+        "properties": {
+          "expectedSessionId": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{32}$"
+          }
+        }
+      },
+      "Dp200SelectPresetRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "expectedSessionId",
+          "expectedRevision"
+        ],
+        "properties": {
+          "expectedSessionId": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{32}$"
+          },
+          "expectedRevision": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{32}$"
+          }
+        }
+      },
+      "Dp200BluetoothNameSnapshot": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "sessionId",
+          "revision",
+          "name"
+        ],
+        "properties": {
+          "sessionId": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{32}$"
+          },
+          "revision": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{32}$"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 19
+          }
+        }
+      },
+      "Dp200BluetoothNameRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "expectedSessionId",
+          "expectedRevision",
+          "name"
+        ],
+        "properties": {
+          "expectedSessionId": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{32}$"
+          },
+          "expectedRevision": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{32}$"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 19
+          }
+        }
+      },
+      "Dp200BluetoothNameOperation": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "operationId",
+          "sessionId",
+          "outcome",
+          "state",
+          "name"
+        ],
+        "properties": {
+          "operationId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "sessionId": {
+            "type": "string"
+          },
+          "outcome": {
+            "enum": [
+              "confirmed"
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/State"
+          },
+          "name": {
+            "type": "string"
           }
         }
       }
@@ -4818,6 +5093,548 @@
             "$ref": "#/components/parameters/IdempotencyKey"
           }
         ]
+      }
+    },
+    "/api/v1/dp200/presets/{index}/select": {
+      "post": {
+        "operationId": "selectDp200Preset",
+        "description": "Live DP200 hardware only. Requires the latest presets revision for this session, no fault and output already off. Selects one preset group and confirms activeIndex by readback. Unsupported on transports or protocols that cannot select presets. Do not retry on timeout.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          },
+          {
+            "name": "index",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Dp200SelectPresetRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Selected preset group confirmed by device readback",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Dp200PresetsOperation"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid JSON or missing/invalid Idempotency-Key"
+          },
+          "401": {
+            "description": "Missing/invalid Bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Loopback/Host/Origin/Cookie policy refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No device, stale session, fault latched, output active, busy or unconfirmed transaction",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body exceeds 64 KiB"
+          },
+          "415": {
+            "description": "application/json required"
+          },
+          "422": {
+            "description": "Invalid body or fields",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Concurrent request or retained operation-key capacity exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Application not initialized, dispatcher unavailable or stopping",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "operation_unknown: server deadline elapsed; do not retry writes automatically",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/dp200/statistics/clear": {
+      "post": {
+        "operationId": "clearDp200Statistics",
+        "description": "Live DP200 hardware only. Requires no fault and output already off. Requests a statistics clear while preserving setpoints and output-off state; confirms the readback. Do not retry on timeout.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Dp200SessionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Statistics clear confirmed by device readback",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid JSON or missing/invalid Idempotency-Key"
+          },
+          "401": {
+            "description": "Missing/invalid Bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Loopback/Host/Origin/Cookie policy refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No device, stale session, fault latched, output active, busy or unconfirmed transaction",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body exceeds 64 KiB"
+          },
+          "415": {
+            "description": "application/json required"
+          },
+          "422": {
+            "description": "Invalid body or fields",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Concurrent request or retained operation-key capacity exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Application not initialized, dispatcher unavailable or stopping",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "operation_unknown: server deadline elapsed; do not retry writes automatically",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/dp200/details": {
+      "get": {
+        "operationId": "readDp200Details",
+        "description": "Live DP200 hardware read of device identity and capability details. Never writes the device or returns full serial numbers.",
+        "parameters": [
+          {
+            "name": "expectedSessionId",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-fA-F]{32}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Device identity and capability details",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Dp200DetailsSnapshot"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing/invalid Bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Loopback/Host/Origin/Cookie policy refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No device, stale session, busy, unavailable channel or unconfirmed transaction",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid request parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Concurrent request or retained operation-key capacity exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Application not initialized, dispatcher unavailable or stopping",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "operation_unknown: server deadline elapsed; do not retry writes automatically",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/dp200/bluetooth-name": {
+      "get": {
+        "operationId": "readDp200BluetoothName",
+        "description": "Live DP200 hardware read of the device Bluetooth name. Replaces the Bluetooth-name API revision for this session. Unsupported transports return not_controllable.",
+        "parameters": [
+          {
+            "name": "expectedSessionId",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-fA-F]{32}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Fresh Bluetooth name snapshot with a single-use revision",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Dp200BluetoothNameSnapshot"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing/invalid Bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Loopback/Host/Origin/Cookie policy refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No device, stale session, busy, unavailable channel or unconfirmed transaction",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid request parameters",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Concurrent request or retained operation-key capacity exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Application not initialized, dispatcher unavailable or stopping",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "operation_unknown: server deadline elapsed; do not retry writes automatically",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "operationId": "writeDp200BluetoothName",
+        "description": "Live DP200 hardware only. Requires the latest Bluetooth-name revision. Validates the 1-19 printable ASCII name, writes it, and confirms by readback. Does not pair or connect Bluetooth. Do not retry on timeout.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Dp200BluetoothNameRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Bluetooth name confirmed by device readback",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Dp200BluetoothNameOperation"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid JSON or missing/invalid Idempotency-Key"
+          },
+          "401": {
+            "description": "Missing/invalid Bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Loopback/Host/Origin/Cookie policy refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No device, stale session, fault latched, output active, busy or unconfirmed transaction",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Request body exceeds 64 KiB"
+          },
+          "415": {
+            "description": "application/json required"
+          },
+          "422": {
+            "description": "Invalid body or fields",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Concurrent request or retained operation-key capacity exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Application not initialized, dispatcher unavailable or stopping",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "operation_unknown: server deadline elapsed; do not retry writes automatically",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
       }
     }
   }

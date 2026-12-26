@@ -15,10 +15,19 @@ public sealed partial class BleSession
     private static readonly Guid DpTx = new("0000fff3-0000-1000-8000-00805f9b34fb");
     private static readonly TimeSpan MonitorReadyTimeout = TimeSpan.FromSeconds(15);
     private volatile DeviceInfo _info = DeviceInfo.Unknown("BLE");
+    private volatile Dp200DeviceDetails? _deviceDetails;
     private volatile Dp200Reply? _latestReply;
     private long _latestReplyReceivedTick;
     public TelemetrySample? Meter => HasTelemetry ? _latestReply?.Meter : null;
     public bool IsMeasuring => _measurement is not null;
+    public Dp200DeviceDetails? DeviceDetails => _deviceDetails;
+    public int DroppedSamples => 0;
+    public bool SupportsPresetSelection => false;
+    public bool SupportsBluetoothName => false;
+    public bool SupportsStatisticsClear => true;
+    public bool SupportsFullDeviceDetails => false;
+    public bool SupportsChannelState => false;
+    public bool SupportsDroppedSamples => false;
     private volatile bool _hasTelemetry, _output;
     private volatile OperatingMode _mode;
     private volatile string? _fault;
@@ -142,6 +151,7 @@ public sealed partial class BleSession
                 if (monitorOnly) RawWriteUnlocked = true;
             }
             _info = DeviceInfo.Unknown("BLE");
+            _deviceDetails = null;
             _statusText = "DP200 · 正在核对设备信息";
             RaiseStateChanged();
             _ = MeasureAsync(lifetime, rx, tx, monitorOnly, ready);
@@ -149,28 +159,16 @@ public sealed partial class BleSession
         finally { _connectionGate.Release(); }
     }
 
-    private async Task PublishMeasurementAsync(Dp200Reply reply, CancellationToken token,
-        TaskCompletionSource<bool>? monitorReady = null, long receivedTick = 0)
+    private bool UpdateMeasurementState(Dp200Reply reply, long receivedTick, CancellationToken token)
     {
-        if (reply.Meter is not { } meter) return;
-        bool changed, protectionChanged;
-        string? fault = reply.ProtectionCode switch
-        {
-            0 => null,
-            1 => "OVP 过压",
-            2 => "OCP 过流",
-            3 => "OPP 过功率",
-            4 => "OTP 过温",
-            5 => "RPP 反接保护",
-            6 => "UVP 欠压",
-            _ => $"未知保护码 {reply.ProtectionCode}"
-        };
+        if (reply.Meter is not { } meter) return false;
+        bool protectionChanged;
+        string? fault = Dp200Protection.Describe(reply.ProtectionCode);
         lock (_stateGate)
         {
             token.ThrowIfCancellationRequested();
-            if (!_isConnected || !_rawWriteUnlocked || _measurement is null) return;
+            if (!_isConnected || !_rawWriteUnlocked || _measurement is null) return false;
             protectionChanged = (_hasTelemetry ? _fault : null) != fault;
-            changed = !_hasTelemetry || _output != meter.OutputOn || _mode != meter.Mode || _fault != fault;
             _output = meter.OutputOn;
             _mode = meter.Mode;
             _fault = fault;
@@ -184,6 +182,21 @@ public sealed partial class BleSession
             if (fault == null) Log("INFO", "DP200 保护状态已解除。");
             else Log("ERROR", $"DP200 保护触发：{fault}（码 {reply.ProtectionCode}），输出{(meter.OutputOn ? "仍开启" : "已关闭")}。");
         }
+        return true;
+    }
+
+    private async Task PublishMeasurementAsync(Dp200Reply reply, CancellationToken token,
+        TaskCompletionSource<bool>? monitorReady = null, long receivedTick = 0)
+    {
+        if (reply.Meter is not { } meter) return;
+        bool changed;
+        lock (_stateGate)
+        {
+            token.ThrowIfCancellationRequested();
+            if (!_isConnected || !_rawWriteUnlocked || _measurement is null) return;
+            changed = !_hasTelemetry || _output != meter.OutputOn || _mode != meter.Mode || _fault != Dp200Protection.Describe(reply.ProtectionCode);
+        }
+        if (!UpdateMeasurementState(reply, receivedTick, token)) return;
         await UiDispatcher.InvokeAsync(() =>
         {
             if (token.IsCancellationRequested || !HasTelemetry) return;
@@ -335,6 +348,7 @@ public sealed partial class BleSession
             {
                 token.ThrowIfCancellationRequested();
                 _info = identity.Info ?? throw new InvalidOperationException("设备未返回型号。");
+                _deviceDetails = identity.Details;
                 if (_info.Model != "DP200") throw new InvalidOperationException("设备型号未确认，未开始 DP200 采集。");
                 if (identity.IsBootloader) { reason = "DP200 · BOOT 模式，已停止查询"; return; }
                 _statusText = "DP200 · 型号已确认，等待首帧";
@@ -345,7 +359,7 @@ public sealed partial class BleSession
             int lastRate = 0;
             bool meterAvailable = true;
             async Task<Dp200Reply> ReadMeterAsync(Action<long, long>? queryTiming = null,
-                Action<long, long>? publishTiming = null, bool fencePeriodicDispatch = false)
+                Action<long, long>? publishTiming = null, bool fencePeriodicDispatch = false, bool notifyUi = true)
             {
                 SetStage("仪表回读");
                 lastMeter = Environment.TickCount64;
@@ -365,14 +379,15 @@ public sealed partial class BleSession
                         catch { }
                     }
                 }
-                var publishStartedAt = publishTiming is null ? 0 : Stopwatch.GetTimestamp();
+                var publishStartedAt = notifyUi && publishTiming is not null ? Stopwatch.GetTimestamp() : 0;
                 try
                 {
-                    await PublishMeasurementAsync(result, token, monitorReady, receivedTick).ConfigureAwait(false);
+                    if (notifyUi) await PublishMeasurementAsync(result, token, monitorReady, receivedTick).ConfigureAwait(false);
+                    else UpdateMeasurementState(result, receivedTick, token);
                 }
                 finally
                 {
-                    if (publishTiming is not null)
+                    if (notifyUi && publishTiming is not null)
                     {
                         try { publishTiming(publishStartedAt, Stopwatch.GetTimestamp()); }
                         catch { }
@@ -391,7 +406,7 @@ public sealed partial class BleSession
                             SetStage($"设备设置 0x{frame[3]:X2}");
                         return (await QueryAsync(frame, dispatch).ConfigureAwait(false)).Reply;
                     }
-                    await ProcessDeviceRequestAsync(ExchangeSettingsAsync, () => ReadMeterAsync(), token).ConfigureAwait(false);
+                    await ProcessDeviceRequestAsync(ExchangeSettingsAsync, () => ReadMeterAsync(notifyUi: false), token).ConfigureAwait(false);
                     continue;
                 }
                 var edit = Volatile.Read(ref _edit);
@@ -405,7 +420,8 @@ public sealed partial class BleSession
                         {
                             return await ReadMeterAsync(
                                 (startedAt, completedAt) => edit.RecordMeterRead(postWrite, startedAt, completedAt),
-                                (startedAt, completedAt) => edit.RecordPublishMeasurement(postWrite, startedAt, completedAt))
+                                (startedAt, completedAt) => edit.RecordPublishMeasurement(postWrite, startedAt, completedAt),
+                                notifyUi: false)
                                 .ConfigureAwait(false);
                         }
 
@@ -431,7 +447,7 @@ public sealed partial class BleSession
                             result = edit.HasTiming
                                 ? await edit.ApplyWithCachedPreReadAndTimedReadAsync(SendCachedAsync,
                                     ReadForEditAsync, cached, receivedTick, token).ConfigureAwait(false)
-                                : await edit.ApplyWithCachedPreReadAsync(SendCachedAsync, () => ReadMeterAsync(),
+                                : await edit.ApplyWithCachedPreReadAsync(SendCachedAsync, () => ReadMeterAsync(notifyUi: false),
                                     cached, receivedTick, token).ConfigureAwait(false);
                         }
                         else
@@ -540,6 +556,7 @@ public sealed partial class BleSession
                 _presetsSnapshot = null;
                 _latestReply = null;
                 _latestReplyReceivedTick = 0;
+                _deviceDetails = null;
                 _measurement = null;
             }
             Volatile.Write(ref _measurementStage, "idle");

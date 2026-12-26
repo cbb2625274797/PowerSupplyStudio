@@ -179,8 +179,11 @@ export function Dashboard({ context, telemetry, samples }: DashboardProps) {
   const powerLimited = !isPreview && state?.sourceKind === 'hardware' && outputEnabled === true;
   const validPair = (target: OutputSetpoint) => validSetpoint(target)
     && (!powerLimited || target.voltageV * target.currentLimitA <= 200);
+  const voltageStepV = !isPreview && state?.sourceKind === 'hardware' ? 0.01 : 0.001;
+  const snapVoltage = (v: number) => voltageStepV === 0.01 ? Math.round(v * 100) / 100 : v;
+  const fmtVoltage = (v: number) => v.toFixed(voltageStepV === 0.01 ? 2 : 3);
   const typed = { voltageV: voltageValue, currentLimitA: currentValue };
-  const setpointValid = voltageDraft !== '' && currentDraft !== '' && validPair(typed);
+  const setpointValid = voltageDraft !== '' && currentDraft !== '' && validPair({ ...typed, voltageV: snapVoltage(voltageValue) });
   const busy = busyAction !== null || !!pending || (!isPreview && !!(state?.isBusy || dp.reading || dp.saving));
   const controlLocked = !canManualControl || busy || faultActive || outputEnabled == null
     || (!isPreview && (!connected || !state?.sessionId || state.sessionId === 'none' || !state.hasTelemetry
@@ -188,8 +191,9 @@ export function Dashboard({ context, telemetry, samples }: DashboardProps) {
   const locked = controlLocked || !setpoint;
   const submission = useRef<OutputSetpoint | null>(null);
   useEffect(() => { submission.current = null; }, [draftSession]);
-  const submit = (target: OutputSetpoint, index?: number) => {
+  const submit = (rawTarget: OutputSetpoint, index?: number) => {
     if (locked || !setpoint || submission.current) return;
+    const target = { ...rawTarget, voltageV: snapVoltage(rawTarget.voltageV) };
     if (!validPair(target)) {
       notify('设定值超出允许范围，未发送。输出开启时电压 × 电流上限不能超过 200 W。');
       return;
@@ -198,7 +202,7 @@ export function Dashboard({ context, telemetry, samples }: DashboardProps) {
     const sessionId = state?.sessionId;
     setUnconfirmed(false);
     const accept = () => {
-      if (index !== 1) updateDraft(0, target.voltageV.toFixed(3));
+      if (index !== 1) updateDraft(0, fmtVoltage(target.voltageV));
       if (index !== 0) updateDraft(1, target.currentLimitA.toFixed(3));
     };
     runAction('应用设定值', async () => {
@@ -299,6 +303,7 @@ export function Dashboard({ context, telemetry, samples }: DashboardProps) {
         <MeasurementCard label="板载温度" value={telemetry?.temperatureC} unit="°C" icon={Activity} accent="green" loading={loading && !isPreview} />
         <MeasurementCard label="累计能量" value={telemetry?.energyWh ?? totals?.energyWh} decimals={3} unit="Wh" icon={Bolt} accent="amber" loading={loading && !isPreview} />
         <MeasurementCard label="累计容量" value={telemetry?.capacityAh ?? totals?.capacityAh} decimals={3} unit="Ah" icon={Battery} accent="green" loading={loading && !isPreview} />
+        <MeasurementCard label="累计时间" value={telemetry?.workSeconds == null ? null : telemetry.workSeconds / 3600} decimals={2} unit="h" icon={Clock3} accent="violet" loading={loading && !isPreview} />
       </section>
 
       <section className="instrument-grid">
@@ -310,7 +315,7 @@ export function Dashboard({ context, telemetry, samples }: DashboardProps) {
           <InstrumentGauge key={gaugeKey} telemetry={telemetry}
             voltageDraft={displayVoltage} currentDraft={displayCurrent}
             disabled={locked}
-            onDraftChange={updateDraft} onDragChange={onDragChange} onCommit={commitGrip} />
+            onDraftChange={updateDraft} onDragChange={onDragChange} onCommit={commitGrip} voltageStep={voltageStepV} />
           <p className="gauge-draft-hint">拖动后松手即应用 · 按住 Shift 吸附整数</p>
           <div className="gauge-legend">
             <span><i className="legend-violet" />电压</span>

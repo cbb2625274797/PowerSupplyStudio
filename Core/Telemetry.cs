@@ -21,7 +21,8 @@ public readonly record struct TelemetrySample(
     double EnergyWh,
     double CapacityAh,
     bool OutputOn,
-    OperatingMode Mode);
+    OperatingMode Mode,
+    uint WorkSeconds = 0);
 
 public readonly record struct TelemetryVersion(Guid Epoch, long NextCursor);
 
@@ -40,7 +41,7 @@ public sealed class TelemetryRing
     private long _count;
     private Guid _epoch = Guid.NewGuid();
 
-    public TelemetryRing(int capacity = 36000)
+    public TelemetryRing(int capacity = 100000)
     {
         if (capacity < 16)
         {

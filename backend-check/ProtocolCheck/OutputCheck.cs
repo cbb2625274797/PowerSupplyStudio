@@ -20,6 +20,8 @@ internal static class OutputCheck
             "AF0101030600003930851A3E", "disabled output payload");
         CheckFrame(Dp200Protocol.BasicOutput(false, 0, 0),
             "AF0101030600000000000046", "minimum output values");
+        CheckFrame(Dp200Protocol.BasicOutput(false, 0, 0, clearCapacity: true),
+            "AF0101030600010000000045", "explicit statistics clear flag");
         CheckFrame(Dp200Protocol.BasicOutput(true, 30_000, 10_000),
             "AF0101030601003075102769", "maximum output values");
 

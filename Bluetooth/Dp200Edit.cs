@@ -7,7 +7,7 @@ namespace PowerSupplyStudio.Bluetooth;
 // GATT writer. No retries: a lost reply does not mean the command wasn't applied.
 internal sealed class Dp200Edit(Dp200Reply baseline, bool? enabled, int? voltage, int? current,
     CancellationToken caller, bool allowCombined = false, Action<long>? commandStarted = null,
-    Action<Dp200AutomationTiming>? timing = null, string? queueStage = null)
+    Action<Dp200AutomationTiming>? timing = null, string? queueStage = null, bool clearCapacity = false)
 {
     private static readonly long CachedPreReadTtlTicks = Math.Max(1,
         (long)Math.Ceiling(Stopwatch.Frequency * 0.050));
@@ -32,6 +32,7 @@ internal sealed class Dp200Edit(Dp200Reply baseline, bool? enabled, int? voltage
     internal CancellationToken Caller { get; } = caller;
     internal long Deadline { get; } = Environment.TickCount64 + 3000;
     internal bool AllowCombined { get; } = allowCombined;
+    internal bool ClearCapacity { get; } = clearCapacity;
     internal Action<long>? CommandStarted { get; } = commandStarted;
     internal bool HasTiming => _timingSink is not null;
     internal bool CachedPreReadSelected { get; private set; }
@@ -100,8 +101,9 @@ internal sealed class Dp200Edit(Dp200Reply baseline, bool? enabled, int? voltage
 
     internal static bool ValidCachedAutomationSnapshot(Dp200Reply value)
     {
+        // Max voltage is a device capability readback (real DP200 reports 32110 mV), not a command limit.
         if (value.Command is not (0x04 or 0x0A) || !ValidSettings(value)
-            || value.ProtectionCode > 6 || value.MaxMillivolts is < 0 or > 30000
+            || !Dp200Protection.IsKnown(value.ProtectionCode)
             || value.Meter is not { } meter)
             return false;
 
@@ -180,6 +182,8 @@ internal sealed class Dp200Edit(Dp200Reply baseline, bool? enabled, int? voltage
                 bool offOnly = enabled == false && voltage is null && current is null;
                 if (!offOnly && (before.ProtectionCode != 0 || baseline.ProtectionCode != 0))
                     throw new InvalidOperationException("设备处于保护状态，只允许关闭输出。");
+                if (ClearCapacity && before.Meter!.Value.OutputOn)
+                    throw new InvalidOperationException("清除统计前请先关闭输出。");
                 if (!offOnly && (before.Meter!.Value.OutputOn != baseline.Meter!.Value.OutputOn ||
                     before.SetMillivolts != baseline.SetMillivolts || before.SetMilliamps != baseline.SetMilliamps))
                     throw new InvalidOperationException("面板设定已变化，未写入，请核对最新读数。");
@@ -201,10 +205,10 @@ internal sealed class Dp200Edit(Dp200Reply baseline, bool? enabled, int? voltage
                     continue;
                 }
 
-                if (before.Meter!.Value.OutputOn == output && before.SetMillivolts == mv && before.SetMilliamps == ma)
+                if (!ClearCapacity && before.Meter!.Value.OutputOn == output && before.SetMillivolts == mv && before.SetMilliamps == ma)
                     return before;
 
-                var request = Dp200Protocol.BasicOutput(output, mv, ma);
+                var request = Dp200Protocol.BasicOutput(output, mv, ma, ClearCapacity);
                 token.ThrowIfCancellationRequested();
                 Caller.ThrowIfCancellationRequested();
 
@@ -227,6 +231,10 @@ internal sealed class Dp200Edit(Dp200Reply baseline, bool? enabled, int? voltage
                 if (!ValidSettings(after) || after.Meter?.OutputOn != output || after.SetMillivolts != mv || after.SetMilliamps != ma ||
                     (!offOnly && after.ProtectionCode != 0))
                     throw new InvalidOperationException("设备回读与指令不一致，未重发，请核对面板。");
+                if (ClearCapacity && (after.Meter!.Value.WorkSeconds > before.Meter!.Value.WorkSeconds
+                    || after.Meter.Value.CapacityAh > before.Meter.Value.CapacityAh
+                    || after.Meter.Value.EnergyWh > before.Meter.Value.EnergyWh))
+                    throw new InvalidOperationException("设备已确认统计清零但统计回读未下降，请核对面板。");
                 return after;
             }
         }
@@ -308,7 +316,7 @@ public sealed partial class BleSession : IDp200AutomationChannel
     public bool CanEditOutput => _measurement is { IsCancellationRequested: false } && Info.Model == "DP200" && LiveReading is { } value
         && Dp200Edit.ValidSettings(value) && DateTimeOffset.UtcNow - value.Meter!.Value.Timestamp < TimeSpan.FromSeconds(3);
 
-    internal void SetRefresh(int waveHz, int meterInterval)
+    public void SetRefresh(int waveHz, int meterInterval)
     {
         if (waveHz is not (10 or 50 or 100) || meterInterval is not (0 or 100 or 200))
             throw new ArgumentOutOfRangeException(nameof(waveHz));
@@ -324,10 +332,24 @@ public sealed partial class BleSession : IDp200AutomationChannel
     }
 
     // Manual toggles never apply pending settings. Only a program step can combine them.
-    internal Task<Dp200Reply> EditOutputAsync(Dp200Reply displayed, bool? enabled, int? voltage, int? current,
+    public Task<Dp200Reply> EditOutputAsync(Dp200Reply displayed, bool? enabled, int? voltage, int? current,
         CancellationToken cancellationToken = default)
     {
-        return QueueEdit(displayed, enabled, voltage, current, allowCombined: false, cancellationToken);
+        return QueueEdit(displayed, enabled, voltage, current, allowCombined: false, cancellationToken: cancellationToken);
+    }
+
+    public Task<Dp200Reply> ClearStatisticsAsync(CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var displayed = LiveReading;
+        if (displayed?.Meter is not { } meter)
+            throw new InvalidOperationException("等待 DP200 有效读数。");
+        if (meter.OutputOn)
+            throw new InvalidOperationException("清除统计前请先关闭输出。");
+        if (displayed.ProtectionCode != 0 || _fault != null)
+            throw new InvalidOperationException("设备处于保护状态，不能清除统计。");
+        return QueueEdit(displayed, false, displayed.SetMillivolts, displayed.SetMilliamps,
+            allowCombined: false, clearCapacity: true, cancellationToken: cancellationToken);
     }
 
     Task IDp200AutomationChannel.ApplyAutomationEditAsync(double? voltageVolts, double? currentAmps,
@@ -349,7 +371,7 @@ public sealed partial class BleSession : IDp200AutomationChannel
 
     private Task<Dp200Reply> QueueEdit(Dp200Reply displayed, bool? enabled, int? voltage, int? current,
         bool allowCombined, CancellationToken cancellationToken = default, Action<long>? commandStarted = null,
-        Action<Dp200AutomationTiming>? timing = null)
+        Action<Dp200AutomationTiming>? timing = null, bool clearCapacity = false)
     {
         cancellationToken.ThrowIfCancellationRequested();
         lock (_stateGate)
@@ -362,10 +384,15 @@ public sealed partial class BleSession : IDp200AutomationChannel
                 if (enabled is null && voltage is null && current is null)
                     throw new ArgumentException("自动化编辑至少要包含一个目标值。");
             }
+            else if (clearCapacity)
+            {
+                if (enabled != false || !voltage.HasValue || !current.HasValue)
+                    throw new ArgumentException("清除统计只能保持输出关闭和当前设定值。");
+            }
             else if (enabled.HasValue ? voltage.HasValue || current.HasValue : !voltage.HasValue || !current.HasValue)
                 throw new ArgumentException("输出切换和设定值修改不能混用。");
             var edit = new Dp200Edit(displayed, enabled, voltage, current, cancellationToken, allowCombined, commandStarted,
-                timing, timing is null ? null : Volatile.Read(ref _measurementStage));
+                timing, timing is null ? null : Volatile.Read(ref _measurementStage), clearCapacity);
             Volatile.Write(ref _edit, edit);
             WakeLoop();
             // The measurement loop owns the in-flight transaction. A caller timeout

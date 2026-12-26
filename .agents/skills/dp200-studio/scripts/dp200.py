@@ -38,7 +38,14 @@ DP_SETTINGS = {"overpowerDeciwatts": (100, 2150), "overheatCelsius": (50, 80),
 DP_PRESET = {"setMillivolts": (0, 30000), "setMilliamps": (0, 10000),
              "ovpMillivolts": (0, 30000), "ocpMilliamps": (0, 10000)}
 DP_WRITES = {"dp200-settings-update": DP_SETTINGS, "dp200-preset-update": DP_PRESET}
-DP_READS = {"dp200-settings", "dp200-presets"}
+DP_READS = {"dp200-settings", "dp200-presets", "dp200-details", "dp200-bluetooth-name"}
+DP_FEATURE_WRITES = {"dp200-preset-select", "dp200-statistics-clear", "dp200-bluetooth-name-update"}
+DP_DEVICE_WRITES = set(DP_WRITES) | DP_FEATURE_WRITES
+
+
+def _valid_dp200_name(value: object) -> bool:
+    return (isinstance(value, str) and 1 <= len(value) <= 19 and value.strip() == value
+            and all(" " <= character <= "~" for character in value))
 
 CAPTURE_SIGNALS = {
     "Voltage": 30, "Current": 10, "Power": 300, "CurrentSlewRate": 10_000,
@@ -59,6 +66,8 @@ CAPTURE_RULE_FIELDS = {
 READ_ACTIONS = {
     "dp200-settings": ("GET", "/api/v1/dp200/settings"),
     "dp200-presets": ("GET", "/api/v1/dp200/presets"),
+    "dp200-details": ("GET", "/api/v1/dp200/details"),
+    "dp200-bluetooth-name": ("GET", "/api/v1/dp200/bluetooth-name"),
     "openapi": ("GET", "/openapi.json"),
     "state": ("GET", "/api/v1/state"),
     "latest": ("GET", "/api/v1/telemetry/latest"),
@@ -91,6 +100,9 @@ WRITE_ACTIONS = {
     "emergency-stop": ("POST", "/api/v1/control/emergency-stop"),
     "dp200-settings-update": ("PUT", "/api/v1/dp200/settings"),
     "dp200-preset-update": ("PUT", "/api/v1/dp200/presets"),
+    "dp200-preset-select": ("POST", "/api/v1/dp200/presets/{index}/select"),
+    "dp200-statistics-clear": ("POST", "/api/v1/dp200/statistics/clear"),
+    "dp200-bluetooth-name-update": ("PUT", "/api/v1/dp200/bluetooth-name"),
     "simulate-start": ("POST", "/api/v1/simulation/start"),
     "output": ("PUT", "/api/v1/control/output"),
     "setpoints": ("PUT", "/api/v1/control/setpoints"),
@@ -560,6 +572,17 @@ def make_parser() -> argparse.ArgumentParser:
                                    help="canonical 12-character uppercase address; masked in output")
             selection.add_argument("--device-name", action=_Once,
                                    help="exact name from devices; accepted only when unique in the fresh scan")
+        elif name in {"dp200-preset-select", "dp200-bluetooth-name-update"}:
+            item.allow_abbrev = False
+            item.add_argument("--session", required=True, type=_identifier, action=_Once)
+            item.add_argument("--revision", required=True, type=_identifier, action=_Once)
+            if name == "dp200-preset-select":
+                item.add_argument("--index", required=True, type=_bounded_int(0, 9), action=_Once)
+            else:
+                item.add_argument("--name", required=True, action=_Once)
+        elif name == "dp200-statistics-clear":
+            item.allow_abbrev = False
+            item.add_argument("--session", required=True, type=_identifier, action=_Once)
         elif name in DP_WRITES:
             item.allow_abbrev = False
             item.add_argument("--session", required=True, type=_identifier, action=_Once)
@@ -776,6 +799,14 @@ def _payload(action: str, args: argparse.Namespace) -> tuple[str, dict | None, s
         body = {"expectedSessionId": args.session}
     elif action == "trigger-save":
         body = {"captureId": args.capture_id}
+    elif action == "dp200-preset-select":
+        body = {"expectedSessionId": args.session, "expectedRevision": args.revision}
+    elif action == "dp200-statistics-clear":
+        body = {"expectedSessionId": args.session}
+    elif action == "dp200-bluetooth-name-update":
+        if not _valid_dp200_name(args.name):
+            _die("bluetooth name must be 1..19 printable ASCII characters without surrounding spaces")
+        body = {"expectedSessionId": args.session, "expectedRevision": args.revision, "name": args.name}
     elif action in DP_WRITES:
         patch = {name: getattr(args, name) for name in DP_WRITES[action] if getattr(args, name) is not None}
         if not patch:
@@ -1047,7 +1078,7 @@ def _preflight(base_url: str, action: str, args: argparse.Namespace, *, token: s
         if state.get("isConnected") is True:
             _die("preflight found an active session; disconnect it in the UI before starting simulation")
         return
-    if action not in DP_WRITES and action not in {"output", "setpoints", "limits", "fault-clear", "preset-apply",
+    if action not in DP_DEVICE_WRITES and action not in {"output", "setpoints", "limits", "fault-clear", "preset-apply",
                       "record-start", "record-stop", "trigger-arm", "trigger-disarm"}:
         return
     status, state, detail = _request(base_url, "state", argparse.Namespace(), token=token, transport=transport)
@@ -1063,14 +1094,17 @@ def _preflight(base_url: str, action: str, args: argparse.Namespace, *, token: s
                 or state.get("isReplaying") is not False):
             _die("trigger arm/disarm requires the current live non-replay telemetry session; no write sent")
         return
-    if action in DP_WRITES:
+    if action in DP_DEVICE_WRITES:
         if (source != "hardware" or state.get("isSimulated") is not False or state.get("isReplaying") is not False
                 or state.get("controlSurface") != "dp200-dedicated-edit" or state.get("hasTelemetry") is not True
                 or state.get("model") != "DP200" or "fault" not in state or state["fault"] is not None
                 or state.get("isBusy") is not False):
             _die("a ready, fault-free DP200 hardware session is required; no write sent")
-        patch = _payload(action, args)[1]["patch"]
-        if state.get("outputOn") is not False and patch.keys() - {"backlightLevel", "screenOffLevel", "volumeLevel"}:
+        if action in DP_WRITES:
+            patch = _payload(action, args)[1]["patch"]
+            if state.get("outputOn") is not False and patch.keys() - {"backlightLevel", "screenOffLevel", "volumeLevel"}:
+                _die("this device change requires output already off; no write sent")
+        elif action in {"dp200-preset-select", "dp200-statistics-clear"} and state.get("outputOn") is not False:
             _die("this device change requires output already off; no write sent")
     elif action in {"limits", "fault-clear", "preset-apply"}:
         if source != "simulation" or state.get("isSimulated") is not True:
@@ -1159,19 +1193,50 @@ def _verify_state_readback(base_url: str, action: str, args: argparse.Namespace,
 def _check_dp200(response, action, args, *, snapshot):
     def fail():
         _die("DP200 session, settings or confirmation invalid; inspect device, do not retry", EXIT_CONFIRMATION)
-
-    if not isinstance(response, dict) or response.get("sessionId") != args.session:
-        fail()
-    if snapshot:
-        revision = response.get("revision")
-        if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-fA-F]{32}", revision):
-            fail()
-    else:
+    def operation_receipt():
         receipt = {key: response.get(key) for key in ("operationId", "sessionId", "outcome", "state")}
         _check_operation_response(receipt, expected_session=args.session, expected_state_session=args.session,
                                   expected_connected=True, expected_replay=False)
         if receipt["state"].get("sourceKind") != "hardware":
             fail()
+
+    if not isinstance(response, dict) or response.get("sessionId") != args.session:
+        fail()
+    if action == "dp200-details":
+        details = response.get("details")
+        required = ("model", "transport", "fullMetadata", "supportsPresetSelection", "supportsBluetoothName",
+                    "supportsStatisticsClear", "supportsFullDeviceDetails", "supportsChannelState",
+                    "supportsDroppedSamples")
+        if (not snapshot or response.keys() != {"sessionId", "details"}
+                or not isinstance(details, dict) or not all(key in details for key in required)
+                or not isinstance(details["model"], str) or not isinstance(details["transport"], str)
+                or any(type(details[key]) is not bool for key in required[2:])):
+            fail()
+        return
+    if action == "dp200-bluetooth-name":
+        if (not snapshot or response.keys() != {"sessionId", "revision", "name"}
+                or not isinstance(response.get("revision"), str)
+                or not re.fullmatch(r"[0-9a-fA-F]{32}", response.get("revision") or "")
+                or not _valid_dp200_name(response.get("name"))):
+            fail()
+        return
+    if action == "dp200-bluetooth-name-update":
+        operation_receipt()
+        if (response.keys() != {"operationId", "sessionId", "outcome", "state", "name"}
+                or response.get("name") != args.name):
+            fail()
+        return
+    if action == "dp200-statistics-clear":
+        operation_receipt()
+        if response.keys() != {"operationId", "sessionId", "outcome", "state"}:
+            fail()
+        return
+    if snapshot:
+        revision = response.get("revision")
+        if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-fA-F]{32}", revision):
+            fail()
+    else:
+        operation_receipt()
     if action in {"dp200-settings", "dp200-settings-update"}:
         rows = [response.get("settings")]
         fields = DP_SETTINGS
@@ -1182,6 +1247,8 @@ def _check_dp200(response, action, args, *, snapshot):
         fields = {**DP_PRESET, "ovpMillivolts": (0, 30500), "index": (0, 9)}
         active = response.get("activeIndex")
         if "activeIndex" not in response or (active is not None and (type(active) is not int or not 0 <= active <= 9)):
+            fail()
+        if action == "dp200-preset-select" and active != args.index:
             fail()
         if action in DP_WRITES and (args.setMillivolts is not None or args.setMilliamps is not None):
             if active is None or active == args.index:
@@ -1330,7 +1397,7 @@ def run(args: argparse.Namespace, *, transport=None, token: str | None = None) -
             _die(f"HTTP {status}: invalid write response; outcome unknown; inspect state and do not retry",
                  EXIT_CONFIRMATION)
         _die(f"HTTP {status}: expected a valid JSON response", EXIT_HTTP)
-    if args.action in DP_READS or args.action in DP_WRITES:
+    if args.action in DP_READS or args.action in DP_DEVICE_WRITES:
         _check_dp200(response, args.action, args, snapshot=args.action in DP_READS)
         if args.action in DP_WRITES:
             # Never refresh the user's revision before PUT. A new GET supersedes it.
@@ -1342,6 +1409,22 @@ def run(args: argparse.Namespace, *, transport=None, token: str | None = None) -
             key = "settings" if read == "dp200-settings" else "groups"
             if response[key] != actual[key] or response.get("activeIndex") != actual.get("activeIndex"):
                 _die("DP200 follow-up read differs; inspect device, do not retry", EXIT_CONFIRMATION)
+        elif args.action == "dp200-preset-select":
+            status, actual, detail = _request(args.base_url, "dp200-presets", args, token=auth, transport=transport)
+            if status != 200 or detail:
+                _die("DP200 follow-up read failed; inspect device, do not retry", EXIT_CONFIRMATION)
+            _check_dp200(actual, args.action, args, snapshot=True)
+            if response.get("groups") != actual.get("groups") or response.get("activeIndex") != actual.get("activeIndex"):
+                _die("DP200 follow-up read differs; inspect device, do not retry", EXIT_CONFIRMATION)
+        elif args.action == "dp200-bluetooth-name-update":
+            status, actual, detail = _request(args.base_url, "dp200-bluetooth-name", args, token=auth,
+                                               transport=transport)
+            if status != 200 or detail:
+                _die("DP200 Bluetooth name readback failed; inspect device, do not retry", EXIT_CONFIRMATION)
+            if (not isinstance(actual, dict) or actual.get("sessionId") != args.session
+                    or actual.get("name") != args.name or not isinstance(actual.get("revision"), str)
+                    or not re.fullmatch(r"[0-9a-fA-F]{32}", actual["revision"])):
+                _die("DP200 Bluetooth name readback differs; inspect device, do not retry", EXIT_CONFIRMATION)
         _json_dump(response)
         return 0
     if args.action in {"automation-sequence-update", "automation-sweep-update", "automation-timer-update"}:
@@ -1804,8 +1887,8 @@ def _check_client_safety(parser, expect, base, mock):
             raise AssertionError("sensitive fixture leaked in client output")
         return rc, out.getvalue(), err.getvalue()
 
-    expect("1.4.0 operation coverage", len(READ_ACTIONS) == 16 and len(WRITE_ACTIONS) == 29
-           and check_contract(json.dumps(contract).encode()) == 45)
+    expect("1.4.0 operation coverage", len(READ_ACTIONS) == 18 and len(WRITE_ACTIONS) == 32
+           and check_contract(json.dumps(contract).encode()) == 50)
     for name in (*WRITE_ACTIONS, *READ_ACTIONS, "inspect"):
         args = argparse.Namespace(base_url=base, action=name, write=name not in WRITE_ACTIONS)
         rc, out, _ = exercise(args)
@@ -2471,16 +2554,67 @@ def self_test() -> int:
                         backlightLevel=10, screenOffLevel=0, volumeLevel=1, autoOutputEnabled=True, panelLocked=True)
         groups = [dict(index=i, setMillivolts=4900, setMilliamps=100, ovpMillivolts=6000,
                        ocpMilliamps=450) for i in range(10)]
+        details = {
+            "model": "DP200", "deviceType": 257, "hardwareVersionRaw": 12, "firmwareVersionRaw": 24,
+            "firmwareCount": 1, "runFlag": 160, "year": 25, "month": 3, "day": 9,
+            "bootVersion": 1, "appVersion": 2, "serialNumber": "******ABCD", "transport": "USB HID",
+            "sdkVersion": "1.1.0", "channelState": 0, "droppedSamples": 0, "fullMetadata": True,
+            "supportsPresetSelection": True, "supportsBluetoothName": True,
+            "supportsStatisticsClear": True, "supportsFullDeviceDetails": True,
+            "supportsChannelState": True, "supportsDroppedSamples": True,
+        }
+        bluetooth_name = "DP200"
         calls = []
         active_index = 0
         write_error = None
 
         def offline(method, path, headers, data):
+            nonlocal active_index, bluetooth_name
             body = json.loads(data) if data else None
             calls.append((method, path, body))
             if path == "/api/v1/state":
                 return 200, state, ""
             resource = path.split("?")[0]
+            if method == "GET":
+                assert path.endswith("?expectedSessionId=" + session)
+                if resource == "/api/v1/dp200/details":
+                    return 200, {"sessionId": session, "details": details}, ""
+                revisions[resource] = uuid.uuid4().hex
+                if resource == "/api/v1/dp200/bluetooth-name":
+                    return 200, {"sessionId": session, "revision": revisions[resource], "name": bluetooth_name}, ""
+            elif resource == "/api/v1/dp200/statistics/clear":
+                assert method == "POST" and headers.get("Idempotency-Key")
+                assert body == {"expectedSessionId": session}
+                return 200, {"sessionId": session, "operationId": str(uuid.uuid4()),
+                             "outcome": "confirmed", "state": state}, ""
+            elif resource.startswith("/api/v1/dp200/presets/") and resource.endswith("/select"):
+                assert method == "POST" and headers.get("Idempotency-Key")
+                assert set(body) == {"expectedSessionId", "expectedRevision"} and body["expectedSessionId"] == session
+                if revisions.pop("/api/v1/dp200/presets", None) != body["expectedRevision"]:
+                    return 409, {"code": "stale_revision"}, ""
+                if write_error == "timeout":
+                    raise socket.timeout()
+                if write_error == "busy":
+                    return 409, {"code": "busy"}, ""
+                index = int(resource.split("/api/v1/dp200/presets/", 1)[1].split("/")[0])
+                if write_error != "mismatch":
+                    active_index = index
+                return 200, {"sessionId": session, "operationId": str(uuid.uuid4()), "outcome": "confirmed",
+                             "state": state, "activeIndex": active_index, "groups": groups}, ""
+            elif resource == "/api/v1/dp200/bluetooth-name":
+                assert method == "PUT" and headers.get("Idempotency-Key")
+                assert set(body) == {"expectedSessionId", "expectedRevision", "name"} and body["expectedSessionId"] == session
+                if revisions.pop(resource, None) != body["expectedRevision"]:
+                    return 409, {"code": "stale_revision"}, ""
+                if write_error == "timeout":
+                    raise socket.timeout()
+                if write_error == "busy":
+                    return 409, {"code": "busy"}, ""
+                name = body["name"] + "-X" if write_error == "name_mismatch" else body["name"]
+                if write_error not in ("mismatch", "name_mismatch"):
+                    bluetooth_name = name
+                return 200, {"sessionId": session, "operationId": str(uuid.uuid4()), "outcome": "confirmed",
+                             "state": state, "name": name}, ""
             payload = {"sessionId": session}
             if method == "GET":
                 assert path.endswith("?expectedSessionId=" + session)
@@ -2518,6 +2652,10 @@ def self_test() -> int:
             args = ["--base-url", base, "--write", action, "--session", session]
             if action in DP_WRITES:
                 args.extend(["--revision", revisions[WRITE_ACTIONS[action][1]]])
+            elif action == "dp200-preset-select":
+                args.extend(["--revision", revisions["/api/v1/dp200/presets"]])
+            elif action == "dp200-bluetooth-name-update":
+                args.extend(["--revision", revisions["/api/v1/dp200/bluetooth-name"]])
             return parser.parse_args([*args, *options])
 
         for action in sorted(DP_READS):
@@ -2542,6 +2680,46 @@ def self_test() -> int:
                    and calls == [("GET", "/api/v1/state", None), ("PUT", path, body),
                                  ("GET", path + "?expectedSessionId=" + session, None)])
 
+        state["outputOn"] = False
+        select = write_args("dp200-preset-select", "--index", "2")
+        expect("dp200-preset-select uses POST, expected revision and re-reads active group",
+               exercise(select) == 0 and calls == [
+                   ("GET", "/api/v1/state", None),
+                   ("POST", "/api/v1/dp200/presets/2/select",
+                    {"expectedSessionId": session, "expectedRevision": select.revision}),
+                   ("GET", "/api/v1/dp200/presets?expectedSessionId=" + session, None)])
+        clear = write_args("dp200-statistics-clear")
+        expect("dp200-statistics-clear posts session only and requires confirmation",
+               exercise(clear) == 0 and calls == [
+                   ("GET", "/api/v1/state", None),
+                   ("POST", "/api/v1/dp200/statistics/clear", {"expectedSessionId": session})])
+        rename = write_args("dp200-bluetooth-name-update", "--name", "DP200-X")
+        expect("dp200-bluetooth-name-update uses PUT and re-reads name",
+               exercise(rename) == 0 and calls == [
+                   ("GET", "/api/v1/state", None),
+                   ("PUT", "/api/v1/dp200/bluetooth-name",
+                    {"expectedSessionId": session, "expectedRevision": rename.revision, "name": "DP200-X"}),
+                   ("GET", "/api/v1/dp200/bluetooth-name?expectedSessionId=" + session, None)])
+        bad_name = parser.parse_args(["--base-url", base, "--write", "dp200-bluetooth-name-update",
+                                      "--session", session, "--revision", uuid.uuid4().hex, "--name", "中文"])
+        expect("reject non-ASCII Bluetooth name before requests", exercise(bad_name) == EXIT_USAGE and not calls)
+        for write_error, code in [("mismatch", EXIT_CONFIRMATION), ("busy", EXIT_HTTP), ("timeout", EXIT_TRANSPORT)]:
+            read = parser.parse_args(["--base-url", base, "dp200-presets", "--session", session])
+            expect("fresh preset baseline for select " + write_error, exercise(read) == 0)
+            args = write_args("dp200-preset-select", "--index", "3")
+            expect("preset select " + write_error + " fails without retry", exercise(args) == code
+                   and [m for m, _, _ in calls] == ["GET", "POST"])
+        write_error = "name_mismatch"
+        read = parser.parse_args(["--base-url", base, "dp200-bluetooth-name", "--session", session])
+        expect("fresh name baseline for mismatched readback", exercise(read) == 0)
+        bad_rename = write_args("dp200-bluetooth-name-update", "--name", "DP200-Z")
+        expect("mismatched Bluetooth name readback fails without retry", exercise(bad_rename) == EXIT_CONFIRMATION
+               and [m for m, _, _ in calls] == ["GET", "PUT"])
+        write_error = None
+        for action in ("dp200-presets", "dp200-bluetooth-name"):
+            read = parser.parse_args(["--base-url", base, action, "--session", session])
+            expect("fresh baseline after failed writes: " + action, exercise(read) == 0)
+
         def blocked(name, args):
             expect(name, exercise(args) == EXIT_USAGE and calls == [("GET", "/api/v1/state", None)])
 
@@ -2555,9 +2733,17 @@ def self_test() -> int:
             state[field] = value
             blocked(field + " blocks display changes", display)
             blocked(field + " blocks preset changes", preset)
+            blocked(field + " blocks preset selection", write_args("dp200-preset-select", "--index", "1"))
+            blocked(field + " blocks statistics clear", write_args("dp200-statistics-clear"))
+            blocked(field + " blocks Bluetooth rename", write_args("dp200-bluetooth-name-update", "--name", "DP200-Q"))
             state[field] = previous
         state["outputOn"] = True
         blocked("output on blocks preset changes", preset)
+        blocked("output on blocks preset selection", write_args("dp200-preset-select", "--index", "1"))
+        blocked("output on blocks statistics clear", write_args("dp200-statistics-clear"))
+        rename_on = write_args("dp200-bluetooth-name-update", "--name", "DP200-Y")
+        expect("Bluetooth rename remains available with output on", exercise(rename_on) == 0
+               and calls[1][0] == "PUT")
         for option in ["--reverse-protection-enabled", "--auto-output-enabled", "--panel-locked"]:
             value = "false" if option == "--reverse-protection-enabled" else "true"
             blocked("output on blocks " + option, write_args("dp200-settings-update", option, value))

@@ -25,6 +25,10 @@ Check(Convert.ToHexString(Dp200Protocol.WaveformQuery()) == "AF01010A014103", "w
 var d = new Dp200Protocol();
 var device = d.Feed(info).Single();
 Check(device.Info is { Model: "DP200", Serial: "000102030405060708090A0B" } && !device.IsBootloader, "identity");
+Check(device.Details is { DeviceType: 0x0101, HardwareVersionRaw: 0x0C, FirmwareVersionRaw: 0x18, FirmwareCount: 1,
+    RunFlag: 0xA0, Year: 0x19, Month: 3, Day: 9, Transport: "BLE" }, "identity details");
+Check(Dp200Protection.Describe(7) == "RCP 反向电流保护" && Dp200Protection.IsKnown(7) && !Dp200Protection.IsKnown(8),
+    "RCP protection code mapping");
 // Real hardware uses length 0x16. Keep the serial synthetic and checksum the extra byte.
 var extendedInfo = FixSum([.. info[..4], 22, .. info[5..^1], 0xFF, 0]);
 for (int split = 0; split < extendedInfo.Length; ++split)
@@ -40,9 +44,15 @@ Check(d.Feed(FixSum([.. info[..4], 23, .. info[5..^1], 1, 2, 0])).Count == 0, "u
 Console.WriteLine("PASS: 21/22 byte identities, 28 extended splits, bad extension and invalid length");
 var boot = info.ToArray(); boot[10] = 0xBA;
 Check(d.Feed(FixSum(boot)).Single().IsBootloader, "BOOT");
-var meter = d.Feed(realtime).Single().Samples.Single();
-Check(meter is { Voltage: 5, Current: 0.25, Power: 1.25, Temperature: -0.5, OutputOn: true, Mode: OperatingMode.Cc }
+var realtimeReply = d.Feed(realtime).Single();
+var meter = realtimeReply.Samples.Single();
+Check(meter is { Voltage: 5, Current: 0.25, Power: 1.25, Temperature: -0.5, OutputOn: true, Mode: OperatingMode.Cc, WorkSeconds: 3723 }
     && meter.CapacityAh == 197.121 && meter.EnergyWh == 394.5, "real-time units");
+// Real hardware captures report a capability maximum above 30 V (32.110 V); commands stay capped at 30 V.
+var validHighMax = realtimeReply with { MaxMillivolts = 32110, SetMilliamps = 1000 };
+Check(Dp200Edit.ValidCachedAutomationSnapshot(validHighMax)
+    && !Dp200Edit.ValidCachedAutomationSnapshot(validHighMax with { ProtectionCode = 8 }),
+    "capability max above 30 V remains valid while unknown protection stays rejected");
 var wave = FixSum([0xDF, 1, 1, 0x0A, 103, .. Enumerable.Range(0, 20).SelectMany(i => new byte[]{ (byte)i, 1, 0xFA, 0 }), .. realtime[5..^1], 0]);
 for (int split = 0; split < wave.Length; split++)
 {
@@ -65,6 +75,8 @@ Console.WriteLine("PASS: synthetic identity, BOOT, meter, 109 splits, echo, inva
 
 OutputCheck.Run();
 await DeviceSettingsCheck.RunAsync(device);
+await NativeSessionCheck.RunAsync();
+await BleFeatureCheck.RunAsync();
 await StartupScanCheck.RunAsync();
 if (args.Contains("--protocol-only")) return;
 await StateCheck.RunAsync(device, new Dp200Protocol().Feed(wave).Single());

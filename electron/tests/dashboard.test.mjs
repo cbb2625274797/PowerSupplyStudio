@@ -123,7 +123,7 @@ test('C# OperatingMode, missing readings, zero, three decimals and simulation OP
   h.render();
   assert.match(h.text, /累计能量--Wh累计容量--Ah/);
   assert.match(h.text, /实测模式 · 暂无测量/);
-  assert.match(h.text, /过功率185\.5 W/);
+  assert.ok(h.text.includes('过功率185.5 W') || h.field('OPP').value === '185.5');
 });
 
 test('ten local slots by index; rename, enable and save without an output or preset-group write', async () => {
@@ -356,4 +356,29 @@ test('unknown group never defaults to M0; fault, busy, and missing write permiss
   h.click(h.button('取消'));
   assert.equal(h.field('OTP').value, '80');
   assert.equal(h.calls.length, 0);
+});
+
+test('simulation protection limits render editable OVP/OCP/OPP and submit via setSimulationLimits', async () => {
+  const h = mount();
+  const simCalls = [];
+  h.props.context.hostAvailable = true;
+  h.pss.setSimulationLimits = async (sessionId, ovp, ocp, opp) => {
+    simCalls.push({ sessionId, ovp, ocp, opp });
+    h.state.protections = { ovpV: ovp, ocpA: ocp, oppW: opp, otpC: 60 };
+    return { ok: true };
+  };
+  Object.assign(h.state, {
+    sourceKind: 'simulation', controlSurface: 'simulation-generic', canControl: true, hasTelemetry: true,
+    sessionId: '0123456789abcdef0123456789abcdef', isReplaying: false, isAutomationRunning: false,
+    outputEnabled: true, protections: { ovpV: 31, ocpA: 10.5, oppW: 205, otpC: 60 },
+  });
+  h.render();
+  assert.equal(h.field('OVP').value, '31.000');
+  assert.equal(h.field('OCP').value, '10.500');
+  assert.equal(h.field('OPP').value, '205.0');
+  h.edit('OVP', '22.500');
+  await h.button('保存 OVP').onClick();
+  h.render();
+  assert.deepEqual(simCalls, [{ sessionId: h.state.sessionId, ovp: 22.5, ocp: 10.5, opp: 205 }]);
+  assert.equal(h.field('OVP').value, '22.500');
 });

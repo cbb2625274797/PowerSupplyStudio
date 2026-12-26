@@ -276,6 +276,12 @@ internal static partial class Program
             Check(state.GetProperty("limits").ValueKind == System.Text.Json.JsonValueKind.Null, "hardware limits are unknown, not defaults");
             Check(!state.GetProperty("canControl").GetBoolean() && state.GetProperty("controlSurface").GetString() == "dp200-dedicated-edit", "dedicated DP200 capability only");
             var id = state.GetProperty("sessionId").GetString()!;
+            var meterOnly = Reading();
+            Put(ble, "_latestReply", meterOnly with { Meter = meterOnly.Meter!.Value with { WorkSeconds = 1450901 } });
+            var meterResponse = await Send(http, "GET", "/api/v1/telemetry/latest");
+            Check(meterResponse.GetProperty("sample").GetProperty("workSeconds").GetUInt32() == 1450901,
+                "DP200 latest uses standalone meter, even without a waveform point");
+            Put(ble, "_latestReply", meterOnly);
             var noBleTransaction = () => Field(ble, "_edit").GetValue(ble) is null
                 && Field(ble, "_deviceRequest").GetValue(ble) is null;
             bool PeriodicDispatchDeferred()

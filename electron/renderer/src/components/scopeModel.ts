@@ -2,6 +2,12 @@ import type { TelemetrySample } from '@shared/pss';
 
 export type ScopeChannelKey = 'voltageV' | 'currentA' | 'powerW' | 'temperatureC' | 'energyWh' | 'capacityAh';
 
+export interface ScopeLimitLine {
+  channel: ScopeChannelKey;
+  value: number;
+  label: string;
+}
+
 export interface ScopeChannelDef {
   key: ScopeChannelKey;
   label: string;

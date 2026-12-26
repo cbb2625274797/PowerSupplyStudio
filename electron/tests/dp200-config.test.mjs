@@ -20,7 +20,7 @@ assert.equal(errors.length, 0, errors.map(({ messageText }) => ts.flattenDiagnos
 
 const SESSION = 'offline-session-a', NEXT_SESSION = 'offline-session-b';
 const READ_TIME = '12:34:56';
-const METHODS = ['readDp200Settings', 'readDp200Presets', 'saveDp200Settings', 'saveDp200Preset'];
+const METHODS = ['readDp200Settings', 'readDp200Presets', 'saveDp200Settings', 'saveDp200Preset', 'selectDp200Preset'];
 
 function readyState(patch = {}) {
   return {
@@ -576,5 +576,139 @@ for (const resource of ['system', 'presets']) {
     const change = resource === 'system' ? { settings: { volumeLevel: 1 } } : { index: 1, group: { setMillivolts: 7000 } };
     assert.equal(await hook.value.save(change), false);
     assert.equal(hook.calls.length, 2);
+  });
+}
+
+test('selectPreset activates a different group with its revision and adopts the confirmed readback', async t => {
+  const hook = mountConfig(t);
+  const { system, presets } = await loadConfig(hook);
+  const selecting = hook.value.selectPreset(2);
+  hook.flush();
+  assert.equal(hook.value.saving, true);
+  assert.equal(hook.value.canSave, false);
+  assert.equal(hook.value.canRead, false);
+  assert.equal(hook.value.presets, presets, 'never publish an optimistic selection');
+  assert.equal(await hook.value.selectPreset(2), false, 'a second selection cannot overlap');
+  assert.equal(await hook.value.save({ index: 0, group: { setMillivolts: 8000 } }), false);
+  hook.value.read();
+  assert.equal(hook.calls.filter(call => call.method === 'selectDp200Preset').length, 1);
+  assert.equal(hook.calls.length, 3);
+  assert.deepEqual(hook.last('selectDp200Preset').args, [SESSION, presets.revision, 2]);
+  const confirmed = presetsSnapshot(SESSION, 'presets-selected', 2);
+  await hook.reply(hook.last('selectDp200Preset'), confirmed);
+  assert.equal(await selecting, true);
+  assert.equal(hook.value.presets, confirmed);
+  assert.equal(hook.value.active, confirmed.groups[2]);
+  assert.equal(hook.value.system, system, 'selection never replaces the system snapshot');
+  assert.equal(hook.value.saving, false);
+  assert.equal(hook.value.failed, false);
+  assert.equal(hook.value.message, '已启用 M2。');
+  await hook.advance(60_000);
+  assert.equal(hook.calls.length, 3, 'selection does not trigger an automatic reread');
+  assert.equal(hook.pendingTimers, 0);
+});
+
+test('selectPreset requires a known different group in the current session baseline', async t => {
+  const noBaseline = mountConfig(t);
+  assert.equal(await noBaseline.value.selectPreset(2), false, 'no baseline yet');
+  assert.equal(noBaseline.calls.length, 0);
+
+  const active = mountConfig(t);
+  await loadConfig(active);
+  assert.equal(await active.value.selectPreset(1), false, 'already active');
+  assert.equal(active.calls.length, 2);
+
+  const foreign = mountConfig(t);
+  await loadConfig(foreign, systemSnapshot(), presetsSnapshot(NEXT_SESSION, 'foreign', 1));
+  assert.equal(await foreign.value.selectPreset(2), false, 'baseline belongs to another session');
+  assert.equal(foreign.calls.length, 2);
+});
+
+for (const [name, options] of [
+  ['output on', { state: readyState({ outputEnabled: true }) }],
+  ['active fault', { state: readyState({ fault: { active: true, code: 'fixture', message: null, occurredAt: null } }) }],
+  ['unknown output state', { state: readyState({ outputEnabled: null }) }],
+]) {
+  test(`selectPreset is blocked while ${name}`, async t => {
+    const hook = mountConfig(t, options);
+    await loadConfig(hook);
+    assert.equal(hook.value.canSaveOffline, false);
+    assert.equal(await hook.value.selectPreset(2), false);
+    assert.equal(hook.calls.length, 2);
+    assert.equal(hook.value.presets.activeIndex, 1);
+  });
+}
+
+test('selectPreset is blocked before readiness or without a live session', async t => {
+  const busy = mountConfig(t, { state: readyState({ isBusy: true }) });
+  assert.equal(await busy.value.selectPreset(2), false);
+  await busy.advance(60_000);
+  assert.equal(busy.calls.length, 0);
+
+  const disconnected = mountConfig(t, { state: readyState({ connection: { mode: 'disconnected' } }) });
+  assert.equal(await disconnected.value.selectPreset(2), false);
+  await disconnected.advance(60_000);
+  assert.equal(disconnected.calls.length, 0);
+});
+
+test('failed preset selection consumes the old revision and never retries automatically', async t => {
+  const hook = mountConfig(t);
+  const original = await loadConfig(hook);
+  const selecting = hook.value.selectPreset(2);
+  hook.flush();
+  assert.equal(hook.last('selectDp200Preset').args[1], original.presets.revision);
+  await hook.reject(hook.last('selectDp200Preset'));
+  assert.equal(await selecting, false);
+  assert.equal(hook.value.presets, null, 'a possibly consumed revision cannot be reused');
+  assert.equal(hook.value.system, original.system, 'failure preserves the independent resource');
+  assert.equal(hook.value.saving, false);
+  assert.equal(hook.value.failed, true);
+  assert.equal(hook.value.message, '启用预设未确认，未重试。请重新读取并核对设备。');
+  assert.equal(await hook.value.selectPreset(2), false);
+  hook.update({ busy: true });
+  hook.update({ state: readyState({ capturedAt: 2 }), busy: false });
+  await hook.advance(60_000);
+  assert.equal(hook.calls.length, 3, 'no selection retry or implicit reread after a lost/failed reply');
+  assert.equal(hook.pendingTimers, 0);
+
+  const refresh = hook.value.read();
+  hook.flush();
+  const fresh = presetsSnapshot(SESSION, 'presets-refreshed', 1);
+  await hook.reply(hook.last('readDp200Settings'), systemSnapshot());
+  await hook.reply(hook.last('readDp200Presets'), fresh);
+  await refresh;
+  const retry = hook.value.selectPreset(2);
+  hook.flush();
+  assert.equal(hook.last('selectDp200Preset').args[1], fresh.revision, 'only a new revision authorizes another selection');
+  await hook.reply(hook.last('selectDp200Preset'), presetsSnapshot(SESSION, 'presets-selected', 2));
+  assert.equal(await retry, true);
+  assert.equal(hook.value.presets.activeIndex, 2);
+  assert.equal(hook.calls.filter(call => call.method === 'selectDp200Preset' && call.args[1] === original.presets.revision).length, 1);
+});
+
+for (const outcome of ['reply', 'reject']) {
+  test(`session switch ignores a late preset selection ${outcome}`, async t => {
+    const hook = mountConfig(t);
+    await loadConfig(hook);
+    const selecting = hook.value.selectPreset(2);
+    hook.flush();
+    const old = hook.last('selectDp200Preset');
+    hook.update({ state: readyState({ sessionId: NEXT_SESSION }) });
+    assert.equal(hook.value.saving, false);
+    assert.equal(hook.value.presets, null);
+    await hook.advance();
+    if (outcome === 'reject') await hook.reject(old);
+    else await hook.reply(old, presetsSnapshot(SESSION, 'late-presets', 2));
+    assert.equal(await selecting, false, 'stale confirmation is not a successful selection for the new session');
+    assert.equal(hook.value.session, NEXT_SESSION);
+    assert.equal(hook.value.failed, false);
+    assert.equal(hook.value.message, '');
+    assert.equal(hook.value.reading, true);
+    const system = systemSnapshot(NEXT_SESSION, 'new-system'), presets = presetsSnapshot(NEXT_SESSION, 'new-presets', 2);
+    await hook.reply(hook.last('readDp200Settings'), system);
+    await hook.reply(hook.last('readDp200Presets'), presets);
+    assert.equal(hook.value.system, system);
+    assert.equal(hook.value.presets, presets);
+    assert.equal(hook.calls.filter(call => call.method === 'selectDp200Preset').length, 1);
   });
 }

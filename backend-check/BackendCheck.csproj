@@ -26,6 +26,12 @@
     <Compile Include="..\Storage\**\*.cs" />
     <Compile Include="..\ViewModels\**\*.cs" />
     <Compile Include="..\Api\ApiModels.cs" />
+    <Compile Include="..\Api\OpenApiDocument.cs" />
+    <EmbeddedResource Include="..\Api\openapi.json" LogicalName="PowerSupplyStudio.Api.openapi.json" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="ProtocolCheck" />
   </ItemGroup>
 
 </Project>

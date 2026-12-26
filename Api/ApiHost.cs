@@ -359,6 +359,30 @@ public sealed class ApiHost : IAsyncDisposable
             changes.Validate(index);
             return await ReplyAsync(_backend.WriteDp200PresetAsync(Guid.NewGuid(), session, revision, index, changes, ct), ct);
         });
+        app.MapPost("/api/v1/dp200/presets/{index:int}/select", async (HttpContext context, int index, CancellationToken ct) =>
+        {
+            var (session, revision, _) = Dp200RevisionBody(context);
+            if (index is < 0 or > 9) throw ApiRequestException.Invalid("Preset group must be between 0 and 9.");
+            return await ReplyAsync(_backend.SelectDp200PresetAsync(Guid.NewGuid(), session, revision, index, ct), ct);
+        });
+        app.MapPost("/api/v1/dp200/statistics/clear", async (HttpContext context, CancellationToken ct) =>
+        {
+            if (context.Request.Query.Count != 0) throw ApiRequestException.Invalid("Query parameters are not allowed.");
+            var body = RequireExactBody(context, "expectedSessionId");
+            var session = RequiredString(body, "expectedSessionId");
+            ValidateSessionId(session);
+            return await ReplyAsync(_backend.ClearDp200StatisticsAsync(Guid.NewGuid(), session, ct), ct);
+        });
+        app.MapGet("/api/v1/dp200/details", async (HttpRequest request, CancellationToken ct) =>
+            await ReplyAsync(_backend.ReadDp200DetailsAsync(Dp200Session(request), ct), ct));
+        app.MapGet("/api/v1/dp200/bluetooth-name", async (HttpRequest request, CancellationToken ct) =>
+            await ReplyAsync(_backend.ReadDp200BluetoothNameAsync(Dp200Session(request), ct), ct));
+        app.MapPut("/api/v1/dp200/bluetooth-name", async (HttpContext context, CancellationToken ct) =>
+        {
+            var (session, revision, body) = Dp200RevisionBody(context, "name");
+            var name = RequiredString(body, "name");
+            return await ReplyAsync(_backend.WriteDp200BluetoothNameAsync(Guid.NewGuid(), session, revision, name, ct), ct);
+        });
         app.MapGet("/api/v1/settings", async (CancellationToken ct) => await ReplyAsync(_backend.GetSettingsAsync(ct), ct));
         app.MapGet("/api/v1/automation", async (CancellationToken ct) => await ReplyAsync(_backend.GetAutomationAsync(ct), ct));
         app.MapGet("/api/v1/automation/programs", async (HttpRequest request, CancellationToken ct) =>
@@ -786,6 +810,19 @@ public sealed class ApiHost : IAsyncDisposable
             || revision.Length != 32 || !Guid.TryParseExact(revision, "N", out _))
             throw ApiRequestException.Invalid("Use the exact sessionId and revision from the DP200 snapshot.");
         return (session, revision, body, body.GetProperty("patch"));
+    }
+
+    private static (string Session, string Revision, JsonElement Body) Dp200RevisionBody(HttpContext context, params string[] extraProperties)
+    {
+        if (context.Request.Query.Count != 0) throw ApiRequestException.Invalid("Query parameters are not allowed.");
+        var keys = new[] { "expectedSessionId", "expectedRevision" }.Concat(extraProperties).ToArray();
+        var body = RequireExactBody(context, keys);
+        var session = RequiredString(body, "expectedSessionId");
+        var revision = RequiredString(body, "expectedRevision");
+        if (session.Length != 32 || !Guid.TryParseExact(session, "N", out _)
+            || revision.Length != 32 || !Guid.TryParseExact(revision, "N", out _))
+            throw ApiRequestException.Invalid("Use the exact sessionId and revision from the DP200 snapshot.");
+        return (session, revision, body);
     }
 
     private static void RequireOnly(JsonElement value, params string[] allowed)

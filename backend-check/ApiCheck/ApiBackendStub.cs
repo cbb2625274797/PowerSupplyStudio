@@ -13,6 +13,13 @@ internal abstract class ApiBackendBase : IApiBackend
     public virtual Task<ApiDp200PresetsSnapshot> ReadDp200PresetsAsync(string expectedSessionId, CancellationToken token) => Unsupported<ApiDp200PresetsSnapshot>();
     public virtual Task<ApiDp200PresetsOperation> WriteDp200PresetAsync(Guid operationId, string expectedSessionId,
         string expectedRevision, int index, ApiDp200PresetPatch patch, CancellationToken token) => Unsupported<ApiDp200PresetsOperation>();
+    public virtual Task<ApiDp200PresetsOperation> SelectDp200PresetAsync(Guid operationId, string expectedSessionId,
+        string expectedRevision, int index, CancellationToken token) => Unsupported<ApiDp200PresetsOperation>();
+    public virtual Task<ApiOperationResponse> ClearDp200StatisticsAsync(Guid operationId, string expectedSessionId, CancellationToken token) => Unsupported<ApiOperationResponse>();
+    public virtual Task<ApiDp200DetailsSnapshot> ReadDp200DetailsAsync(string expectedSessionId, CancellationToken token) => Unsupported<ApiDp200DetailsSnapshot>();
+    public virtual Task<ApiDp200BluetoothNameSnapshot> ReadDp200BluetoothNameAsync(string expectedSessionId, CancellationToken token) => Unsupported<ApiDp200BluetoothNameSnapshot>();
+    public virtual Task<ApiDp200BluetoothNameOperation> WriteDp200BluetoothNameAsync(Guid operationId, string expectedSessionId,
+        string expectedRevision, string name, CancellationToken token) => Unsupported<ApiDp200BluetoothNameOperation>();
     public virtual Task<ApiSettingsResponse> GetSettingsAsync(CancellationToken token) => Unsupported<ApiSettingsResponse>();
     public virtual Task<ApiAutomationResponse> GetAutomationAsync(CancellationToken token) => Unsupported<ApiAutomationResponse>();
     public virtual Task<ApiAutomationProgramsResponse> GetAutomationProgramsAsync(CancellationToken token) => Unsupported<ApiAutomationProgramsResponse>();

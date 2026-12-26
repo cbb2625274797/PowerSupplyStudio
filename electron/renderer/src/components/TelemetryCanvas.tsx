@@ -10,6 +10,7 @@ interface InstrumentGaugeProps {
   onDraftChange: (index: number, value: string) => void;
   onDragChange: (draft: { index: number; value: string } | null) => void;
   onCommit: (index: number, value: number) => void;
+  voltageStep?: number;
 }
 
 const gaugeScale = [30, 10, 180];
@@ -30,7 +31,7 @@ function readoutPosition({ x, y }: { x: number; y: number }, size: { width: numb
     top: y < size.height / 2 ? 0 : size.height - height };
 }
 
-export function InstrumentGauge({ telemetry, voltageDraft, currentDraft, disabled, onDraftChange, onDragChange, onCommit }: InstrumentGaugeProps) {
+export function InstrumentGauge({ telemetry, voltageDraft, currentDraft, disabled, onDraftChange, onDragChange, onCommit, voltageStep = 0.001 }: InstrumentGaugeProps) {
   const stageRef = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState({ width: 218, height: 182 });
   const [activeGrip, setActiveGrip] = useState<{ index: number; snapped: boolean } | null>(null);
@@ -83,7 +84,11 @@ export function InstrumentGauge({ telemetry, voltageDraft, currentDraft, disable
     const drag = dragRef.current;
     if (!drag || disabled) return;
     if (activeGrip?.snapped !== snapped) setActiveGrip({ index: drag.index, snapped });
-    const value = (snapped ? Math.round(drag.rawValue) : drag.rawValue).toFixed(3);
+    const step = drag.index === 0 ? voltageStep : 0.001;
+    const quantum = snapped ? 1 : step;
+    const stepped = Math.round(drag.rawValue / quantum) * quantum;
+    const decimals = drag.index === 0 && step === 0.01 ? 2 : 3;
+    const value = (snapped ? Math.round(drag.rawValue) : stepped).toFixed(decimals);
     drag.displayed = Number(value);
     onDragChange({ index: drag.index, value });
   };
@@ -142,7 +147,8 @@ export function InstrumentGauge({ telemetry, voltageDraft, currentDraft, disable
     }[event.key];
     if (next == null) return;
     event.preventDefault();
-    onDraftChange(index, clamp(next, 0, gaugeScale[index]).toFixed(3));
+    const kStep = index === 0 ? voltageStep : 0.001;
+    onDraftChange(index, (Math.round(clamp(next, 0, gaugeScale[index]) / kStep) * kStep).toFixed(index === 0 && voltageStep === 0.01 ? 2 : 3));
   };
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const valuesRef = useRef([0, 0, 0]);
@@ -157,6 +163,7 @@ export function InstrumentGauge({ telemetry, voltageDraft, currentDraft, disable
     const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     const values = valuesRef.current;
     let frame = 0;
+    let settleTimer = 0;
     let disposed = false;
 
     const draw = () => {
@@ -211,27 +218,43 @@ export function InstrumentGauge({ telemetry, voltageDraft, currentDraft, disable
       if (animating) frame = window.requestAnimationFrame(draw);
     };
 
-    draw();
-    const observer = new ResizeObserver(() => {
+    const scheduleDraw = () => {
+      window.clearTimeout(settleTimer);
+      if (disposed) return;
+      if (host.closest('.sidebar-animating')) {
+        settleTimer = window.setTimeout(scheduleDraw, 50);
+        return;
+      }
       window.cancelAnimationFrame(frame);
       frame = window.requestAnimationFrame(draw);
+    };
+
+    scheduleDraw();
+    const observer = new ResizeObserver(() => {
+      window.cancelAnimationFrame(frame);
+      scheduleDraw();
     });
     observer.observe(host);
     return () => {
       disposed = true;
+      window.clearTimeout(settleTimer);
       observer.disconnect();
       window.cancelAnimationFrame(frame);
     };
   }, [telemetry?.voltageV, telemetry?.currentA, telemetry?.powerW]);
 
+  // Grip sits directly on its ring track so the slider handle and the progress arc stay attached.
+  const ringUnit = Math.max(0.7, Math.min(size.width, size.height) / 182);
   const grips = drafts.map((_, index) => {
     const value = draftValue(index);
     const angle = -Math.PI / 2 + value / gaugeScale[index] * Math.PI * 2;
-    const radius = Math.min(size.width, size.height) * 0.395 - index * 17 * scale;
-    const offset = 10 * scale;
-    const x = size.width / 2 + Math.cos(angle) * (radius + offset);
-    const y = size.height / 2 + Math.sin(angle) * (radius + offset);
-    return { index, value, angle, radius, x, y, unit: index === 0 ? 'V' : 'A' };
+    const radius = Math.min(size.width, size.height) * 0.395 - index * 17 * ringUnit;
+    const x = size.width / 2 + Math.cos(angle) * radius;
+    const y = size.height / 2 + Math.sin(angle) * radius;
+    const stemInner = Math.max(0, radius - 11 * scale);
+    const stemX = size.width / 2 + Math.cos(angle) * stemInner;
+    const stemY = size.height / 2 + Math.sin(angle) * stemInner;
+    return { index, value, angle, radius, x, y, stemX, stemY, unit: index === 0 ? 'V' : 'A' };
   });
   const grip = activeGrip && !disabled ? grips[activeGrip.index] : null;
 
@@ -239,7 +262,7 @@ export function InstrumentGauge({ telemetry, voltageDraft, currentDraft, disable
     <div ref={stageRef} className="gauge-stage" style={{ '--gauge-scale': scale } as CSSProperties}>
       <canvas ref={canvasRef} className="instrument-gauge" aria-hidden="true" />
       <svg className="gauge-controls" width={size.width} height={size.height} role="group" aria-label="设定值草稿控制">
-        {grips.map(({ index, value, angle, radius, x, y, unit }) => {
+        {grips.map(({ index, value, x, y, stemX, stemY, unit }) => {
           return (
             <g key={index} className="gauge-slider" role="slider" tabIndex={disabled ? -1 : 0}
               aria-label={index === 0 ? '电压设定值草稿，单位伏特 V' : '电流上限草稿，单位安培 A'}
@@ -251,8 +274,7 @@ export function InstrumentGauge({ telemetry, voltageDraft, currentDraft, disable
               onKeyDown={(event) => { handleDragKey(event); adjustDraft(event, index); }} onKeyUp={handleDragKey}
               onBlur={endDrag}>
               {!activeGrip && <title>{`${index === 0 ? '电压' : '电流'}草稿 ${value.toFixed(3)} ${unit} · 按住 Shift 吸附整数`}</title>}
-              <line className="gauge-stem" x1={size.width / 2 + Math.cos(angle) * radius}
-                y1={size.height / 2 + Math.sin(angle) * radius} x2={x} y2={y} />
+              <line className="gauge-stem" x1={stemX} y1={stemY} x2={x} y2={y} />
               <circle className="gauge-grip-focus" cx={x} cy={y} r={10 * scale} />
               <circle className="gauge-grip" cx={x} cy={y} r={5 * scale} />
               <circle className="gauge-grip-hit" cx={x} cy={y} r={10 * scale} />
@@ -551,18 +573,28 @@ export function TrendCanvas({ samples, loading, activeChannels, windowSeconds }:
       context.stroke();
     };
 
-    draw();
     let resizeFrame = 0;
+    let settleTimer = 0;
+    const scheduleDraw = () => {
+      window.clearTimeout(settleTimer);
+      if (host.closest('.sidebar-animating')) {
+        settleTimer = window.setTimeout(scheduleDraw, 50);
+        return;
+      }
+      draw();
+    };
+    scheduleDraw();
     const observer = new ResizeObserver(() => {
       if (resizeFrame !== 0) return;
       resizeFrame = window.requestAnimationFrame(() => {
         resizeFrame = 0;
-        draw();
+        scheduleDraw();
       });
     });
     observer.observe(host);
     return () => {
       observer.disconnect();
+      window.clearTimeout(settleTimer);
       if (resizeFrame !== 0) window.cancelAnimationFrame(resizeFrame);
     };
   }, [samples, activeChannels, windowSeconds]);

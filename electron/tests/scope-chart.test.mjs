@@ -1341,6 +1341,117 @@ test('manual Y zoom clips without clamping endpoints, and still reports off-scal
   }
 });
 
+test('red dashed limits draw only inside the matching visible lane and refresh while paused', (t) => {
+  const samples = series(21, 50, () => ({ voltageV: 12, currentA: 0.1 }));
+  const red = (chart) => chart.context.frame.strokes.filter((entry) => entry.color === 'rgba(255, 113, 124, 0.9)');
+  const limits = [
+    { channel: 'voltageV', value: 12, label: '电压设定' },
+    { channel: 'voltageV', value: 30, label: 'OVP' },
+    { channel: 'currentA', value: 0.1, label: 'OCP' },
+    { channel: 'powerW', value: 10, label: 'OPP' },
+  ];
+  const chart = mountChart(t, { samples, paused: true, visibleChannels: ['voltageV', 'currentA'], limits });
+  assert.equal(red(chart).length, 2, 'only the two in-range visible limits are stroked');
+  assert.deepEqual(red(chart).map((entry) => entry.path), [
+    [['moveTo', 16, 122], ['lineTo', 624, 122]],
+    [['moveTo', 16, 338], ['lineTo', 624, 338]],
+  ]);
+  const texts = () => chart.context.frame.texts.map(({ text }) => text);
+  assert.ok(texts().includes('电压设定 12.000 V'));
+  assert.ok(texts().includes('OCP 0.100 A'));
+  assert.ok(!texts().some((text) => text.startsWith('OVP') || text.startsWith('OPP')));
+
+  const paints = chart.context.paints;
+  chart.update({ limits: [{ channel: 'voltageV', value: 12, label: '电压设定' }] });
+  assert.equal(chart.context.paints - paints, 1, 'a limit change repaints the paused chart');
+  assert.equal(red(chart).length, 1);
+  assert.ok(texts().includes('电压设定 12.000 V'));
+  assert.ok(!texts().some((text) => text.startsWith('OCP')));
+
+  chart.update({ limits: [{ channel: 'voltageV', value: 99, label: 'OVP' }] });
+  assert.equal(red(chart).length, 0, 'out-of-range limits are not drawn');
+  assert.ok(!texts().some((text) => text.startsWith('OVP')));
+  chart.update({ limits: [] });
+  assert.equal(red(chart).length, 0);
+});
+
+test('workbench derives setpoint and protection limits from live hardware, simulation and preview', () => {
+  function limitsFor(context) {
+    const load = offlineLoader(vm.createContext({ window: { localStorage: { getItem: () => null, setItem() {} } } }));
+    const state = [];
+    let index, chart;
+    const jsx = (type, props) => {
+      if (type === 'ScopeChart') chart = props;
+      return { type, props };
+    };
+    const { ScopeWorkbench } = load(workbenchModule, {
+      react: {
+        useEffect() {}, useRef: () => ({ current: null }), useMemo: (create) => create(),
+        useState(initial) {
+          const at = index++;
+          if (!(at in state)) state[at] = typeof initial === 'function' ? initial() : initial;
+          return [state[at], (value) => { state[at] = value; }];
+        },
+      },
+      'react/jsx-runtime': { jsx, jsxs: jsx }, 'lucide-react': {}, './Dropdown': {},
+      './scopeModel': load(modelModule, {}), './ScopeChart': { ScopeChart: 'ScopeChart' },
+    });
+    index = 0;
+    ScopeWorkbench({ context });
+    return Array.from(chart.limits, (line) => ({ channel: line.channel, value: line.value, label: line.label }));
+  }
+  const base = { snapshot: { samples: [], replayFiles: [], state: null }, isPreview: false };
+  const hardware = limitsFor({
+    ...base,
+    snapshot: {
+      ...base.snapshot,
+      state: {
+        sourceKind: 'hardware', setpoint: { voltageV: 24, currentLimitA: 2.4 },
+        protections: { ovpV: 36, ocpA: 9, oppW: 300, otpC: 90 },
+      },
+    },
+    dp200: {
+      active: { index: 0, setMillivolts: 24000, setMilliamps: 2400, ovpMillivolts: 30000, ocpMilliamps: 5000 },
+      system: { settings: { overpowerDeciwatts: 1500, overheatCelsius: 75 } },
+    },
+  });
+  assert.deepEqual(hardware, [
+    { channel: 'currentA', value: 2.4, label: '电流限制' },
+    { channel: 'voltageV', value: 30, label: 'OVP' },
+    { channel: 'currentA', value: 5, label: 'OCP' },
+    { channel: 'powerW', value: 150, label: 'OPP' },
+    { channel: 'temperatureC', value: 75, label: 'OTP' },
+  ]);
+  const simulation = limitsFor({
+    ...base,
+    snapshot: {
+      ...base.snapshot,
+      state: {
+        sourceKind: 'simulation', setpoint: { voltageV: 12, currentLimitA: 1.5 },
+        protections: { ovpV: 28, ocpA: 3, oppW: 100, otpC: 60 },
+      },
+    },
+  });
+  assert.deepEqual(simulation, [
+    { channel: 'currentA', value: 1.5, label: '电流限制' },
+    { channel: 'voltageV', value: 28, label: 'OVP' },
+    { channel: 'currentA', value: 3, label: 'OCP' },
+    { channel: 'powerW', value: 100, label: 'OPP' },
+    { channel: 'temperatureC', value: 60, label: 'OTP' },
+  ]);
+  assert.deepEqual(limitsFor({
+    ...base,
+    snapshot: { ...base.snapshot, state: { sourceKind: 'replay', setpoint: { voltageV: 24, currentLimitA: 2 }, protections: { ovpV: 30, ocpA: 5, otpC: 80 } } },
+  }), [], 'replay must not overlay current device limits on recorded data');
+  const preview = limitsFor({ ...base, isPreview: true, previewState: { setpoint: { voltageV: 12, currentLimitA: 1.5 } } });
+  assert.deepEqual(preview, [
+    { channel: 'currentA', value: 1.5, label: '电流限制' },
+    { channel: 'voltageV', value: 36, label: 'OVP' },
+    { channel: 'currentA', value: 5, label: 'OCP' },
+    { channel: 'temperatureC', value: 65, label: 'OTP' },
+  ]);
+});
+
 test('WebGL2: a short live view, panning and zoom respond on the next refresh, with no idle redraws', (t) => {
   const samples = series(201, 100);
   const chart = mountChart(t, { samples, stacked: false, visibleChannels: ['voltageV'] },

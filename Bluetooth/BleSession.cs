@@ -10,7 +10,7 @@ namespace PowerSupplyStudio.Bluetooth;
 /// <summary>
 /// GATT browser with DP200 telemetry. Manual edits use the verified measurement channel only.
 /// </summary>
-public sealed partial class BleSession : IDeviceSession
+public sealed partial class BleSession : IDeviceSession, IDp200Session
 {
     private static readonly ProtectionLimits DefaultLimits = new(31.0, 10.5, 205.0);
     private static readonly IReadOnlyDictionary<ushort, string> ServiceNames = new Dictionary<ushort, string>

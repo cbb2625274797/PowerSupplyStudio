@@ -87,8 +87,30 @@ export function useDp200Config(state: AppState | null, preview: boolean, busy: b
       if (operation.current === ticket) operation.current = null;
     }
   };
+  const selectPreset = async (index: number) => {
+    if (!session || !canSaveOffline || operation.current) return false;
+    const baseline = data.presets;
+    if (!baseline || baseline.sessionId !== session || baseline.activeIndex === index) return false;
+    const ticket = operation.current = Symbol();
+    setSnapshot({ ...data, saving: true, message: '', failed: false });
+    try {
+      const confirmed = await window.pss.selectDp200Preset(session, baseline.revision, index);
+      if (operation.current !== ticket) return false;
+      setSnapshot({ ...data, presets: confirmed, failed: false, message: `已启用 M${index}。` });
+      return true;
+    } catch {
+      if (operation.current === ticket) {
+        setSnapshot({ ...data, presets: null, failed: true,
+          message: '启用预设未确认，未重试。请重新读取并核对设备。' });
+      }
+      return false;
+    } finally {
+      if (operation.current === ticket) operation.current = null;
+    }
+  };
   const active = data.presets?.groups.find(group => group.index === data.presets?.activeIndex);
-  return { ...data, session, active, canRead, canSave, canSaveOffline, read, save };
+  const initialized = Boolean(data.readAt || data.failed);
+  return { ...data, session, active, initialized, canRead, canSave, canSaveOffline, read, save, selectPreset };
 }
 
 export type Dp200Config = ReturnType<typeof useDp200Config>;

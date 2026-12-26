@@ -47,7 +47,7 @@ internal static class DeviceSettingsCheck
 
     private sealed class Rig : IDisposable
     {
-        private const BindingFlags Private = BindingFlags.NonPublic | BindingFlags.Instance;
+        private const BindingFlags Private = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
         private readonly BleSession _ble = new(0);
         private readonly CancellationTokenSource _lifetime = new();
         internal readonly SettingsWriter Write;
@@ -74,6 +74,7 @@ internal static class DeviceSettingsCheck
             _process = Bind<Worker>("ProcessDeviceRequestAsync");
         }
 
+        internal BleSession Session => _ble;
         internal Task<Dp200DeviceSettings> Read() => _read(default);
         internal Task<Dp200DevicePresets> ReadGroups() => _readGroups(default);
         internal void Verify(params string[] frames) => Check(Sent.Select(f => Convert.ToHexString(f)).SequenceEqual(frames),
@@ -86,7 +87,7 @@ internal static class DeviceSettingsCheck
             Task<Dp200Reply> Exchange(byte[] bytes, CancellationToken ct)
             {
                 ct.ThrowIfCancellationRequested();
-                Check(bytes[3] is 4 or 6 or 7 or 0x20 or 0x21, "no output, capacity clear or unrelated command");
+                Check(bytes[3] is 4 or 6 or 7 or 0x10 or 0x20 or 0x21, "no output, capacity clear or unrelated command");
                 Sent.Add(bytes);
                 Check(pos < replies.Length, "no retry/extra query");
                 return Task.FromResult(replies[pos++]);
@@ -132,6 +133,21 @@ internal static class DeviceSettingsCheck
         await Reject(() => rig.ReadGroups(), "single outstanding operation");
         var shown = await rig.Run(read, initial);
         rig.Verify(SystemRead);
+        var groupsBeforeInfo = await rig.Run(rig.ReadGroups(), Reply(6, Page()), Reply(6, Page()));
+        var infoRead = rig.Session.ReadDeviceDetailsAsync();
+        await Reject(() => rig.Read(), "identity shares the device slot");
+        var original = await rig.Run(infoRead, identity);
+        rig.Verify("AF010110003F");
+        var newIdentity = identity with { Details = original with { FirmwareCount = 42 } };
+        var refreshed = await rig.Run(rig.Session.ReadDeviceDetailsAsync(), newIdentity);
+        rig.Verify("AF010110003F");
+        Check(refreshed.FirmwareCount == 42 && rig.Session.DeviceDetails == refreshed,
+            "identity refresh uses a new reply, not the handshake cache");
+        await Reject(() => rig.Run(rig.Session.ReadDeviceDetailsAsync(), identity with { IsBootloader = true }), "BOOT reply");
+        await Reject(() => rig.Run(rig.Session.ReadDeviceDetailsAsync(), identity with { Info = identity.Info! with { Serial = "other" } }), "foreign identity");
+        await Reject(() => rig.Run(rig.Session.ReadDeviceDetailsAsync(), Meter()), "wrong identity command");
+        Check(rig.Session.DeviceDetails == refreshed && rig.Session.IsCurrentSnapshot(shown)
+            && rig.Session.IsCurrentSnapshot(groupsBeforeInfo), "identity queries preserve both editing baselines");
         Check(shown is { OverpowerDeciwatts: 2000, OverheatCelsius: 70, ReverseProtectionEnabled: true, PanelLocked: true,
             AutoOutputEnabled: true, BacklightLevel: 20, ScreenOffLevel: 1, VolumeLevel: 1, WirelessSignalStrength: 3 }, "decode settings");
         foreach (var patch in new Dp200SettingsPatch[] { new(), new(99), new(2151), new(OverheatCelsius: 49), new(OverheatCelsius: 81),

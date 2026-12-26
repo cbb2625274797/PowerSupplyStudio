@@ -37,6 +37,11 @@
              CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="Always" ExcludeFromSingleFile="true" />
     <Content Include=".agents/skills/dp200-studio/references/guide.md" Link="skills/dp200-studio/references/guide.md"
              CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="Always" ExcludeFromSingleFile="true" />
+    <!-- Official ATK-DP200 native SDK (AtkDpNative.dll) is loaded from the host directory. -->
+    <Content Include="native\AtkDpNative.dll" Link="AtkDpNative.dll"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="Always" />
+    <Content Include="native\licenses\**\*" Link="licenses\%(RecursiveDir)%(Filename)%(Extension)"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="Always" />
   </ItemGroup>
 
   <ItemGroup>

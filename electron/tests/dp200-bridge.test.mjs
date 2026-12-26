@@ -41,6 +41,15 @@ const groups = Array.from({ length: 10 }, (_, index) => ({
 }));
 const initial = { sessionId, revision, settings };
 const presets = { sessionId, revision, activeIndex: 1, groups };
+const details = {
+  model: 'DP200', deviceType: 257, hardwareVersionRaw: 12, firmwareVersionRaw: 24, firmwareCount: 1,
+  runFlag: 160, year: 25, month: 3, day: 9, bootVersion: 1, appVersion: 2, serialNumber: '******ABCD',
+  transport: 'USB HID', sdkVersion: '1.1.0', channelState: 0, droppedSamples: 0, fullMetadata: true,
+  supportsPresetSelection: true, supportsBluetoothName: true, supportsStatisticsClear: true,
+  supportsFullDeviceDetails: true, supportsChannelState: true, supportsDroppedSamples: true,
+};
+const nameRead = { sessionId, revision, name: 'DP200' };
+const selected = { ...presets, revision: next, activeIndex: 2 };
 const operation = { sessionId, operationId: '22222222-2222-4444-8888-222222222222', outcome: 'confirmed', state };
 const patch = { volumeLevel: 0 };
 const updated = { ...settings, ...patch };
@@ -218,4 +227,201 @@ test('HTTP refusal, timeout, non-200 and network errors never leak transport det
     assert.equal(requests.length, 4);
     assert.equal(requests.filter(r => r.method === 'PUT').length, 1);
   }
+});
+
+test('select preset requires the current revision and a confirmed, re-read active group', async () => {
+  const postReply = { ...operation, activeIndex: 2, groups };
+  const { api, calls } = fixture(state, presets, state, postReply, selected);
+  assert.deepEqual(await api.readDp200Presets(sessionId), presets);
+  assert.deepEqual(await api.selectDp200Preset(sessionId, revision, 2), selected);
+  assert.deepEqual(calls.map(call => call.route), [
+    getState, getPresets, getState, 'POST /api/v1/dp200/presets/2/select', getPresets,
+  ]);
+  assert.deepEqual(calls[3].body, { expectedSessionId: sessionId, expectedRevision: revision });
+  await assert.rejects(api.selectDp200Preset(sessionId, revision, 3), /版本/);
+  await assert.rejects(api.selectDp200Preset(sessionId, next, 2), /已经是当前组/);
+  for (const index of [-1, 10, 1.5, '2'])
+    await assert.rejects(api.selectDp200Preset(sessionId, next, index), /预设组号/);
+  for (const args of [['none', revision, 2], [sessionId, 'stale', 2]])
+    await assert.rejects(api.selectDp200Preset(...args), /有效的会话、版本和预设组号/);
+  assert.equal(calls.length, 5, 'refused selections never reach the transport');
+});
+
+test('select preset rejects unconfirmed, mismatched or stale readbacks and consumes the baseline once', async () => {
+  const postReply = { ...operation, activeIndex: 2, groups };
+  for (const replies of [
+    [{ ...postReply, outcome: 'pending' }],
+    [{ ...postReply, sessionId: next }],
+    [{ ...postReply, activeIndex: 3 }],
+    [postReply, { ...selected, revision }],
+    [postReply, { ...selected, activeIndex: 1 }],
+  ]) {
+    const { api, calls } = fixture(state, presets, state, ...replies);
+    await api.readDp200Presets(sessionId);
+    await assert.rejects(api.selectDp200Preset(sessionId, revision, 2), /未确认/);
+    await assert.rejects(api.selectDp200Preset(sessionId, revision, 2), /版本/);
+    assert.equal(calls.length, 3 + replies.length);
+    assert.equal(calls.filter(call => call.route.startsWith('POST')).length, 1);
+  }
+});
+
+test('clear statistics posts only the session, requires confirmation and preflights live state', async () => {
+  const { api, calls } = fixture(state, operation);
+  assert.deepEqual(await api.clearDp200Statistics(sessionId),
+    { ok: true, message: '设备已确认清除统计。', commandSent: true });
+  assert.deepEqual(calls.map(call => call.route), [getState, 'POST /api/v1/dp200/statistics/clear']);
+  assert.deepEqual(calls[1].body, { expectedSessionId: sessionId });
+
+  for (const bad of [{ ...operation, outcome: 'pending' }, { ...operation, sessionId: next }, { ...operation, operationId: 'x' }]) {
+    const { api: badApi, calls: badCalls } = fixture(state, bad);
+    await assert.rejects(badApi.clearDp200Statistics(sessionId), /未确认/);
+    assert.equal(badCalls.filter(call => call.route.startsWith('POST')).length, 1);
+  }
+  const invalid = fixture();
+  await assert.rejects(invalid.api.clearDp200Statistics('none'), /会话/);
+  const preflight = fixture({ ...state, sourceKind: 'simulation' });
+  await assert.rejects(preflight.api.clearDp200Statistics(sessionId), /实机/);
+  assert.equal(preflight.calls.length, 1);
+});
+
+test('details read is preflight-gated, session-bound and schema-validated', async () => {
+  const { api, calls } = fixture(state, { sessionId, details });
+  assert.deepEqual(await api.readDp200Details(sessionId), { sessionId, details });
+  assert.deepEqual(calls.map(call => call.route),
+    [getState, `GET /api/v1/dp200/details?expectedSessionId=${sessionId}`]);
+  const invalid = fixture();
+  await assert.rejects(invalid.api.readDp200Details('none'), /会话/);
+  const preflight = fixture({ ...state, isReplaying: true });
+  await assert.rejects(preflight.api.readDp200Details(sessionId), /实机/);
+  assert.equal(preflight.calls.length, 1);
+  for (const bad of [
+    { sessionId: next, details },
+    { sessionId, details: { ...details, model: 5 } },
+    { sessionId, details: { ...details, supportsBluetoothName: 'yes' } },
+    { sessionId, details: { ...details, supportsDroppedSamples: undefined } },
+    { sessionId, details, extra: true },
+  ]) {
+    const { api: badApi } = fixture(state, bad);
+    await assert.rejects(badApi.readDp200Details(sessionId));
+  }
+});
+
+test('bluetooth name read and save validate ASCII, revisions and confirmed readback', async () => {
+  const saved = { sessionId, revision: next, name: 'DP200-B' };
+  const { api, calls } = fixture(state, nameRead, state,
+    { ...operation, name: 'DP200-B' }, saved);
+  assert.deepEqual(await api.readDp200BluetoothName(sessionId), nameRead);
+  assert.deepEqual(await api.saveDp200BluetoothName(sessionId, revision, 'DP200-B'), saved);
+  assert.deepEqual(calls.map(call => call.route), [
+    getState, `GET /api/v1/dp200/bluetooth-name?expectedSessionId=${sessionId}`,
+    getState, 'PUT /api/v1/dp200/bluetooth-name',
+    `GET /api/v1/dp200/bluetooth-name?expectedSessionId=${sessionId}`,
+  ]);
+  assert.deepEqual(calls[3].body, { expectedSessionId: sessionId, expectedRevision: revision, name: 'DP200-B' });
+  await assert.rejects(api.saveDp200BluetoothName(sessionId, revision, 'DP200-C'), /版本/);
+  await assert.rejects(api.saveDp200BluetoothName(sessionId, next, 'DP200-B'), /没有变化/);
+  for (const bad of ['', ' ', 'A'.repeat(20), ' DP200', 'DP200 ', '中文', 'DP\n200', 'DP\t200'])
+    await assert.rejects(api.saveDp200BluetoothName(sessionId, next, bad), /ASCII/);
+  for (const bad of ['', 'k'.repeat(31), 'nonhex'])
+    await assert.rejects(api.saveDp200BluetoothName(sessionId, bad, 'DP200-C'), /ASCII/);
+  for (const bad of ['none', '']) await assert.rejects(api.readDp200BluetoothName(bad), /会话/);
+  assert.equal(calls.length, 5, 'invalid names and revisions never reach the transport');
+});
+
+test('bluetooth name save rejects unconfirmed or mismatched readback and consumes its baseline', async () => {
+  for (const replies of [
+    [state, { ...operation, name: 'DP200-B', outcome: 'pending' }],
+    [state, { ...operation, name: 'DP200-B' }, { ...nameRead, revision: next, name: 'DP200-C' }],
+  ]) {
+    const { api, calls } = fixture(state, nameRead, ...replies);
+    await api.readDp200BluetoothName(sessionId);
+    await assert.rejects(api.saveDp200BluetoothName(sessionId, revision, 'DP200-B'), /未确认/);
+    await assert.rejects(api.saveDp200BluetoothName(sessionId, revision, 'DP200-B'), /版本/);
+    assert.equal(calls.length, 2 + replies.length);
+    assert.equal(calls.filter(call => call.route.startsWith('PUT')).length, 1);
+  }
+  for (const bad of [{ sessionId: next, revision, name: 'DP200' }, { sessionId, revision: 'bad', name: 'DP200' },
+    { sessionId, revision, name: 5 }, { sessionId, revision, name: 'DP200', extra: true }]) {
+    const { api, calls } = fixture(state, bad);
+    await assert.rejects(api.readDp200BluetoothName(sessionId));
+    assert.equal(calls.length, 2);
+  }
+});
+
+test('isolated preload to IPC exposes new operations with idempotency keys on writes only', async () => {
+  const detailsSnapshot = { sessionId, details };
+  const saved = { sessionId, revision: next, name: 'DP200-B' };
+  const { api, requests } = ipc(
+    state, presets,
+    state, { ...operation, activeIndex: 2, groups }, selected,
+    state, operation,
+    state, detailsSnapshot,
+    state, nameRead,
+    state, { ...operation, name: 'DP200-B' }, saved,
+  );
+  assert.deepEqual(await api.readDp200Presets(sessionId), presets);
+  assert.deepEqual(await api.selectDp200Preset(sessionId, revision, 2), selected);
+  assert.deepEqual(await api.clearDp200Statistics(sessionId),
+    { ok: true, message: '设备已确认清除统计。', commandSent: true });
+  assert.deepEqual(await api.readDp200Details(sessionId), detailsSnapshot);
+  assert.deepEqual(await api.readDp200BluetoothName(sessionId), nameRead);
+  assert.deepEqual(await api.saveDp200BluetoothName(sessionId, revision, 'DP200-B'), saved);
+  assert.deepEqual(requests.map(r => r.route), [
+    getState, getPresets, getState, 'POST /api/v1/dp200/presets/2/select', getPresets,
+    getState, 'POST /api/v1/dp200/statistics/clear',
+    getState, `GET /api/v1/dp200/details?expectedSessionId=${sessionId}`,
+    getState, `GET /api/v1/dp200/bluetooth-name?expectedSessionId=${sessionId}`,
+    getState, 'PUT /api/v1/dp200/bluetooth-name',
+    `GET /api/v1/dp200/bluetooth-name?expectedSessionId=${sessionId}`,
+  ]);
+  const writes = requests.filter(r => r.method !== 'GET');
+  assert.deepEqual(writes.map(r => JSON.parse(r.body)), [
+    { expectedSessionId: sessionId, expectedRevision: revision },
+    { expectedSessionId: sessionId },
+    { expectedSessionId: sessionId, expectedRevision: revision, name: 'DP200-B' },
+  ]);
+  const keys = writes.map(r => r.headers.get('Idempotency-Key'));
+  assert.equal(new Set(keys).size, 3);
+  for (const key of keys) assert.match(key, /^[0-9a-f]{32}$/);
+  for (const r of requests.filter(r => r.method === 'GET')) assert.equal(r.headers.get('Idempotency-Key'), null);
+});
+
+test('new IPC handlers enforce trusted frames and argument count before transport', async () => {
+  const { handlers, event, requests } = ipc();
+  for (const [name, args] of [
+    ['selectDp200Preset', [sessionId, revision, 2, 'extra']],
+    ['clearDp200Statistics', [sessionId, 'extra']],
+    ['readDp200Details', []],
+    ['readDp200BluetoothName', []],
+    ['saveDp200BluetoothName', [sessionId, revision]],
+  ]) {
+    const reply = await handlers.get(shared.IPC_CHANNELS[name])(event, ...args);
+    assert.equal(reply.ok, false);
+    assert.match(reply.message, /参数数量/);
+    assert.throws(() => handlers.get(shared.IPC_CHANNELS[name])({ ...event, senderFrame: { ...event.senderFrame } }, ...args), /不受信任/);
+  }
+  assert.equal(requests.length, 0);
+});
+
+test('unsupported transport feature maps to a fixed USB HID hint without leaking transport details', async () => {
+  const { api, requests } = ipc(state, initial, state,
+    { status: 409, body: { code: 'unsupported_feature', message: 'http://127.0.0.1/private offline-only' } });
+  await api.readDp200Settings(sessionId);
+  await assert.rejects(api.saveDp200Settings(sessionId, revision, patch), error => {
+    assert.match(error.message, /USB HID/);
+    assert.doesNotMatch(error.message, /http|offline-only|127\.0|Error invoking/);
+    return true;
+  });
+  assert.equal(requests.filter(r => r.method === 'PUT').length, 1);
+});
+
+test('host busy conflict during connect maps to a friendly retry message without IPC wrapper text', async () => {
+  const { api, requests } = ipc(state,
+    { status: 409, body: { code: 'busy', message: 'Another UI/API operation is in progress.' } });
+  await assert.rejects(api.connectDevice('0F1D00000000'), error => {
+    assert.equal(error.message, '宿主正忙：另一项界面或 API 操作正在进行中，请稍候重试。');
+    assert.doesNotMatch(error.message, /invoking remote|Another UI\/API/);
+    return true;
+  });
+  assert.deepEqual(requests.map(r => r.route), [getState, 'POST /api/v1/ble/connect']);
 });

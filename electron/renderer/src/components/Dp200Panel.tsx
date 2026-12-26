@@ -89,6 +89,10 @@ function Presets({ config }: { config: Dp200Config }) {
         onChange={e => setDrafts({ ...drafts, [index]: { ...draft, [key]: e.target.value } })} /></label>)}</div>
     <div className="dp-actions"><small>{activeIndex == null ? '当前组未知' : `当前 M${activeIndex}`} · {locked ? '预设电压、电流只读' : '浏览和保存不会切换输出组'}</small>
       <button className="button button-quiet" disabled={!Object.keys(draft).length || config.saving} onClick={() => setDrafts({ ...drafts, [index]: {} })}>还原本组</button>
+      {typeof config.selectPreset === 'function' && <button className="button button-secondary"
+        disabled={!config.canSaveOffline || index === activeIndex || config.saving}
+        title={index === activeIndex ? '该组已是当前组' : '选择并启用该预设组'}
+        onClick={() => void config.selectPreset!(index)}>启用 M{index}</button>}
       <button className="button button-primary" disabled={!config.canSaveOffline || !Object.keys(patch).length || inputs.some(field => field.invalid)}
         onClick={async () => { if (await config.save({ index, group: patch })) setDrafts({ ...drafts, [index]: {} }); }}>保存 M{index}</button>
     </div>

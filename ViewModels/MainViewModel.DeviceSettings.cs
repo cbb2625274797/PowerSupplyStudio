@@ -7,7 +7,7 @@ namespace PowerSupplyStudio.ViewModels;
 
 public sealed partial class MainViewModel
 {
-    private BleSession? _settingsSource;
+    private IDp200Session? _settingsSource;
     private object? _settingsAcquisition;
     private bool _hardwareBusy, _initialReadAttempted;
     internal bool HardwarePanelVisible { get; set; }
@@ -77,7 +77,7 @@ public sealed partial class MainViewModel
         }
     }
 
-    private BleSession? HardwareSource => !IsReplaying && _session is BleSession
+    private IDp200Session? HardwareSource => !IsReplaying && _session is IDp200Session
         { IsConnected: true, Info.Model: "DP200", MeasurementIdentity: not null, LiveReading.Meter: not null } ble &&
         ReferenceEquals(TelemetrySource, ble) ? ble : null;
     private bool CurrentAcquisition => HardwareSource is { } source && ReferenceEquals(source, _settingsSource) &&
@@ -87,7 +87,7 @@ public sealed partial class MainViewModel
     {
         if (!CanAccessHardware() || HardwareSource is not { FaultText: null, LiveReading.ProtectionCode: 0 } source || FaultText != null)
             return false;
-        if (section is not "display" && (OutputOn || source.OutputEnabled || source.Meter?.OutputOn != false)) return false;
+        if (section is not "display" && (OutputOn || source.OutputEnabled || source.LiveReading?.Meter?.OutputOn != false)) return false;
         return section switch
         {
             "group" => CanEditGroup && source.IsCurrentSnapshot(_devicePresets),
@@ -194,7 +194,7 @@ public sealed partial class MainViewModel
         NotifyHardware();
     }
 
-    internal void AcceptDevicePresets(BleSession source, Dp200DevicePresets presets)
+    internal void AcceptDevicePresets(IDp200Session source, Dp200DevicePresets presets)
     {
         if (HardwareSource != source || !source.IsCurrentSnapshot(presets)) return;
         SyncHardwareSource();
@@ -237,7 +237,7 @@ public sealed partial class MainViewModel
         SettingsStatus = "已还原为最近读数 · 未下发";
     }
 
-    internal void AcceptDeviceSettings(BleSession source, Dp200DeviceSettings settings)
+    internal void AcceptDeviceSettings(IDp200Session source, Dp200DeviceSettings settings)
     {
         if (HardwareSource != source || !source.IsCurrentSnapshot(settings)) return;
         SyncHardwareSource();

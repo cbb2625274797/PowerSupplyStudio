@@ -735,7 +735,7 @@ public sealed class AutomationEngine : ObservableObject, IAutomationEngine, IAsy
 
     // Settings share the transport with ONE output step, never the run claim.
     // Hold the lease through ACK/readback even when the HTTP caller goes away.
-    internal async Task<T> ExecuteDeviceSettingsAsync<T>(BleSession session,
+    internal async Task<T> ExecuteDeviceSettingsAsync<T>(IDp200Session session,
         Func<CancellationToken, Task<T>> transaction, CancellationToken cancellationToken)
     {
         var acquisition = session.MeasurementIdentity;
@@ -1113,7 +1113,7 @@ public sealed class AutomationEngine : ObservableObject, IAutomationEngine, IAsy
     {
         EnsureSessionHealthy(session);
         AutomationStartupSnapshot snapshot;
-        if (session is BleSession ble)
+        if (session is IDp200Session ble)
         {
             var reading = ble.LiveReading;
             if (!ble.CanEditOutput || reading is null || !Dp200Edit.ValidCachedAutomationSnapshot(reading)
@@ -1149,7 +1149,7 @@ public sealed class AutomationEngine : ObservableObject, IAutomationEngine, IAsy
         EnsureSessionHealthy(session);
         if (session is IDp200AutomationChannel dp200)
         {
-            if (session is not BleSession ble || snapshot.Dp200Millivolts is not { } millivolts
+            if (session is not IDp200Session ble || snapshot.Dp200Millivolts is not { } millivolts
                 || snapshot.Dp200Milliamps is not { } milliamps)
                 throw new InvalidOperationException("DP200 启动快照与当前设备会话不匹配。");
 
@@ -1184,7 +1184,7 @@ public sealed class AutomationEngine : ObservableObject, IAutomationEngine, IAsy
         var totalSteps = SequenceProgram.ValidateSnapshot(snapshot, requireSteps: true);
         var repetitions = snapshot.Loop ? snapshot.LoopCount : 1;
 
-        if (session is BleSession ble)
+        if (session is IDp200Session ble)
         {
             var plan = new OutputPlan(ble);
             // Constant-or-hold edits stabilize after one group traversal. Check the first
@@ -1265,7 +1265,7 @@ public sealed class AutomationEngine : ObservableObject, IAutomationEngine, IAsy
         var snapshot = _sweep.CreateSnapshot();
         ValidateSweep(snapshot, out var stepCount);
         bool voltage = snapshot.Target == SweepTarget.Voltage;
-        if (session is BleSession ble)
+        if (session is IDp200Session ble)
         {
             var plan = new OutputPlan(ble);
             if (Math.Round(snapshot.Step, 3) != snapshot.Step || Math.Round(snapshot.Stop, 3) != snapshot.Stop)
@@ -1597,7 +1597,7 @@ public sealed class AutomationEngine : ObservableObject, IAutomationEngine, IAsy
             throw new InvalidOperationException("定时总时长必须在 (0, 604800] 秒范围内。");
     }
 
-    private sealed class OutputPlan(BleSession session)
+    private sealed class OutputPlan(IDp200Session session)
     {
         private readonly Dp200Reply _initial = session.LiveReading ?? throw new InvalidOperationException("无有效设定读数。");
         private int? _mv, _ma;
@@ -1656,7 +1656,7 @@ public sealed class AutomationEngine : ObservableObject, IAutomationEngine, IAsy
 
     private void ReportPoint(IDeviceSession session, string point)
     {
-        var reading = (session as BleSession)?.LiveReading;
+        var reading = (session as IDp200Session)?.LiveReading;
         var v = reading?.SetMillivolts / 1000d ?? session.VoltageSetpoint;
         var a = reading?.SetMilliamps / 1000d ?? session.CurrentSetpoint;
         Publish(new AutomationEvent(DateTimeOffset.UtcNow, "INFO",

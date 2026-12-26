@@ -95,6 +95,19 @@ public sealed record ApiDp200PresetPatch(int? SetMillivolts, int? SetMilliamps, 
     }
 }
 
+public sealed record ApiDp200Details(string Model, int? DeviceType, int? HardwareVersionRaw, int? FirmwareVersionRaw,
+    int? FirmwareCount, int? RunFlag, int? Year, int? Month, int? Day, int? BootVersion, int? AppVersion,
+    string? SerialNumber, string Transport, string? SdkVersion, uint? ChannelState, int? DroppedSamples,
+    bool FullMetadata, bool SupportsPresetSelection, bool SupportsBluetoothName, bool SupportsStatisticsClear,
+    bool SupportsFullDeviceDetails, bool SupportsChannelState, bool SupportsDroppedSamples);
+
+public sealed record ApiDp200DetailsSnapshot(string SessionId, ApiDp200Details Details);
+
+public sealed record ApiDp200BluetoothNameSnapshot(string SessionId, string Revision, string Name);
+
+public sealed record ApiDp200BluetoothNameOperation(Guid OperationId, string SessionId, string Outcome,
+    ApiStateResponse State, string Name);
+
 public sealed record ApiOperationResponse(
     Guid OperationId,
     string SessionId,
@@ -158,6 +171,13 @@ public interface IApiBackend
     Task<ApiDp200PresetsSnapshot> ReadDp200PresetsAsync(string expectedSessionId, CancellationToken token);
     Task<ApiDp200PresetsOperation> WriteDp200PresetAsync(Guid operationId, string expectedSessionId,
         string expectedRevision, int index, ApiDp200PresetPatch patch, CancellationToken token);
+    Task<ApiDp200PresetsOperation> SelectDp200PresetAsync(Guid operationId, string expectedSessionId,
+        string expectedRevision, int index, CancellationToken token);
+    Task<ApiOperationResponse> ClearDp200StatisticsAsync(Guid operationId, string expectedSessionId, CancellationToken token);
+    Task<ApiDp200DetailsSnapshot> ReadDp200DetailsAsync(string expectedSessionId, CancellationToken token);
+    Task<ApiDp200BluetoothNameSnapshot> ReadDp200BluetoothNameAsync(string expectedSessionId, CancellationToken token);
+    Task<ApiDp200BluetoothNameOperation> WriteDp200BluetoothNameAsync(Guid operationId, string expectedSessionId,
+        string expectedRevision, string name, CancellationToken token);
     Task<ApiSettingsResponse> GetSettingsAsync(CancellationToken cancellationToken);
     Task<ApiAutomationResponse> GetAutomationAsync(CancellationToken cancellationToken);
     Task<ApiAutomationProgramsResponse> GetAutomationProgramsAsync(CancellationToken cancellationToken);

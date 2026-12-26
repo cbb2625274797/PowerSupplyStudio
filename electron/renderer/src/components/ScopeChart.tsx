@@ -14,7 +14,9 @@ import {
   formatSigned,
   formatStatisticValue,
   statsMapsEqual,
+  type ScopeChannelDef,
   type ScopeChannelKey,
+  type ScopeLimitLine,
   type ScopeStatisticKey,
   type ScopeStatsMap,
 } from './scopeModel';
@@ -48,6 +50,7 @@ interface ScopeChartProps {
   showGrid: boolean;
   smoothScroll: boolean;
   highlightChannel: ScopeChannelKey | null;
+  limits?: ScopeLimitLine[];
   onWindowChange: (seconds: number) => void;
   onStats: (stats: ScopeStatsMap) => void;
   onViewInfo: (info: string) => void;
@@ -95,6 +98,7 @@ const ZOOM_DURATION = 260;
 const LAYOUT_DURATION = 240;
 const LIVE_EDGE_DURATION = 480;
 const META_UPDATE_INTERVAL = 180;
+const LIMIT_LINE_COLOR = 'rgba(255, 113, 124, 0.9)';
 
 const clamp = (value: number, low: number, high: number) => Math.min(high, Math.max(low, value));
 const easeOutCubic = (t: number) => 1 - Math.pow(1 - t, 3);
@@ -266,6 +270,7 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
     let showGrid = initial.showGrid;
     let visibleKeys: ScopeChannelKey[] = [...initial.visibleChannels];
     let enabledStatistics: ScopeStatisticKey[] = [...initial.enabledStatistics];
+    let limits: ScopeLimitLine[] = initial.limits ?? [];
     let highlight: ScopeChannelKey | null = initial.highlightChannel;
 
     let targetWindow = clampWindow(initial.windowSeconds);
@@ -598,6 +603,10 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
       if (previous.highlightChannel !== next.highlightChannel) {
         highlight = next.highlightChannel;
         if (!stacked || layoutAnim) scheduleDraw();
+      }
+      if (previous.limits !== next.limits) {
+        limits = next.limits ?? [];
+        scheduleDraw();
       }
       if (previous.windowSeconds !== next.windowSeconds && next.windowSeconds !== targetWindow) {
         zoomTo(next.windowSeconds, 0.5);
@@ -1173,6 +1182,56 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
       ctx.clip();
     }
 
+    function drawLimitLines(
+      ctx: CanvasRenderingContext2D,
+      key: ScopeChannelKey,
+      def: ScopeChannelDef,
+      lane: LaneInfo,
+      laneSpan: number,
+      laneHeightPixels: number,
+      dim: boolean,
+    ): void {
+      for (const limit of limits) {
+        if (limit.channel !== key || !Number.isFinite(limit.value)) continue;
+        if (limit.value < lane.low || limit.value > lane.high) continue;
+        const lineY = lane.bottom - ((limit.value - lane.low) / laneSpan) * laneHeightPixels;
+        ctx.save();
+        if (dim) ctx.globalAlpha = 0.55;
+        ctx.strokeStyle = LIMIT_LINE_COLOR;
+        ctx.lineWidth = 1.2;
+        ctx.setLineDash([6, 4]);
+        ctx.beginPath();
+        ctx.moveTo(lane.left, lineY);
+        ctx.lineTo(lane.right, lineY);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        if (laneHeightPixels >= 42) {
+          const text = `${limit.label} ${formatChannelValue(def, limit.value)} ${def.unit}`;
+          ctx.font = '600 10px "Cascadia Mono", Consolas, monospace';
+          const pillWidth = Math.min(ctx.measureText(text).width + 14, Math.max(24, lane.right - lane.left - 20));
+          const pillHeight = 16;
+          const pillX = lane.left + 10;
+          const minY = lane.top + (laneHeightPixels < 72 ? 17 : 22);
+          const maxY = Math.max(minY, lane.bottom - pillHeight - (laneHeightPixels < 72 ? 16 : 20));
+          let pillY = lineY - pillHeight - 4;
+          if (pillY < minY) pillY = lineY + 4;
+          pillY = clamp(pillY, minY, maxY);
+          roundRectPath(ctx, pillX, pillY, pillWidth, pillHeight, 4);
+          ctx.fillStyle = 'rgba(42, 13, 21, 0.9)';
+          ctx.fill();
+          ctx.strokeStyle = 'rgba(255, 113, 124, 0.38)';
+          ctx.lineWidth = 1;
+          ctx.stroke();
+          ctx.fillStyle = '#ffc1c8';
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(text, pillX + 7, pillY + pillHeight / 2);
+        }
+        ctx.restore();
+      }
+    }
+
     function drawGrid(view: PaintedView): void {
       const { paused, offset, windowSeconds: currentWindow, frames, stackedLabels } = view;
       const separators = showGrid && stackedLabels ? frames.map(({ lane }) => lane?.top) : [];
@@ -1613,6 +1672,7 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
             ctx.fillStyle = '#ffffff';
             ctx.fill();
           }
+          drawLimitLines(ctx, frame.key, def, lane, laneSpan, laneHeightPixels, frame.dim);
           ctx.restore();
         }
       }

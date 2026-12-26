@@ -22,7 +22,7 @@ module.exports = async ({ appOutDir }) => {
     'client = runpy.run_path(sys.argv[1])',
     'print(client["check_contract"](pathlib.Path(sys.argv[2]).read_bytes()))',
   ].join('\n'), script, contract], { env: pythonEnv(), encoding: 'utf8', windowsHide: true, timeout: 15000 }).trim();
-  if (operations !== '45') throw new Error(`Expected 45 API operations, got ${operations}`);
+  if (operations !== '50') throw new Error(`Expected 50 API operations, got ${operations}`);
 
   // Allowlist the Windows environment: no inherited token, Python paths or virtualenv.
   const windows = process.env.SystemRoot;

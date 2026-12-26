@@ -95,15 +95,20 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
     private DateTimeOffset _lastDeviceCollectionRefresh;
     private int _deviceCollectionDirty = 1;
     private int _disposed;
+    private readonly Func<IReadOnlyList<string>> _hidDiscovery;
+    private IReadOnlyList<string> _hidPaths = Array.Empty<string>();
+    private DateTimeOffset _hidDiscoveredAt = DateTimeOffset.MinValue;
 
-    public MainViewModel() : this(new SettingsStore(), static () => new BleDiscoveryService()) { }
+    public MainViewModel() : this(new SettingsStore(), static () => new BleDiscoveryService(),
+        hidDiscovery: static () => Dp200NativeDiscovery.DiscoverHid()) { }
 
     // Explicit composition for isolated offline checks: inject storage and discovery
     // before initialization, so a test cannot touch real settings or a BLE watcher.
     internal MainViewModel(SettingsStore settingsStore, Func<IBleDiscoveryService> discoveryFactory,
         Func<TelemetryCapture, CancellationToken, Task<string>>? saveCaptureAsync = null,
         Func<CancellationToken, Task<SettingsLoadResult>>? loadSettingsAsync = null,
-        TimeSpan? scanAutoStopTimeout = null, TimeSpan? scanStopConfirmationTimeout = null)
+        TimeSpan? scanAutoStopTimeout = null, TimeSpan? scanStopConfirmationTimeout = null,
+        Func<IReadOnlyList<string>>? hidDiscovery = null)
     {
         _settingsStore = settingsStore ?? throw new ArgumentNullException(nameof(settingsStore));
         _loadSettingsAsync = loadSettingsAsync ?? _settingsStore.LoadAsync;
@@ -114,6 +119,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
         _captureStore = new TelemetryCaptureStore(System.IO.Path.Combine(_settingsStore.DirectoryPath, "captures"));
         _saveCaptureAsync = saveCaptureAsync ?? _captureStore.SaveAsync;
         _discoveryFactory = discoveryFactory ?? throw new ArgumentNullException(nameof(discoveryFactory));
+        _hidDiscovery = hidDiscovery ?? (static () => Array.Empty<string>());
         Devices = [];
         Services = [];
         Characteristics = [];
@@ -195,7 +201,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
 
     public string ConnectLabel => SelectedDevice is { } device && BleSession.IsDp200Name(device.Name)
         ? "连接并采集 DP200" : "连接所选设备";
-    public bool Monitoring => _session is BleSession { IsMeasuring: true };
+    public bool Monitoring => _session is IDp200Session { IsMeasuring: true };
     public bool ManualBleAvailable => _session is BleSession { IsConnected: true, IsMeasuring: false } && !IsBusy;
 
     public bool IsScanning { get => _isScanning; private set => SetUiProperty(ref _isScanning, value); }
@@ -443,6 +449,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
                 }
 
                 EnsureUiTimer();
+                RefreshHidDevices();
                 if (result.Warning is not null)
                 {
                     AddLog("WARN", result.Warning);
@@ -479,6 +486,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
                 // A new watcher per scan keeps late callbacks and previously cached
                 // device names out of the decision to open a hardware connection.
                 ReplaceDiscoveryService();
+                RefreshHidDevices();
                 _autoConnectPending = false;
                 _autoConnectAfter = null;
                 SelectedDevice = null;
@@ -728,6 +736,22 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
             await StopPlayerCoreAsync(clearSource: true);
             await RemoveCurrentSessionAsync();
             RawWriteUnlocked = false;
+            var hidPath = Dp200NativeDiscovery.ResolveHidPath(selected.Address, _hidPaths);
+            if (hidPath is not null)
+            {
+                var native = new Dp200NativeSession(Dp200NativeTransport.UsbHid, hidPath);
+                AttachSession(native);
+                await native.ConnectAsync(token);
+                await UiDispatcher.InvokeAsync(() =>
+                {
+                    Services.Clear();
+                    Characteristics.Clear();
+                    SelectedService = null;
+                    UpdateSessionState(native);
+                    AddLog("INFO", native.StatusText);
+                });
+                return;
+            }
             var session = new BleSession(selected.Address, BleSession.Dp200ThroughputExperimentEnabled);
             AttachSession(session);
             await session.ConnectAsync(token);
@@ -1043,7 +1067,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
             }
 
             if (!CanSwitchOutput || IsReplaying) return;
-            if (_session is BleSession ble)
+            if (_session is IDp200Session ble)
             {
                 await SendEditAsync(ble, enabled);
                 return;
@@ -1188,7 +1212,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
             Report("ERROR", "预设需为 0–30 V、0–10 A，最多三位小数。");
             return;
         }
-        if (_session is BleSession ble)
+        if (_session is IDp200Session ble)
         {
             _draftBase = ble.LiveReading;
             if (!await SendEditAsync(ble, null, (int)Math.Round(v * 1000), (int)Math.Round(a * 1000)))
@@ -1549,7 +1573,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
         session.LogMessage += _sessionLogHandler;
         session.StateChanged += _sessionStateHandler;
         session.RawFrame += _sessionRawFrameHandler;
-        if (session is BleSession ble)
+        if (session is IDp200Session ble)
         {
             _sessionStatusSampleHandler = (sample, protectionCode) =>
             {
@@ -1606,7 +1630,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
         if (_sessionLogHandler is not null) session.LogMessage -= _sessionLogHandler;
         if (_sessionStateHandler is not null) session.StateChanged -= _sessionStateHandler;
         if (_sessionRawFrameHandler is not null) session.RawFrame -= _sessionRawFrameHandler;
-        if (session is BleSession ble && _sessionStatusSampleHandler is not null)
+        if (session is IDp200Session ble && _sessionStatusSampleHandler is not null)
             ble.StatusSampleReceived -= _sessionStatusSampleHandler;
         _sessionLogHandler = null;
         _sessionStateHandler = null;
@@ -1688,11 +1712,11 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
 
             Ring.Add(sample);
             Volatile.Read(ref _recorder)?.TryRecord(sample);
-            ObserveTriggerSample(sample, source is BleSession ble ? ble.LiveReading?.ProtectionCode ?? 0 : 0,
-                observeStatus: source is not BleSession);
+            ObserveTriggerSample(sample, source is IDp200Session ble ? ble.LiveReading?.ProtectionCode ?? 0 : 0,
+                observeStatus: source is not IDp200Session);
             // BLE delivers 20 time-spaced points in one notification, not 20
             // independent arrivals within a few microseconds.
-            var arrival = source is BleSession ? sample.Timestamp : DateTimeOffset.UtcNow;
+            var arrival = source is IDp200Session ? sample.Timestamp : DateTimeOffset.UtcNow;
             _sampleArrivals.Enqueue(arrival);
             while (_sampleArrivals.Count > 1 && arrival - _sampleArrivals.Peek() > TimeSpan.FromSeconds(5))
             {
@@ -1775,7 +1799,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
         StatusText = session.StatusText;
         ConnectionStateText = !session.IsConnected ? "未连接"
             : session.IsSimulated ? "仿真已连接"
-            : session is BleSession { IsMeasuring: true } || session.Info.Model == "DP200" ? session.StatusText
+            : session is IDp200Session { IsMeasuring: true } || session.Info.Model == "DP200" ? session.StatusText
             : "蓝牙已连接";
         System.Windows.Input.CommandManager.InvalidateRequerySuggested();
         if (session.IsSimulated)
@@ -1787,7 +1811,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
 
         if (session.IsConnected && session.HasTelemetry && !IsReplaying
             && (!ReferenceEquals(TelemetrySource, session)
-                || session is BleSession measuring && !ReferenceEquals(_triggerAcquisitionIdentity, measuring.MeasurementIdentity)))
+                || session is IDp200Session measuring && !ReferenceEquals(_triggerAcquisitionIdentity, measuring.MeasurementIdentity)))
         {
             SetTelemetrySource(session, clearRing: true);
         }
@@ -1964,7 +1988,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
         TryInitialHardwareRead();
         if (TriggerEngine.IsArmed && HasTelemetry && !IsReplaying)
             TriggerEngine.ObserveSilence(Ring, now);
-        var latest = TelemetrySource is BleSession ble ? ble.Meter : Ring.Latest;
+        var latest = TelemetrySource is IDp200Session ble ? ble.LiveReading?.Meter ?? Ring.Latest : Ring.Latest;
         if (HasTelemetry && latest is { } sample)
         {
             Voltage = sample.Voltage;
@@ -1988,12 +2012,31 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
         SampleRateHz = CalculateSampleRate(now);
     }
 
+    internal void RefreshHidDevices()
+    {
+        try
+        {
+            var paths = _hidDiscovery();
+            _hidPaths = paths.Where(path => !string.IsNullOrWhiteSpace(path)).ToArray();
+        }
+        catch (Exception exception)
+        {
+            _hidPaths = Array.Empty<string>();
+            AddLog("WARN", $"USB HID 枚举失败：{exception.Message}");
+        }
+        _hidDiscoveredAt = DateTimeOffset.UtcNow;
+        Interlocked.Exchange(ref _deviceCollectionDirty, 1);
+    }
+
     private void RefreshDevicesOnUiThread()
     {
         var selectedAddress = SelectedDevice?.Address;
         var snapshots = _discovery.Snapshot()
             .Select(item => new BleDeviceItem(item.Address, item.Name, item.Rssi, item.LastSeenUtc))
+            .Concat(_hidPaths.Select((_, index) => new BleDeviceItem(Dp200NativeDiscovery.HidAddress(index),
+                "DP200 · USB HID", 0, _hidDiscoveredAt)))
             .OrderByDescending(item => BleSession.IsDp200Name(item.Name))
+            .ThenBy(item => Dp200NativeDiscovery.IsHidAddress(item.Address) ? 0 : 1)
             .ToArray();
         var desired = snapshots.ToDictionary(item => item.Address);
         for (var index = Devices.Count - 1; index >= 0; index--)

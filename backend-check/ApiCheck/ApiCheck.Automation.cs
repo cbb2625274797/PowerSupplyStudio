@@ -548,14 +548,17 @@ internal static partial class Program
             Check(noOp.Failure is null && noOp.Reads == 0 && noOp.Writes == 0,
                 "command-is-no-op remains zero bus requests");
 
-            var protectedOn = Reading(5000, 200, on: true, protection: 7);
-            var protectedOff = Reading(5000, 200, on: false, protection: 7);
+            var protectedOn = Reading(5000, 200, on: true, protection: 8);
+            var protectedOff = Reading(5000, 200, on: false, protection: 8);
             Check(Dp200Edit.ValidSettings(protectedOn) && !Dp200Edit.ValidCachedAutomationSnapshot(protectedOn),
                 "unknown protection remains valid for legacy off-only checks but cannot authorize a cache hit");
+            var rcpProtection = Reading(5000, 200, on: false, protection: 7);
+            Check(Dp200Edit.ValidCachedAutomationSnapshot(rcpProtection),
+                "RCP protection code 7 is known and must not be treated as an unknown cache-invalid value");
             var offOnly = await CachedEdit(protectedOn, protectedOn, Stopwatch.GetTimestamp(), protectedOn,
                 protectedOff, targetMillivolts: null, targetMilliamps: null, targetOutput: false);
             Check(offOnly.Failure is null && offOnly.Reads == 2 && offOnly.Writes == 1
-                && offOnly.Result?.Meter?.OutputOn == false && offOnly.Result.ProtectionCode == 7,
+                && offOnly.Result?.Meter?.OutputOn == false && offOnly.Result.ProtectionCode == 8,
                 "unknown protection falls back to fresh pre-read while preserving off-only shutdown");
 
             var manualEdit = new Dp200Edit(baseline, null, 6000, 200, CancellationToken.None, allowCombined: false);

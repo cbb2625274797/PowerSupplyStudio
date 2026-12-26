@@ -16,6 +16,7 @@ export interface Telemetry {
   sampledAt: number | null;
   energyWh?: number | null;
   capacityAh?: number | null;
+  workSeconds?: number | null;
   outputOn?: boolean | null;
   mode?: string | null;
 }
@@ -350,11 +351,53 @@ export interface Dp200PresetsSnapshot {
   groups: Dp200Group[];
 }
 
+export interface Dp200Details {
+  model: string;
+  deviceType: number | null;
+  hardwareVersionRaw: number | null;
+  firmwareVersionRaw: number | null;
+  firmwareCount: number | null;
+  runFlag: number | null;
+  year: number | null;
+  month: number | null;
+  day: number | null;
+  bootVersion: number | null;
+  appVersion: number | null;
+  serialNumber: string | null;
+  transport: string;
+  sdkVersion: string | null;
+  channelState: number | null;
+  droppedSamples: number | null;
+  fullMetadata: boolean;
+  supportsPresetSelection: boolean;
+  supportsBluetoothName: boolean;
+  supportsStatisticsClear: boolean;
+  supportsFullDeviceDetails: boolean;
+  supportsChannelState: boolean;
+  supportsDroppedSamples: boolean;
+}
+
+export interface Dp200DetailsSnapshot {
+  sessionId: string;
+  details: Dp200Details;
+}
+
+export interface Dp200BluetoothNameSnapshot {
+  sessionId: string;
+  revision: string;
+  name: string;
+}
+
 export interface Dp200Api {
   readDp200Settings(sessionId: string): Promise<Dp200SettingsSnapshot>;
   readDp200Presets(sessionId: string): Promise<Dp200PresetsSnapshot>;
   saveDp200Settings(sessionId: string, revision: string, patch: Partial<Dp200Settings>): Promise<Dp200SettingsSnapshot>;
   saveDp200Preset(sessionId: string, revision: string, index: number, patch: Partial<Omit<Dp200Group, 'index'>>): Promise<Dp200PresetsSnapshot>;
+  selectDp200Preset(sessionId: string, revision: string, index: number): Promise<Dp200PresetsSnapshot>;
+  clearDp200Statistics(sessionId: string): Promise<ActionResult>;
+  readDp200Details(sessionId: string): Promise<Dp200DetailsSnapshot>;
+  readDp200BluetoothName(sessionId: string): Promise<Dp200BluetoothNameSnapshot>;
+  saveDp200BluetoothName(sessionId: string, revision: string, name: string): Promise<Dp200BluetoothNameSnapshot>;
 }
 
 export type Dp200Reply<T> = { ok: true; snapshot: T } | { ok: false; message: string };
@@ -410,6 +453,11 @@ export const IPC_CHANNELS = {
   readDp200Presets: 'pss:read-dp200-presets',
   saveDp200Settings: 'pss:save-dp200-settings',
   saveDp200Preset: 'pss:save-dp200-preset',
+  selectDp200Preset: 'pss:select-dp200-preset',
+  clearDp200Statistics: 'pss:clear-dp200-statistics',
+  readDp200Details: 'pss:read-dp200-details',
+  readDp200BluetoothName: 'pss:read-dp200-bluetooth-name',
+  saveDp200BluetoothName: 'pss:save-dp200-bluetooth-name',
   getAutomation: 'pss:get-automation',
   getDevices: 'pss:get-devices',
   getReplayFiles: 'pss:get-replay-files',

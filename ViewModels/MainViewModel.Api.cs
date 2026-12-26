@@ -56,6 +56,7 @@ public sealed partial class MainViewModel
         CancelAutomaticConnection();
         CancelScanAutoStop();
         ReplaceDiscoveryService();
+        RefreshHidDevices();
         _autoConnectPending = false;
         _autoConnectAfter = null;
         SelectedDevice = null;
@@ -115,6 +116,25 @@ public sealed partial class MainViewModel
             throw ApiRequestException.Conflict("recording_active", "Stop the active recording before replacing the telemetry session.");
         if (_session is { IsConnected: true })
             throw ApiRequestException.Conflict("session_exists", "Disconnect the current session before connecting another device.");
+
+        var parsedAddress = Convert.ToUInt64(address, 16);
+        if (Dp200NativeDiscovery.IsHidAddress(parsedAddress))
+        {
+            if (Dp200NativeDiscovery.ResolveHidPath(parsedAddress, _hidPaths) is null)
+                RefreshHidDevices();
+            if (Dp200NativeDiscovery.ResolveHidPath(parsedAddress, _hidPaths) is null)
+                throw ApiRequestException.Conflict("stale_device", "USB HID device is not present in the current snapshot; scan again.");
+            if (DateTimeOffset.UtcNow - _hidDiscoveredAt > BleDiscoveryFreshnessWindow)
+            {
+                RefreshHidDevices();
+                if (Dp200NativeDiscovery.ResolveHidPath(parsedAddress, _hidPaths) is null)
+                    throw ApiRequestException.Conflict("stale_device", "USB HID device discovery is stale; scan again.");
+            }
+            var hid = new BleDeviceItem(parsedAddress, "DP200 · USB HID", 0, _hidDiscoveredAt);
+            SelectedDevice = hid;
+            await ConnectCoreAsync(hid, true, cancellationToken);
+            return;
+        }
 
         var discovered = _discovery.Snapshot().FirstOrDefault(item =>
             StringComparer.Ordinal.Equals(item.Address.ToString("X12"), address));
@@ -394,7 +414,7 @@ public sealed partial class MainViewModel
     internal async Task<bool> ApiEditDp200Async(bool? enabled, int? millivolts, int? milliamps, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (_session is not BleSession ble || !ble.IsConnected || !ble.IsMeasuring || !ble.CanEditOutput || IsReplaying)
+        if (_session is not IDp200Session ble || !ble.IsConnected || !ble.IsMeasuring || !ble.CanEditOutput || IsReplaying)
             throw ApiRequestException.Conflict("not_controllable", "Verified DP200 measurement/edit channel is not ready.");
         if (_automation.IsRunning) throw ApiRequestException.Conflict("busy", "Automation is active.");
         if (enabled is null)

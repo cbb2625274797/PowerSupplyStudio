@@ -476,14 +476,14 @@ public sealed partial class MainViewModel
 
     internal void SyncTriggerAcquisition(ITelemetrySource? source, bool force = false)
     {
-        object? identity = source is BleSession ble ? ble.MeasurementIdentity : source;
+        object? identity = source is IDp200Session ble ? ble.MeasurementIdentity : source;
         if (!force && ReferenceEquals(source, _triggerSource) && ReferenceEquals(identity, _triggerAcquisitionIdentity)) return;
         var oldSource = _triggerSource;
         var oldToken = _triggerSessionToken;
         if (oldSource is not null && oldToken is not null && (TriggerEngine.IsArmed || TriggerEngine.IsCapturing))
         {
             var unexpected = oldSource is IDeviceSession device &&
-                (!device.IsConnected || device is BleSession oldBle && !oldBle.IsMeasuring && !oldBle.StatusText.Contains("已停止采集", StringComparison.Ordinal));
+                (!device.IsConnected || device is IDp200Session oldBle && !oldBle.IsMeasuring && !oldBle.StatusText.Contains("已停止采集", StringComparison.Ordinal));
             var reason = unexpected ? "连接中断，触发后窗口不完整" : "采集已结束，触发后窗口不完整";
             TriggerEngine.EndAcquisition(Ring, oldToken, unexpected, reason);
         }

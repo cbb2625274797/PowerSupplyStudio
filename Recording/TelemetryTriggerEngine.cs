@@ -837,7 +837,8 @@ public sealed class TelemetryTriggerEngine
         if (condition is null) return "组合触发条件已满足";
         return condition.Signal switch
         {
-            CaptureSignal.Protection => protection is >= 1 and <= 6 ? $"保护事件 · {ProtectionName(protection)}" : "保护事件 · 波形进入保护模式",
+            CaptureSignal.Protection => Dp200Protection.IsKnown(protection) && protection != 0
+                ? $"保护事件 · {Dp200Protection.Describe(protection)}" : "保护事件 · 波形进入保护模式",
             CaptureSignal.ConnectionLoss => "采集连接中断",
             CaptureSignal.SampleGap => $"采样间断 · {gap:0} ms",
             CaptureSignal.Voltage => $"电压触发 · {sample.Voltage:0.###} V",
@@ -851,8 +852,5 @@ public sealed class TelemetryTriggerEngine
         };
     }
 
-    private static string ProtectionName(int code) => code switch
-    {
-        1 => "OVP 过压", 2 => "OCP 过流", 3 => "OPP 过功率", 4 => "OTP 过温", 5 => "RPP 反接保护", 6 => "UVP 欠压", _ => "未知保护"
-    };
+    private static string ProtectionName(int code) => Dp200Protection.Describe(code) ?? "未知保护";
 }

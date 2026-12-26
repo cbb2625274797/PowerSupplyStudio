@@ -54,7 +54,7 @@ internal static partial class Program
         var expected = host.RegisteredRoutes.Where(pair => pair.Key != "/openapi.json")
             .ToDictionary(pair => pair.Key.Replace("{index:int}", "{index}"), pair => pair.Value, StringComparer.OrdinalIgnoreCase);
         var contractRoutes = paths.EnumerateObject().Where(property => property.Name != "/openapi.json").ToArray();
-        Check(contractRoutes.Sum(route => route.Value.EnumerateObject().Count()) == 44, "OpenAPI exposes exactly 44 API operations");
+        Check(contractRoutes.Sum(route => route.Value.EnumerateObject().Count()) == 49, "OpenAPI exposes exactly 49 API operations");
         foreach (var route in contractRoutes)
         {
             Check(expected.TryGetValue(route.Name, out var methods), $"contract route missing at runtime: {route.Name}");

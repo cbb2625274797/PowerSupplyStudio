@@ -12,8 +12,9 @@ const { outputText } = ts.transpileModule(readFileSync(filename, 'utf8'), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
 });
 
-function panel({ output = false, activeIndex = 0, system = true, presets = true } = {}) {
+function panel({ output = false, activeIndex = 0, system = true, presets = true, selectable = false } = {}) {
   const writes = [];
+  const selections = [];
   const settings = { volumeLevel: 2, backlightLevel: 12, screenOffLevel: 3, overpowerDeciwatts: 2150,
     overheatCelsius: 80, reverseProtectionEnabled: true, autoOutputEnabled: false, panelLocked: false };
   const groups = Array.from({ length: 10 }, (_, index) => ({ index, setMillivolts: 1000, setMilliamps: 500,
@@ -23,6 +24,7 @@ function panel({ output = false, activeIndex = 0, system = true, presets = true 
     presets: presets ? { activeIndex, groups } : null,
     async save(change) { writes.push(structuredClone(change)); return true; },
   };
+  if (selectable) config.selectPreset = async index => { selections.push(index); return true; };
   const slots = [];
   let cursor = 0;
   const react = { useState(initial) {
@@ -58,12 +60,15 @@ function panel({ output = false, activeIndex = 0, system = true, presets = true 
     assert.ok(match, `missing button ${label}`);
     return match.props;
   }
+  function hasButton(label) {
+    return render().some(node => node.type === 'button' && text(node) === label);
+  }
   function input(label) {
     const field = render().find(node => node.type === 'label' && text(node).startsWith(label));
     assert.ok(field, `missing label ${label}`);
     return field.props.children.flat().find(node => node.type === 'input').props;
   }
-  return { writes, input, button, click(label) {
+  return { writes, selections, hasButton, input, button, click(label) {
     const control = button(label);
     assert.ok(!control.disabled, `disabled button ${label}`);
     return control.onClick();
@@ -140,4 +145,24 @@ test('either successful resource remains usable when the other read fails', () =
   const other = panel({ presets: false }); other.click('保护与预设');
   assert.equal(other.input('过温').value, '80');
   assert.deepEqual([...ui.writes, ...other.writes], []);
+});
+
+test('preset activation is offered only by capable sessions and targets the browsed group', async () => {
+  const plain = panel(); plain.click('保护与预设'); plain.click('M2');
+  assert.equal(plain.hasButton('启用 M2'), false);
+  assert.deepEqual(plain.writes, []);
+
+  const ui = panel({ selectable: true, activeIndex: 0 }); ui.click('保护与预设');
+  assert.equal(ui.button('启用 M0').disabled, true, 'the current group cannot be re-enabled');
+  ui.click('M2');
+  assert.ok(!ui.button('启用 M2').disabled);
+  await ui.click('启用 M2');
+  assert.deepEqual(ui.selections, [2]);
+  assert.deepEqual(ui.writes, [], 'activation never rewrites preset values');
+});
+
+test('preset activation stays disabled while output is on', () => {
+  const ui = panel({ selectable: true, activeIndex: 0, output: true }); ui.click('保护与预设'); ui.click('M2');
+  assert.equal(ui.button('启用 M2').disabled, true);
+  assert.deepEqual(ui.selections, []);
 });

@@ -1,4 +1,4 @@
-import { app, BrowserWindow, clipboard, ipcMain, protocol } from 'electron';
+import { app, BrowserWindow, clipboard, ipcMain, Menu, protocol } from 'electron';
 import { copyText, makeAgentPrompt } from './src/agentAccess';
 import { createDp200Bridge, Dp200Error, dp200HostError } from './src/dp200Bridge';
 import type { AgentCopyStatus, Dp200Api, Dp200Reply } from './src/shared/pss';
@@ -134,6 +134,7 @@ function mapTelemetry(value: unknown): Telemetry | null {
     sampledAt: timestamp(sample.timestamp),
     energyWh: typeof sample.energyWh === 'number' && Number.isFinite(sample.energyWh) ? sample.energyWh : null,
     capacityAh: typeof sample.capacityAh === 'number' && Number.isFinite(sample.capacityAh) ? sample.capacityAh : null,
+    ...(typeof sample.workSeconds === 'number' && Number.isFinite(sample.workSeconds) ? { workSeconds: sample.workSeconds } : {}),
     outputOn: typeof sample.outputOn === 'boolean' ? sample.outputOn : null,
   };
 }
@@ -196,7 +197,7 @@ class HttpHostBridge implements HostBridge {
   private cursor = 0;
   private epoch: string | null = null;
 
-  readonly dp200 = createDp200Bridge((path, method, body) => this.request(path, method, body, method === 'PUT', true));
+  readonly dp200 = createDp200Bridge((path, method, body) => this.request(path, method, body, method !== 'GET', true));
 
   constructor(private readonly credentials: HostBootstrapCredentials) {}
 
@@ -225,7 +226,11 @@ class HttpHostBridge implements HostBridge {
     if (dp200 && response.status !== 200) throw dp200HostError(record(payload).code);
     if (!response.ok) {
       const error = record(payload);
-      throw new Error(typeof error.message === 'string' ? error.message : `本地宿主请求失败（${response.status}）。`);
+      const message = typeof error.message === 'string' ? error.message : '';
+      if (error.code === 'busy' && (message === 'Another UI/API operation is in progress.'
+        || message === 'A UI operation is in progress.'))
+        throw new Error('宿主正忙：另一项界面或 API 操作正在进行中，请稍候重试。');
+      throw new Error(message || `本地宿主请求失败（${response.status}）。`);
     }
     return payload;
   }
@@ -976,6 +981,11 @@ function registerIpcHandlers(): void {
   onDp200('readDp200Presets', 1, (api, ...args) => api.readDp200Presets(...args));
   onDp200('saveDp200Settings', 3, (api, ...args) => api.saveDp200Settings(...args));
   onDp200('saveDp200Preset', 4, (api, ...args) => api.saveDp200Preset(...args));
+  onDp200('selectDp200Preset', 3, (api, ...args) => api.selectDp200Preset(...args));
+  onDp200('clearDp200Statistics', 1, (api, ...args) => api.clearDp200Statistics(...args));
+  onDp200('readDp200Details', 1, (api, ...args) => api.readDp200Details(...args));
+  onDp200('readDp200BluetoothName', 1, (api, ...args) => api.readDp200BluetoothName(...args));
+  onDp200('saveDp200BluetoothName', 3, (api, ...args) => api.saveDp200BluetoothName(...args));
 
   on(IPC_CHANNELS.getState, () => hostController.getState());
   on(IPC_CHANNELS.getLatest, () => hostController.getLatest());
@@ -1122,6 +1132,7 @@ function openDiagnosticsWindow(): void {
     },
   });
   diagnosticsWindow = window;
+  window.removeMenu();
   window.webContents.session.setPermissionCheckHandler(() => false);
   window.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
@@ -1170,6 +1181,7 @@ function createWindow(): BrowserWindow {
     },
   });
 
+  window.removeMenu();
   // Clipboard access is limited to the fixed main-process copy operations.
   window.webContents.session.setPermissionCheckHandler(() => false);
   window.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
@@ -1190,6 +1202,7 @@ function createWindow(): BrowserWindow {
 }
 
 app.whenReady().then(async () => {
+  Menu.setApplicationMenu(null);
   hostController.start();
   await registerApplicationProtocol();
   registerIpcHandlers();

@@ -14,6 +14,8 @@ public sealed record Dp200Reply(byte Command, DeviceInfo? Info, TelemetrySample[
     public int SetMillivolts { get; init; }
     public int SetMilliamps { get; init; }
     public int MaxMillivolts { get; init; }
+    public uint? ChannelState { get; init; }
+    public Dp200DeviceDetails? Details { get; init; }
 }
 
 /// <summary>
@@ -43,13 +45,13 @@ public sealed partial class Dp200Protocol
         10 => 0x21, 50 => 0x41, 100 => 0x61, _ => throw new ArgumentOutOfRangeException(nameof(rateHz))
     }]);
 
-    public static byte[] BasicOutput(bool enabled, int millivolts, int milliamps)
+    public static byte[] BasicOutput(bool enabled, int millivolts, int milliamps, bool clearCapacity = false)
     {
         if (millivolts is < 0 or > 30000) throw new ArgumentOutOfRangeException(nameof(millivolts));
         if (milliamps is < 0 or > 10000) throw new ArgumentOutOfRangeException(nameof(milliamps));
         Span<byte> payload = stackalloc byte[6];
         payload[0] = enabled ? (byte)1 : (byte)0;
-        payload[1] = 0; // ClearCapacity must never be set by an output edit.
+        payload[1] = clearCapacity ? (byte)1 : (byte)0; // Only an explicit statistics clear may set this bit.
         BinaryPrimitives.WriteUInt16LittleEndian(payload[2..], (ushort)millivolts);
         BinaryPrimitives.WriteUInt16LittleEndian(payload[4..], (ushort)milliamps);
         return Query(0x03, payload);
@@ -135,7 +137,13 @@ public sealed partial class Dp200Protocol
             // Keep version bytes raw: the version-string query (02) is separate.
             var info = new DeviceInfo("DP200", $"0x{payload[3]:X2}", $"0x{payload[2]:X2}",
                 Convert.ToHexString(payload.Slice(6, 12)), "BLE");
-            return new(command, info, [], (payload[5] & 0xF0) == 0xB0);
+            var details = new Dp200DeviceDetails("DP200", U16(payload, 0), payload[2], payload[3],
+                payload[4], payload[5],
+                payload.Length >= 21 ? payload[18] : null,
+                payload.Length >= 21 ? payload[19] : null,
+                payload.Length >= 21 ? payload[20] : null,
+                null, null, info.Serial, "BLE");
+            return new(command, info, [], (payload[5] & 0xF0) == 0xB0) { Details = details };
         }
 
         // ParseRealtimeData (7572A0) consumes the flags byte BEFORE its LE words.
@@ -148,10 +156,12 @@ public sealed partial class Dp200Protocol
         var now = DateTimeOffset.UtcNow;
         var start = now.AddMilliseconds(-(count - 1) * _sampleMs);
         if (command == 0x0A && start <= _lastSample) start = _lastSample.AddMilliseconds(_sampleMs);
+        // SDK 1.1.0: elapsed H/M/S bytes, unlike the adjacent little-endian U24 counters.
+        uint workSeconds = status[11] * 3600u + status[12] * 60u + status[13];
         var meter = new TelemetrySample(now, U16(status, 7) / 1000d, U16(status, 9) / 1000d,
             U16(status, 7) * (double)U16(status, 9) / 1_000_000d,
             BinaryPrimitives.ReadInt16LittleEndian(status[20..]) / 10d,
-            U24(status, 17) / 1000d, U24(status, 14) / 1000d, on, mode);
+            U24(status, 17) / 1000d, U24(status, 14) / 1000d, on, mode, workSeconds);
         var samples = new TelemetrySample[count];
         if (command == 0x04) samples[0] = meter;
         else

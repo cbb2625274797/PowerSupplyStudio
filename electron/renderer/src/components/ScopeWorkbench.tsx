@@ -33,6 +33,7 @@ import {
   formatDuration,
   formatTimeBaseButton,
   type ScopeChannelKey,
+  type ScopeLimitLine,
   type ScopeStatisticKey,
   type ScopeStatsMap,
 } from './scopeModel';
@@ -49,6 +50,43 @@ function readSmoothScroll(): boolean {
 
 interface ScopeWorkbenchProps {
   context: PageContext;
+}
+
+function buildScopeLimits(context: PageContext): ScopeLimitLine[] {
+  const state = context.snapshot?.state;
+  const preview = context.isPreview === true;
+  const source = preview ? 'preview' : state?.sourceKind;
+  if (source !== 'preview' && source !== 'simulation' && source !== 'hardware') return [];
+  const lines: ScopeLimitLine[] = [];
+  const add = (channel: ScopeChannelKey, value: number | null | undefined, label: string) => {
+    if (value != null && Number.isFinite(value)) lines.push({ channel, value, label });
+  };
+  const setpoint = preview ? context.previewState?.setpoint : state?.setpoint;
+  if (setpoint) {
+    // Voltage setpoint is the CV target, not a warning limit; only mark the current limit.
+    add('currentA', setpoint.currentLimitA, '电流限制');
+  }
+  if (source === 'preview' || source === 'simulation') {
+    const protections = preview ? { ovpV: 36, ocpA: 5, otpC: 65, oppW: null } : state?.protections;
+    if (protections) {
+      add('voltageV', protections.ovpV, 'OVP');
+      add('currentA', protections.ocpA, 'OCP');
+      add('powerW', protections.oppW, 'OPP');
+      add('temperatureC', protections.otpC, 'OTP');
+    }
+  } else {
+    const group = context.dp200?.active;
+    const system = context.dp200?.system?.settings;
+    if (group) {
+      add('voltageV', group.ovpMillivolts / 1000, 'OVP');
+      add('currentA', group.ocpMilliamps / 1000, 'OCP');
+    }
+    if (system) {
+      add('powerW', system.overpowerDeciwatts / 10, 'OPP');
+      add('temperatureC', system.overheatCelsius, 'OTP');
+    }
+  }
+  return lines;
 }
 
 export function ScopeWorkbench({ context }: ScopeWorkbenchProps) {
@@ -77,6 +115,15 @@ export function ScopeWorkbench({ context }: ScopeWorkbenchProps) {
     () => SCOPE_CHANNELS.filter((channel) => visibleChannels.includes(channel.key)),
     [visibleChannels],
   );
+  const limitLines = useMemo(() => buildScopeLimits(context), [
+    context.isPreview,
+    context.previewState?.setpoint?.currentLimitA,
+    state?.sourceKind,
+    state?.setpoint?.currentLimitA,
+    state?.protections?.ovpV, state?.protections?.ocpA, state?.protections?.oppW, state?.protections?.otpC,
+    context.dp200?.active?.ovpMillivolts, context.dp200?.active?.ocpMilliamps,
+    context.dp200?.system?.settings?.overpowerDeciwatts, context.dp200?.system?.settings?.overheatCelsius,
+  ]);
   const activeTimeBaseIndex = useMemo(() => {
     let bestIndex = 0;
     let bestDistance = Number.POSITIVE_INFINITY;
@@ -342,6 +389,7 @@ export function ScopeWorkbench({ context }: ScopeWorkbenchProps) {
           showGrid={showGrid}
           smoothScroll={smoothScroll}
           highlightChannel={highlightChannel}
+          limits={limitLines}
           onWindowChange={setWindowSeconds}
           onStats={setStats}
           onViewInfo={setViewInfo}

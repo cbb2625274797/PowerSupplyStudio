@@ -2,6 +2,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineConfig, externalizeDepsPlugin } from 'electron-vite';
 import react from '@vitejs/plugin-react';
+import { build as esbuildBuild } from 'esbuild';
+import fs from 'node:fs';
 
 const projectRoot = path.dirname(fileURLToPath(import.meta.url));
 const rendererRoot = path.resolve(projectRoot, 'renderer');
@@ -18,6 +20,37 @@ const DEV_CSP = [
   "frame-ancestors 'none'",
 ].join('; ');
 
+/**
+ * Sandbox preloads (sandbox: true) can only require('electron') and a tiny builtin
+ * whitelist; relative require('./chunks/...') fails and leaves window.pss undefined.
+ * Always emit single self-contained preload files after electron-vite build.
+ */
+const inlineSandboxPreloads = () => ({
+  name: 'inline-sandbox-preloads',
+  apply: 'build' as const,
+  async closeBundle() {
+    const preloadOut = path.resolve(projectRoot, 'out/preload');
+    const entries: Array<[string, string]> = [
+      ['preload.ts', 'index.cjs'],
+      ['preload-diagnostics.ts', 'diagnostics.cjs'],
+    ];
+    for (const [src, dest] of entries) {
+      await esbuildBuild({
+        entryPoints: [path.resolve(projectRoot, src)],
+        outfile: path.resolve(preloadOut, dest),
+        bundle: true,
+        platform: 'node',
+        target: 'node20',
+        format: 'cjs',
+        external: ['electron'],
+        sourcemap: false,
+        logLevel: 'warning',
+      });
+    }
+    fs.rmSync(path.resolve(preloadOut, 'chunks'), { recursive: true, force: true });
+  },
+});
+
 export default defineConfig({
   main: {
     plugins: [externalizeDepsPlugin()],
@@ -28,7 +61,7 @@ export default defineConfig({
     },
   },
   preload: {
-    plugins: [externalizeDepsPlugin()],
+    plugins: [externalizeDepsPlugin(), inlineSandboxPreloads()],
     build: {
       rollupOptions: {
         input: {

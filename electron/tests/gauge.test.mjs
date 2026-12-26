@@ -172,7 +172,7 @@ function mountGauge(t, overrides = {}) {
   }
   const point = (index, value) => {
     const angle = -Math.PI / 2 + value / LIMITS[index] * Math.PI * 2;
-    const radius = Math.min(bounds.width, bounds.height) * 0.395 - index * 17 + 10;
+    const radius = Math.min(bounds.width, bounds.height) * 0.395 - index * 17;
     return { clientX: bounds.left + bounds.width / 2 + Math.cos(angle) * radius,
       clientY: bounds.top + bounds.height / 2 + Math.sin(angle) * radius };
   };
@@ -390,3 +390,12 @@ for (const [index, step] of [[0, 0.01], [1, 0.001]]) {
     assert.deepEqual(gauge.commits, []);
   });
 }
+
+test('voltage grip honors 0.01V hardware step so readback matches the requested millivolts', (t) => {
+  const gauge = mountGauge(t, { voltageDraft: '12.00', voltageStep: 0.01 });
+  gauge.pointer(0, 'pointerdown', 12);
+  gauge.pointer(0, 'pointermove', 20.458);
+  assert.deepEqual(gauge.preview, { index: 0, value: '20.46' });
+  gauge.pointer(0, 'pointerup', 20.458);
+  assert.deepEqual(gauge.commits, [[0, 20.46]]);
+});

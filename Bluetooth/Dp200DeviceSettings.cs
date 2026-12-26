@@ -37,6 +37,20 @@ public sealed record Dp200DeviceSettings
         WirelessSignalStrength = payload[4] & 7;
     }
 
+    internal static Dp200DeviceSettings FromSdkValues(int overpowerDeciwatts, int overheatCelsius,
+        bool reverseProtectionEnabled, int backlightLevel, int screenOffLevel, int volumeLevel,
+        bool panelLocked, bool autoOutputEnabled, int wirelessSignalStrength)
+    {
+        var value = new Dp200DeviceSettings([
+            (byte)(overpowerDeciwatts & 255), (byte)(overpowerDeciwatts >> 8), (byte)overheatCelsius,
+            (byte)((screenOffLevel << 5) | backlightLevel),
+            (byte)((wirelessSignalStrength & 7) | (autoOutputEnabled ? 0x20 : 0) | (panelLocked ? 0x40 : 0) |
+                (reverseProtectionEnabled ? 0x80 : 0) | (volumeLevel << 3))
+        ]);
+        if (!value.Valid) throw new InvalidOperationException("设备返回的系统参数超出已知范围。");
+        return value;
+    }
+
     internal bool Matches(Dp200DeviceSettings other) => OverpowerDeciwatts == other.OverpowerDeciwatts &&
         OverheatCelsius == other.OverheatCelsius && BacklightLevel == other.BacklightLevel && ScreenOffLevel == other.ScreenOffLevel &&
         VolumeLevel == other.VolumeLevel && ReverseProtectionEnabled == other.ReverseProtectionEnabled &&
@@ -91,6 +105,19 @@ public sealed class Dp200DevicePresets
     {
         ActiveIndex = activeIndex;
         Groups = Array.AsReadOnly(groups);
+    }
+
+    internal static Dp200DevicePresets FromGroups(int? activeIndex, Dp200DevicePreset[] groups)
+    {
+        if (groups.Length != 10 || groups.Select((group, index) => group.Index == index).Any(valid => !valid))
+            throw new InvalidOperationException("设备预设组数量或索引无效。");
+        foreach (var group in groups)
+        {
+            if (group.SetMillivolts is < 0 or > 30000 || group.SetMilliamps is < 0 or > 10000
+                || group.OvpMillivolts is < 0 or > 30500 || group.OcpMilliamps is < 0 or > 10000)
+                throw new InvalidOperationException("设备返回的预设组数值超出已知范围。");
+        }
+        return new(activeIndex is >= 0 and <= 9 ? activeIndex : null, groups);
     }
 
     // 751C90 requests two masks; 757520 accepts an optional leading active index.
