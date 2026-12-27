@@ -1,11 +1,12 @@
 # Power Supply Studio
 
-面向 Windows 的 DP200 上位机软件。**主界面和设备诊断窗口使用 Electron，.NET 宿主默认无窗口**；仿真负载和运行日志仍使用按需打开的原生 WPF 工具。
+面向 Windows 的 DP200 上位机软件。**主界面和设备诊断窗口使用 Electron**，默认搭配 .NET 10 宿主，也可单独构建 [Rust 宿主候选版](rust/host/README.md)。两种包各自独立，不在运行时热切换。
 
 - **Electron 桌面客户端**（`electron/`）：Electron + React + TypeScript，提供仪表盘、交互式波形、触发、自动化、设备和系统页面，以及液态玻璃风格界面和非线性动效。
 - **.NET 10 宿主**（仓库根目录）：负责 BLE 与 USB HID 设备发现、DP200 协议、GATT 与原生 SDK 通信、遥测环形缓冲、输出与保护控制、宿主仿真、触发、自动化、录制/回放，以及仅监听本机回环地址的 HTTP API。
+- **Rust 宿主候选版**（`rust/host/`）：独立实现同一回环契约和设备会话，BLE 与 USB HID 均使用官方 `AtkDpNative.dll`。无需启动 .NET/WPF 宿主；不等同于只加速 CSV 解码的 `rust/replay/`。
 
-Electron 不直接访问 BLE 或 USB HID。设备会话和写入事务仍由 .NET 宿主独占；Electron 主进程通过受保护的本地回环桥接与宿主通信，渲染进程只拿到白名单内的类型化 IPC 接口。
+Electron 不直接访问 BLE 或 USB HID。设备会话和写入事务由所选宿主独占；Electron 主进程通过受保护的本地回环桥接与宿主通信，渲染进程只拿到白名单内的类型化 IPC 接口。
 
 当前版本：`1.0.5`
 
@@ -55,18 +56,18 @@ Electron 不直接访问 BLE 或 USB HID。设备会话和写入事务仍由 .NE
                             │ http://127.0.0.1:<动态端口>
                             │ Bearer 令牌 + Idempotency-Key
 ┌───────────────────────────▼─────────────────────────────────┐
-│ .NET 10 WPF Host（PowerSupplyStudio.exe）                     │
-│ MainViewModel · BLE/DP200 · 遥测环形缓冲 · 自动化 · 录制/回放  │
-│ 回环 Kestrel API（/openapi.json，API 1.4.0）                  │
+│ .NET 10（默认）或 Rust（候选）PowerSupplyStudio.exe           │
+│ BLE / USB HID · 遥测环形缓冲 · 自动化 · 触发 · 录制/回放      │
+│ Kestrel / Axum 回环 API（/openapi.json，API 1.4.0）          │
 └─────────────────────────────────────────────────────────────┘
 ```
 
 - Electron 主进程以 `--electron-host` 启动 `PowerSupplyStudio.exe`。宿主并行初始化本地 API 和应用状态；两者均完成后才通过私有父子进程管道报告回环地址和凭据。宿主和 Electron 界面按需分页保留当前采集会话最近 400,000 个原始点（100 Hz 时约 66 分 40 秒，覆盖 1 小时/屏），不改变 API 分页、epoch、游标及丢样语义。缓存不跨会话；需要长期保存时请使用 CSV 录制。
-- 仿真负载与日志工具由 `window.pss.openDesktopTool` 通过子进程标准输入打开。设备诊断位于独立 Electron 窗口，使用 `DiagnosticPipe.cs` 的私有命名管道。两者都不是 HTTP API。
+- .NET 版通过 `window.pss.openDesktopTool` 打开 WPF 仿真负载与日志工具，设备诊断使用 `DiagnosticPipe.cs` 的私有命名管道。Rust 版在 Electron 内显示工具，诊断与工具命令共用宿主子进程管道，不提供原始 GATT 浏览或写入。两者都不为这些工具增加 HTTP 路由。
 - 宿主意外退出时，主进程会按退避策略自动重启宿主（最多连续 3 次），渲染层持续轮询并在桥接恢复就绪后自动重新加载完整状态；也可以手动点击顶栏刷新。
 - 关闭窗口时，主进程向子进程标准输入写入换行并关闭，宿主据此优雅退出。
 - 从 Electron 启动应用，不要直接启动 `resources/backend/PowerSupplyStudio.exe`。宿主重启不代表设备已重新连接，应以当前会话和遥测为准。
-- 运行时数据位于 `%LOCALAPPDATA%\PowerSupplyStudio\`：设置、录制文件（`recordings\`）和触发采集（`captures\`）。构建产物和运行时数据均不应提交到 Git。
+- .NET 数据位于 `%LOCALAPPDATA%\PowerSupplyStudio\`；Rust 的设置、录制文件和触发采集另存于 `%LOCALAPPDATA%\PowerSupplyStudio-Rust\`。构建产物和运行时数据均不应提交到 Git。
 
 ## 目录结构
 
@@ -84,6 +85,8 @@ PowerSupplyStudio/
 ├─ Recording/ Storage/     CSV 录制/回放、触发采集存储、设置存储
 ├─ ViewModels/             MainViewModel 及 API 专用方法
 ├─ backend-check/          离线验证项目（ApiCheck / PanelCheck / ProtocolCheck / ElectronHostCheck）
+├─ rust/host/              独立 Rust 宿主（候选版）
+├─ rust/replay/            .NET 版的可选 CSV 回放解析器
 ├─ electron/               Electron + React + TypeScript 客户端
 │  ├─ main.ts              主进程、窗口、协议、CSP、宿主桥接
 │  ├─ preload.ts           window.pss 类型化桥接
@@ -168,6 +171,20 @@ Remove-Item Env:PssRustReplay
 ```
 
 基准使用 10 万行合成录制、预热两轮、交替读取五轮取中位数，不连接设备。构建时的 `PssRustReplay` 决定是否编译并随包携带 DLL；运行时设置 `PSS_REPLAY_MANAGED=1` 后重启可切回托管路径。
+
+### 6. 构建独立 Rust 宿主候选版
+
+在 Windows x64 的 MSVC 开发终端中，准备 Rust、Windows SDK 以及上述 Electron 与 Python 打包环境，然后运行：
+
+```powershell
+cd electron
+npm ci  # 首次构建
+npm run test:rust
+npm run test:rust:ble  # 隔离的假 SDK，不访问设备
+npm run package:win:rust
+```
+
+每次产生独立的 `electron/artifacts/rust-*/win-unpacked/`。退出正在使用同一台 DP200 的旧客户端后，启动新目录下的 `Power Supply Studio.exe`。切回 .NET 版只需退出候选版并打开原客户端，勿混拷 `resources/backend`。详见 [兼容边界、蓝牙状态和离线验证](rust/host/README.md)。
 
 ## 使用说明
 

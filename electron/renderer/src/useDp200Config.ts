@@ -17,14 +17,22 @@ const clock = () => new Date().toLocaleTimeString('zh-CN', { hour12: false });
 
 // Keep one pair of versioned snapshots for the session, not one per page or telemetry tick.
 export function useDp200Config(state: AppState | null, preview: boolean, busy: boolean) {
+  // Losing Rust meter access must not reset revisions or the automatic read attempt.
+  const dedicated = state?.controlSurface === 'dp200-dedicated-edit';
+  const waiting = state?.rustTools === true && state.controlSurface === 'none' && state.hasTelemetry === false;
   const session = !preview && state?.connection.hostBridge === 'ready' && state.connection.mode === 'connected'
-    && state.sourceKind === 'hardware' && state.controlSurface === 'dp200-dedicated-edit' && !state.isReplaying
+    && state.sourceKind === 'hardware' && (dedicated || waiting) && !state.isReplaying
     && state.sessionId && state.sessionId !== 'none' ? state.sessionId : null;
   const [snapshot, setSnapshot] = useState(empty);
   const data = snapshot.session === session ? snapshot : empty;
   const operation = useRef<symbol | null>(null);
   const attempted = useRef(false);
-  const ready = !!session && !!state?.hasTelemetry && !state.isBusy && !busy;
+  const ready = !!session && dedicated && state?.hasTelemetry === true && !state.isBusy && !busy;
+  const readableSession = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    readableSession.current = ready ? session : null;
+    return () => { readableSession.current = null; };
+  }, [session, ready]);
   const canRead = ready && !data.reading && !data.saving;
   const canSave = canRead && !state?.fault?.active && state?.outputEnabled != null;
   const canSaveOffline = canSave && state?.outputEnabled === false;
@@ -36,7 +44,7 @@ export function useDp200Config(state: AppState | null, preview: boolean, busy: b
   }, [session]);
 
   const read = async () => {
-    if (!session || !canRead || operation.current) return;
+    if (!session || !canRead || readableSession.current !== session || operation.current) return;
     attempted.current = true;
     const ticket = operation.current = Symbol();
     setSnapshot({ ...empty, session, reading: true });
@@ -46,8 +54,10 @@ export function useDp200Config(state: AppState | null, preview: boolean, busy: b
     try { system = await window.pss.readDp200Settings(session); }
     catch { errors.push('系统设置'); }
     if (operation.current !== ticket) return;
-    try { presets = await window.pss.readDp200Presets(session); }
-    catch { errors.push('预设组'); }
+    if (readableSession.current === session) {
+      try { presets = await window.pss.readDp200Presets(session); }
+      catch { errors.push('预设组'); }
+    } else errors.push('预设组');
     if (operation.current !== ticket) return;
     operation.current = null;
     setSnapshot({ ...empty, session, system, presets, readAt: system || presets ? clock() : '',
@@ -62,7 +72,7 @@ export function useDp200Config(state: AppState | null, preview: boolean, busy: b
   }, [session, canRead]);
 
   const save = async (change: { settings: Partial<Dp200Settings> } | { index: number; group: GroupPatch }) => {
-    if (!session || !canSave || operation.current) return false;
+    if (!session || !canSave || readableSession.current !== session || operation.current) return false;
     const system = 'settings' in change;
     const baseline = system ? data.system : data.presets;
     if (!baseline || baseline.sessionId !== session) return false;
@@ -88,7 +98,7 @@ export function useDp200Config(state: AppState | null, preview: boolean, busy: b
     }
   };
   const selectPreset = async (index: number) => {
-    if (!session || !canSaveOffline || operation.current) return false;
+    if (!session || !canSaveOffline || readableSession.current !== session || operation.current) return false;
     const baseline = data.presets;
     if (!baseline || baseline.sessionId !== session || baseline.activeIndex === index) return false;
     const ticket = operation.current = Symbol();
@@ -110,7 +120,9 @@ export function useDp200Config(state: AppState | null, preview: boolean, busy: b
   };
   const active = data.presets?.groups.find(group => group.index === data.presets?.activeIndex);
   const initialized = Boolean(data.readAt || data.failed);
-  return { ...data, session, active, initialized, canRead, canSave, canSaveOffline, read, save, selectPreset };
+  const message = session && waiting
+    ? '仪表数据暂不可用，设备设置只读。' + (data.failed ? data.message : '') : data.message;
+  return { ...data, message, session, active, initialized, canRead, canSave, canSaveOffline, read, save, selectPreset };
 }
 
 export type Dp200Config = ReturnType<typeof useDp200Config>;

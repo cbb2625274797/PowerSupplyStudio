@@ -5,17 +5,11 @@ const { join, resolve } = require('node:path');
 const { root, script, pythonEnv, checkSkillFiles } = require('./build-skill.cjs');
 
 // Check the actual unpacked resources before an installer can be generated.
-module.exports = async ({ appOutDir }) => {
-  const backend = resolve(appOutDir, 'resources/backend');
+function verifyDotnet(backend) {
   const runtime = JSON.parse(readFileSync(join(backend, 'PowerSupplyStudio.runtimeconfig.json'), 'utf8')).runtimeOptions;
   if (runtime.tfm !== 'net10.0' || ['Microsoft.NETCore.App', 'Microsoft.WindowsDesktop.App', 'Microsoft.AspNetCore.App']
     .some(name => !runtime.includedFrameworks?.some(f => f.name === name && /^10\.0\.\d+$/.test(f.version))))
     throw new Error('Expected the self-contained .NET 10 desktop and API runtimes');
-  if (!readFileSync(join(backend, 'AtkDpNative.dll')).equals(readFileSync(join(root, 'native/AtkDpNative.dll'))))
-    throw new Error('Packaged DP200 SDK does not match the source distribution');
-  const locales = readdirSync(join(appOutDir, 'locales')).filter(file => file.endsWith('.pak')).sort();
-  if (locales.join(',') !== 'en-US.pak,zh-CN.pak,zh-TW.pak')
-    throw new Error('Expected the English, Simplified Chinese and Traditional Chinese locale packs');
   const replayDll = join(backend, 'pss_replay.dll');
   if (runtime.configProperties?.['PowerSupplyStudio.RustReplay'] === true) {
     const decoder = join(root, 'rust/replay/target/x86_64-pc-windows-msvc/release/pss_replay.dll');
@@ -24,7 +18,31 @@ module.exports = async ({ appOutDir }) => {
   } else if (existsSync(replayDll)) {
     throw new Error('Unexpected Rust replay decoder in a managed build');
   }
-  const bundled = checkSkillFiles(join(backend, 'skills'));
+}
+
+function verifyRustFiles(backend, host) {
+  const files = readdirSync(backend).sort();
+  if (files.join(',') !== 'AtkDpNative.dll,PowerSupplyStudio.exe,licenses,skills')
+    throw new Error('Standalone Rust package contains unexpected backend files: ' + files.join(', '));
+  if (!readFileSync(join(backend, 'PowerSupplyStudio.exe')).equals(readFileSync(host)))
+    throw new Error('Standalone host does not match this Rust build');
+  const licenses = join(root, 'native/licenses');
+  const names = readdirSync(licenses).sort();
+  if (names.join(',') !== readdirSync(join(backend, 'licenses')).sort().join(',') || names.some(name =>
+    !readFileSync(join(backend, 'licenses', name)).equals(readFileSync(join(licenses, name)))))
+    throw new Error('Missing or modified SDK license documents');
+}
+
+async function verify({ appOutDir }, rust) {
+  const backend = resolve(appOutDir, 'resources/backend');
+  if (rust) verifyRustFiles(backend, rust.host);
+  else verifyDotnet(backend);
+  if (!readFileSync(join(backend, 'AtkDpNative.dll')).equals(readFileSync(join(root, 'native/AtkDpNative.dll'))))
+    throw new Error('Packaged DP200 SDK does not match the source distribution');
+  const locales = readdirSync(join(appOutDir, 'locales')).filter(file => file.endsWith('.pak')).sort();
+  if (locales.join(',') !== 'en-US.pak,zh-CN.pak,zh-TW.pak')
+    throw new Error('Expected the English, Simplified Chinese and Traditional Chinese locale packs');
+  const bundled = checkSkillFiles(join(backend, 'skills'), rust?.staging);
   const contract = join(root, 'Api/openapi.json');
   const version = JSON.parse(readFileSync(contract, 'utf8').replace(/^\uFEFF/, '')).info.version;
   const entry = readFileSync(join(bundled, 'SKILL.md'), 'utf8');
@@ -46,6 +64,8 @@ module.exports = async ({ appOutDir }) => {
   const windows = process.env.SystemRoot;
   const output = execFileSync(join(bundled, 'bin/dp200.exe'), ['--self-test'], {
     cwd: bundled, encoding: 'utf8', windowsHide: true, timeout: 120000,
+    // The offline self-test deliberately exercises failing requests.
+    stdio: ['ignore', 'pipe', 'pipe'],
     env: {
       SystemRoot: windows, WINDIR: windows, TEMP: tmpdir(), TMP: tmpdir(),
       PATH: `${join(windows, 'System32')};${windows}`,
@@ -54,5 +74,8 @@ module.exports = async ({ appOutDir }) => {
   });
   if (!/^Offline self-test passed: [1-9]\d* checks\b/m.test(output))
     throw new Error('Bundled dp200.exe did not confirm its offline self-test');
-  console.log(`Verified bundled dp200-studio skill and standalone client (API ${version}, ${operations} operations)`);
-};
+  console.log(`Verified bundled dp200-studio skill and standalone client (API ${version}, ${operations} operations): ${output.match(/^Offline self-test passed: .*$/m)[0]}`);
+}
+
+module.exports = context => verify(context);
+module.exports.verifyRust = (context, rust) => verify(context, rust);

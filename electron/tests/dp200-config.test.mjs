@@ -712,3 +712,65 @@ for (const outcome of ['reply', 'reject']) {
     assert.equal(hook.calls.filter(call => call.method === 'selectDp200Preset').length, 1);
   });
 }
+
+const gap = { rustTools: true, hasTelemetry: false, controlSurface: 'none' };
+
+test('Rust meter gaps keep revisions and gate reads and writes without an automatic retry', async t => {
+  const state = readyState({ rustTools: true });
+  const hook = mountConfig(t, { state, strictEffects: true });
+  const { system, presets } = await loadConfig(hook);
+  const before = hook.value;
+  for (let cycle = 0; cycle < 3; cycle++) {
+    hook.update({ state: readyState(gap) });
+    assert.equal(hook.value.session, SESSION);
+    assert.equal(hook.value.system, system);
+    assert.equal(hook.value.presets, presets);
+    assert.match(hook.value.message, /只读/);
+    assert.equal(hook.value.canRead, false);
+    assert.equal(hook.value.canSave, false);
+    assert.equal(hook.value.canSaveOffline, false);
+    for (const config of [hook.value, before]) {
+      await config.read();
+      assert.equal(await config.save({ settings: { volumeLevel: 1 } }), false);
+      assert.equal(await config.selectPreset(2), false);
+    }
+    hook.update({ state });
+    await hook.advance(60_000);
+    assert.equal(hook.value.canSaveOffline, true);
+    assert.equal(hook.value.message, '');
+    assert.equal(hook.value.system, system);
+    assert.equal(hook.value.presets, presets);
+    assert.equal(hook.calls.length, 2);
+  }
+});
+
+test('a Rust gap between transactions stops the presets read; recovery does not retry', async t => {
+  const hook = mountConfig(t, { state: readyState(gap) });
+  await hook.advance();
+  assert.equal(hook.calls.length, 0);
+  const state = readyState({ rustTools: true });
+  hook.update({ state });
+  await hook.advance();
+  hook.update({ state: readyState(gap) });
+  const system = systemSnapshot();
+  await hook.reply(hook.last('readDp200Settings'), system);
+  hook.update({ state });
+  await hook.advance(60_000);
+  assert.equal(hook.value.system, system);
+  assert.equal(hook.value.reading, false);
+  assert.equal(hook.value.failed, true);
+  assert.equal(hook.calls.length, 1);
+});
+
+test('Rust gap retention never crosses a session, replay, disconnect or .NET surface loss', async t => {
+  for (const patch of [{ sessionId: NEXT_SESSION }, { isReplaying: true }, { rustTools: false },
+    { connection: { mode: 'disconnected' } }, { hasTelemetry: true }]) {
+    const hook = mountConfig(t, { state: readyState({ rustTools: true }) });
+    await loadConfig(hook);
+    hook.update({ state: readyState({ ...gap, ...patch }) });
+    assert.equal(hook.value.session, patch.sessionId ?? null);
+    assert.equal(hook.value.system, null);
+    assert.equal(hook.value.presets, null);
+    assert.equal(hook.value.canRead, false);
+  }
+});

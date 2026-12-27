@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Bluetooth, Info, RefreshCw, ShieldCheck, Trash2 } from 'lucide-react';
 import type { Dp200BluetoothNameSnapshot, Dp200Details, Dp200DetailsSnapshot } from '@shared/pss';
 import type { PageContext } from '../pageTypes';
@@ -29,7 +29,9 @@ function productionDate({ year, month, day }: Dp200Details) {
 export function Dp200AdvancedPanel({ context }: Props) {
   const state = context.snapshot.state;
   const session = context.dp200.session;
-  const live = !!session && state?.sourceKind === 'hardware' && state.controlSurface === 'dp200-dedicated-edit' && !state.isReplaying;
+  const dedicated = state?.controlSurface === 'dp200-dedicated-edit';
+  const waiting = state?.rustTools === true && state.controlSurface === 'none' && state.hasTelemetry === false;
+  const live = !!session && state?.sourceKind === 'hardware' && !state.isReplaying && (dedicated || waiting);
   const [detailsSnapshot, setDetailsSnapshot] = useState<Dp200DetailsSnapshot | null>(null);
   const [detailsLoading, setDetailsLoading] = useState(false);
   const [detailsError, setDetailsError] = useState('');
@@ -43,15 +45,21 @@ export function Dp200AdvancedPanel({ context }: Props) {
   const details: Dp200Details | null = detailsSnapshot?.sessionId === session ? detailsSnapshot.details : null;
   const supportsBluetooth = details?.supportsBluetoothName === true;
   const workSeconds = state?.hasTelemetry ? context.snapshot.latest?.workSeconds : null;
-  const ready = live && context.dp200.initialized && context.dp200.canRead && !state?.isBusy && !!state?.hasTelemetry;
+  const ready = live && dedicated && context.dp200.initialized && context.dp200.canRead && !state?.isBusy && !!state?.hasTelemetry;
   const [readAt, setReadAt] = useState('');
   const request = useRef<symbol | null>(null);
 
+  // A details reply or a queued handler can outlive the render that started it.
+  const readySession = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    readySession.current = ready ? session : null;
+    return () => { readySession.current = null; };
+  }, [session, ready]);
   const canRefresh = ready && !detailsLoading && !nameLoading && !nameSaving;
   const blocked = !canRefresh || !!detailsError;
 
   async function loadDetails() {
-    if (!session || !canRefresh) return;
+    if (!session || readySession.current !== session || !canRefresh) return;
     const ticket = request.current = Symbol();
     setDetailsLoading(true);
     setDetailsError('');
@@ -60,7 +68,7 @@ export function Dp200AdvancedPanel({ context }: Props) {
       if (request.current !== ticket || next.sessionId !== session) return;
       setDetailsSnapshot(next);
       setReadAt(new Date().toLocaleTimeString('zh-CN', { hour12: false }));
-      if (next.details.supportsBluetoothName) {
+      if (next.details.supportsBluetoothName && readySession.current === session) {
         setNameSnapshot(null);
         setNameMessage('');
         setNameError('');
@@ -106,7 +114,7 @@ export function Dp200AdvancedPanel({ context }: Props) {
   }, [session, canRefresh]);
 
   async function refreshName() {
-    if (!session || !supportsBluetooth || blocked) return;
+    if (!session || readySession.current !== session || !supportsBluetooth || blocked) return;
     setNameLoading(true);
     setNameMessage('');
     setNameError('');
@@ -123,7 +131,7 @@ export function Dp200AdvancedPanel({ context }: Props) {
   }
 
   async function saveName() {
-    if (!session || nameSnapshot?.sessionId !== session || blocked) return;
+    if (!session || readySession.current !== session || nameSnapshot?.sessionId !== session || blocked) return;
     const trimmed = nameInput.trim();
     if (!trimmed || trimmed.length > 19 || [...trimmed].some(character => character < ' ' || character > '~')) {
       setNameError('蓝牙名称须为 1–19 个可打印 ASCII 字符。');
@@ -150,15 +158,16 @@ export function Dp200AdvancedPanel({ context }: Props) {
   }
 
   function clearStatistics() {
-    if (!session || clearDisabled) return;
+    if (!session || readySession.current !== session || clearDisabled) return;
     context.runAction('清除统计', () => window.pss.clearDp200Statistics(session));
   }
 
   const clearDisabled = blocked || !details?.supportsStatisticsClear || state?.outputEnabled !== false || !!state?.fault?.active
     || !!state?.isAutomationRunning || context.busyAction !== null || !session;
-  const status = !live ? '连接 DP200 后可用' : detailsLoading ? '正在读取设备信息…'
+  const status = !live ? '连接 DP200 后可用' : !state?.hasTelemetry ? '等待仪表数据，暂不可操作'
+    : detailsLoading ? '正在读取设备信息…'
     : detailsError ? '读取失败' : details ? `${details.transport} · ${details.fullMetadata ? '已读取完整信息' : '已读取基础信息'} · ${readAt}`
-    : !state?.hasTelemetry ? '等待仪表数据' : !ready ? '等待设备通道空闲' : '等待读取';
+    : !ready ? '等待设备通道空闲' : '等待读取';
 
   return <section className="panel dp-panel dp-advanced-panel" aria-label="DP200 设备信息与维护">
     <div className="panel-heading">

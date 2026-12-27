@@ -75,9 +75,14 @@ interface HostBootstrapCredentials {
   desktopTools: boolean;
   instanceId: string | null;
   diagPipe: string | null;
+  rustTools: boolean;
 }
 
 interface ApiState {
+  rustTools?: boolean;
+  monitorPaused?: boolean;
+  offReadbackOnly?: boolean;
+  simulationLoad?: AppState['simulationLoad'];
   sessionId: string | null;
   sourceKind: 'none' | 'hardware' | 'simulation' | 'replay';
   controlSurface: string;
@@ -146,13 +151,18 @@ function mapSample(value: unknown, sequence: number): TelemetrySample {
 function mapState(value: unknown): AppState {
   const state = record(value) as unknown as ApiState;
   const fault = state.fault;
+  // A single confirmed emergency OFF is not a running acquisition. Do not
+  // re-enable controls or re-read configuration on this transient readback.
+  const hasTelemetry = state.hasTelemetry && !(state.rustTools && state.offReadbackOnly);
+  const waiting = state.rustTools && state.isConnected && state.sourceKind === 'hardware' && !hasTelemetry;
+  const detail = waiting ? (state.monitorPaused ? '已暂停采集，设备保持连接。' : '仪表数据暂不可用，保留会话，等待恢复。') : null;
   const sourceLabels = { none: '无数据源', hardware: '硬件', simulation: '仿真', replay: '回放' } as const;
   return {
     connection: {
       mode: state.isConnected ? 'connected' : 'disconnected',
       hostBridge: 'ready',
       deviceName: state.model,
-      detail: fault ?? (state.isConnected ? `${state.transport ?? '设备'} · ${sourceLabels[state.sourceKind]}` : state.sourceKind === 'none' ? '当前没有活动设备会话。' : sourceLabels[state.sourceKind]),
+      detail: fault ?? detail ?? (state.isConnected ? `${state.transport ?? '设备'} · ${sourceLabels[state.sourceKind]}` : state.sourceKind === 'none' ? '当前没有活动设备会话。' : sourceLabels[state.sourceKind]),
     },
     fault: fault ? { active: true, code: 'FAULT', message: fault, occurredAt: null } : { active: false, code: null, message: null, occurredAt: null },
     outputEnabled: state.outputOn,
@@ -161,6 +171,7 @@ function mapState(value: unknown): AppState {
     transport: state.transport ?? null,
     maskedSerial: state.maskedSerial ?? null,
     sampleRateHz: Number.isFinite(state.sampleRateHz) ? state.sampleRateHz : null,
+    ...(state.rustTools === true ? { rustTools: true, monitorPaused: state.monitorPaused === true, simulationLoad: state.simulationLoad } : {}),
     recording: state.isRecording,
     recordingFileName: state.isRecording ? state.recordingFileName ?? null : null,
     replayFileName: state.isReplaying ? state.replayFileName ?? null : null,
@@ -172,7 +183,7 @@ function mapState(value: unknown): AppState {
     isBusy: state.isBusy,
     isAutomationRunning: state.isAutomationRunning,
     canControl: state.canControl,
-    hasTelemetry: state.hasTelemetry,
+    hasTelemetry,
     isReplaying: state.isReplaying,
     automationStatus: state.automationStatus,
     automationProgress: state.automationProgress,
@@ -366,6 +377,10 @@ class HttpHostBridge implements HostBridge {
           throw new Error('本地预设保存结果未确认，请刷新核对。');
         return { ok: true, commandSent: false, message: '本地预设已保存。', confirmedPreset: action.preset };
       }
+      case 'clear-host-logs':
+      case 'simulation-stop':
+      case 'simulation-load':
+        throw new Error('此操作仅支持本机 Rust 宿主。');
       case 'simulation-limits':
       case 'clear-simulation-fault': {
         if (this.state?.sourceKind !== 'simulation' || this.state.isReplaying || !this.state.canControl || this.state.isAutomationRunning)
@@ -436,7 +451,17 @@ class HttpHostBridge implements HostBridge {
         // Never start after a failed or unconfirmed program write; run failures are not retried here.
         return this.mutate('/api/v1/automation/run', 'POST', { expectedSessionId, program: action.program });
       }
-      case 'stop-automation': return this.mutate('/api/v1/automation/stop', 'POST', { expectedSessionId: this.session() });
+      case 'stop-automation': {
+        const { expectedSessionId } = action;
+        const result = record(await this.request('/api/v1/automation/stop', 'POST', { expectedSessionId }, true));
+        const after = result.state ? mapState(result.state) : null;
+        if (result.outcome !== 'confirmed' || result.sessionId !== expectedSessionId || after?.sessionId !== expectedSessionId
+          || after.isAutomationRunning !== false || after.outputEnabled !== false || after.connection.mode !== 'connected'
+          || after.isReplaying !== false || !after.hasTelemetry)
+          throw new Error('自动化停止或输出关闭未确认，请核对设备面板。未自动重试。');
+        this.state = after;
+        return { ok: true, commandSent: true, message: '已停止自动化并确认输出关闭。' };
+      }
       case 'save-trigger-config': return this.mutate('/api/v1/trigger/config', 'PUT', action.config);
       case 'arm-trigger': return this.mutate(`/api/v1/trigger/${action.enabled ? 'arm' : 'disarm'}`, 'POST', { expectedSessionId: this.session() });
       case 'scan-devices': {
@@ -472,6 +497,7 @@ class HostController {
   private shuttingDown = false;
   private restartTimer: ReturnType<typeof setTimeout> | null = null;
   private autoRestartAttempts = 0;
+  private readonly toolReplies = new Map<string, (reply?: Record<string, unknown>) => void>();
   private restartInProgress: Promise<void> | null = null;
 
   constructor(bridge: HostBridge | null, private readonly bootstrapRequested: boolean) {
@@ -513,9 +539,11 @@ class HostController {
     this.statusDetail = '宿主进程正在启动，等待初始化信息。';
 
     let stdoutBuffer = '';
-    child.stdout?.on('data', (chunk: Buffer) => {
+    child.stdout?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk: string) => {
       if (this.child !== child) return;
-      stdoutBuffer += chunk.toString('utf8');
+      stdoutBuffer += chunk;
+      if (stdoutBuffer.length > 256 * 1024) { stdoutBuffer = ''; return; }
       const lines = stdoutBuffer.split(/\r?\n/);
       stdoutBuffer = lines.pop() ?? '';
       for (const line of lines) this.consumeBootstrapLine(line);
@@ -539,6 +567,7 @@ class HostController {
 
   private handleUnexpectedExit(child: ReturnType<typeof spawn>, detail: string): void {
     if (this.child !== child) return;
+    this.cancelTools();
     this.child = null;
     this.bootstrap = null;
     this.bridge = null;
@@ -580,7 +609,45 @@ class HostController {
     }
   }
 
+  private cancelTools(): void {
+    for (const finish of this.toolReplies.values()) finish();
+  }
+
+  // These tools are child-only, not extra HTTP routes. Never send renderer-provided paths,
+  // raw SDK commands or credentials down the inherited pipes.
+  private async rustTool(command: string, body: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const child = this.child;
+    const pipe = child?.stdin;
+    const bootstrap = this.bootstrap;
+    if (!bootstrap?.rustTools || !this.bridge || this.shuttingDown || !pipe?.writable || pipe.destroyed)
+      throw new Error('Rust 宿主工具未就绪。');
+    if (this.toolReplies.size >= 6) throw new Error('工具正忙，请稍后检查状态。');
+    const id = crypto.randomUUID().replaceAll('-', '');
+    return new Promise((resolve, reject) => {
+      const finish = (reply?: Record<string, unknown>) => {
+        if (!this.toolReplies.delete(id)) return;
+        globalThis.clearTimeout(timer);
+        if (child !== this.child || bootstrap !== this.bootstrap || this.shuttingDown || !reply) reject(new Error('宿主工具未确认，请刷新状态。'));
+        else if (reply.ok !== true || !reply.result || typeof reply.result !== 'object' || Array.isArray(reply.result))
+          reject(new Error(reply.code === 'stale_session' ? '会话已变化，请刷新状态。' : '当前会话不可执行此操作，请确认设备和采集状态。'));
+        else resolve(reply.result as Record<string, unknown>);
+      };
+      const timer = globalThis.setTimeout(() => finish(), 15000);
+      this.toolReplies.set(id, finish);
+      try { pipe.write('PSS_ELECTRON_TOOL ' + JSON.stringify({ id, command, body }) + '\n', error => { if (error) finish(); }); }
+      catch { finish(); }
+    });
+  }
+
   private consumeBootstrapLine(line: string): void {
+    const replyPrefix = 'PSS_ELECTRON_TOOL_REPLY ';
+    if (line.startsWith(replyPrefix) && this.bootstrap?.rustTools) {
+      try {
+        const reply = JSON.parse(line.slice(replyPrefix.length)) as Record<string, unknown>;
+        if (typeof reply.id === 'string') this.toolReplies.get(reply.id)?.(reply);
+      } catch { /* a malformed reply cannot confirm a tool request */ }
+      return;
+    }
     const prefix = 'PSS_ELECTRON_BOOTSTRAP ';
     if (!line.startsWith(prefix)) return;
     try {
@@ -594,7 +661,7 @@ class HostController {
       const instanceId = typeof record.instanceId === 'string' && /^[a-f0-9]{32}$/.test(record.instanceId) ? record.instanceId : null;
       const diagPipe = typeof record.diagPipeName === 'string' && /^PowerSupplyStudio\.Diag\.\d+$/.test(record.diagPipeName)
         ? record.diagPipeName : null;
-      this.bootstrap = { endpoint: endpoint.toString(), token: record.token, desktopTools: record.desktopTools === true, instanceId, diagPipe };
+      this.bootstrap = { endpoint: endpoint.toString(), token: record.token, desktopTools: record.desktopTools === true, instanceId, diagPipe, rustTools: record.rustTools === true };
       this.bridge = new HttpHostBridge(this.bootstrap);
       this.autoRestartAttempts = 0;
       this.processExited = false;
@@ -605,6 +672,7 @@ class HostController {
   }
 
   private async stopChild(child: ReturnType<typeof spawn>, timeoutMs = 15000): Promise<void> {
+    this.cancelTools();
     if (!child || child.exitCode !== null) return;
     await new Promise<void>((resolve) => {
       let settled = false;
@@ -785,10 +853,23 @@ class HostController {
     });
   }
 
-  async queryDiagnostics(command: string): Promise<unknown> {
+  async queryDiagnostics(command: string, expectedSessionId?: unknown): Promise<unknown> {
     if (!['snapshot', 'gatt', 'stop-measure', 'resume-measure'].includes(command))
       throw new Error('未知的诊断命令。');
     const child = this.child;
+    if (this.bootstrap?.rustTools) {
+      if (command === 'gatt') return { ok: false, message: '当前 SDK 不提供 GATT 服务。' };
+      if (command !== 'snapshot' && (typeof expectedSessionId !== 'string' || !/^[a-f0-9]{32}$/.test(expectedSessionId)))
+        throw new Error('请先刷新设备诊断状态。');
+      const snapshot = await this.rustTool(command, command === 'snapshot' ? {} : { expectedSessionId });
+      if (typeof snapshot.connected !== 'boolean' || !Array.isArray(snapshot.services) || !Array.isArray(snapshot.frames))
+        throw new Error('诊断响应无效，请刷新状态。');
+      if (command !== 'snapshot' && (snapshot.connected !== true || snapshot.sessionId === expectedSessionId
+        || typeof snapshot.sessionId !== 'string' || !/^[a-f0-9]{32}$/.test(snapshot.sessionId)
+        || snapshot.measuring !== (command === 'resume-measure')))
+        throw new Error('未确认采集状态变化，请刷新诊断。');
+      return { ok: true, snapshot };
+    }
     const pipeName = this.bootstrap?.diagPipe;
     if (!child || this.shuttingDown || !pipeName) throw new Error('诊断桥接未就绪，请确认宿主正在运行。');
     const result = await sendDiagnosticRequest(pipeName, { id: crypto.randomUUID().replaceAll('-', ''), command });
@@ -797,7 +878,7 @@ class HostController {
   }
 
   openDiagnostics(): { ok: true } | { ok: false; message: string } {
-    if (!this.child || !this.bootstrap?.diagPipe || this.shuttingDown)
+    if (!this.child || !(this.bootstrap?.diagPipe || this.bootstrap?.rustTools) || this.shuttingDown)
       return { ok: false, message: '本机宿主未就绪，无法打开设备诊断窗口。' };
     try {
       openDiagnosticsWindow();
@@ -810,6 +891,23 @@ class HostController {
   async action(action: HostAction): Promise<ActionResult> {
     const bridge = this.bridge;
     if (!bridge) return NO_HOST_ACTION_RESULT;
+    if (action.type === 'simulation-stop' || action.type === 'simulation-load' || action.type === 'clear-host-logs') {
+      const { type, ...body } = action;
+      if (type !== 'clear-host-logs') {
+        const state = await this.getState();
+        if (bridge !== this.bridge || state.sourceKind !== 'simulation' || state.isAutomationRunning
+          || state.sessionId !== action.expectedSessionId) throw new Error('当前仿真会话已切换或正在运行程序。');
+      }
+      const value = await this.rustTool(type, body);
+      const after = value.state as Partial<ApiState> | undefined;
+      if (value.outcome !== 'confirmed' || bridge !== this.bridge || !after
+        || (type !== 'clear-host-logs' && value.sessionId !== action.expectedSessionId)
+        || (type === 'simulation-stop' && (after.sourceKind !== 'none' || after.isConnected !== false))
+        || (type === 'simulation-load' && (after.sessionId !== action.expectedSessionId || after.sourceKind !== 'simulation'
+          || after.simulationLoad?.profile !== action.profile || after.simulationLoad?.ohms !== action.ohms)))
+        throw new Error('宿主未确认操作，请刷新状态。');
+      return { ok: true, commandSent: false, message: '宿主已确认操作。' };
+    }
     if (action.type === 'set-output' || action.type === 'set-setpoint' || action.type === 'apply-preset' || action.type === 'emergency-stop'
       || action.type === 'set-recording' || action.type === 'run-automation' || action.type === 'stop-automation'
       || action.type === 'arm-trigger' || action.type === 'connect-device' || action.type === 'disconnect-device'
@@ -855,6 +953,9 @@ function validateHostAction(input: unknown): HostAction {
     'scan-devices': ['type'],
     'connect-device': ['type', 'address'],
     'disconnect-device': ['type'],
+    'clear-host-logs': ['type'],
+    'simulation-load': ['type', 'expectedSessionId', 'profile', 'ohms'],
+    'simulation-stop': ['type', 'expectedSessionId'],
     'start-simulation': ['type'],
     'start-replay': ['type', 'fileName'],
     'stop-replay': ['type'],
@@ -866,6 +967,8 @@ function validateHostAction(input: unknown): HostAction {
   if (keys.includes('expectedSessionId') && (typeof value.expectedSessionId !== 'string' || !/^[a-f0-9]{32}$/i.test(value.expectedSessionId)))
     throw new Error('设备会话无效。');
   if (type === 'save-trigger-capture') checkCaptureId(value.captureId);
+  if (type === 'simulation-load' && (![0, 1, 2].some(p => p === value.profile) || typeof value.ohms !== 'number'
+    || !Number.isFinite(value.ohms) || value.ohms < 0.2 || value.ohms > 100000)) throw new Error('仿真负载超出范围。');
   if (type === 'simulation-limits' && ![value.ovp, value.ocp, value.opp].every(x => typeof x === 'number' && Number.isFinite(x) && x > 0))
     throw new Error('仿真限值必须是正数。');
   if (type === 'save-local-preset') {
@@ -1000,13 +1103,13 @@ function registerIpcHandlers(): void {
   on(IPC_CHANNELS.getTriggerSamples, (id: string, cursor: number, limit: number) => hostController.getTriggerSamples(id, cursor, limit));
   on(IPC_CHANNELS.openDesktopTool, (tool: unknown) => hostController.openDesktopTool(tool));
   on(IPC_CHANNELS.openDiagnostics, () => hostController.openDiagnostics());
-  ipcMain.handle(IPC_CHANNELS.diagCommand, (event, command: unknown) => {
+  ipcMain.handle(IPC_CHANNELS.diagCommand, (event, command: unknown, expectedSessionId?: unknown) => {
     if (event.senderFrame !== event.sender.mainFrame || !diagnosticsWindow
       || event.sender !== diagnosticsWindow.webContents || !isTrustedDiagnosticsUrl(event.senderFrame.url)) {
       throw new Error('已拒绝非诊断窗口的访问。');
     }
     if (typeof command !== 'string' || !DIAG_COMMANDS.has(command)) throw new Error('未知的诊断命令。');
-    return hostController.queryDiagnostics(command);
+    return hostController.queryDiagnostics(command, expectedSessionId);
   });
   on(IPC_CHANNELS.getTriggerCaptures, () => hostController.getTriggerCaptures());
   on(IPC_CHANNELS.copyAgentPrompt, () => hostController.copyAgentPrompt());

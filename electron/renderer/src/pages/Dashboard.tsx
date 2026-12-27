@@ -123,12 +123,19 @@ function SectionTitle({
   );
 }
 
-export function Dashboard({ context, telemetry, samples }: DashboardProps) {
+export function Dashboard({ context, telemetry: latest, samples }: DashboardProps) {
   const { snapshot, loading, error, isPreview, previewState, canControl, canManualControl, busyAction, runAction, setPreviewOutput, setPreviewRecording, setPreviewSetpoint, notify } = context;
   const state = snapshot.state;
   const connected = state?.connection.mode === 'connected';
-  const outputEnabled = isPreview ? previewState.outputEnabled : state?.outputEnabled ?? null;
+  const waitingForMeter = !isPreview && connected && state?.rustTools === true
+    && state.sourceKind === 'hardware' && !state.isReplaying && state.hasTelemetry === false;
+  const telemetry = waitingForMeter ? null : latest;
+  const outputEnabled = isPreview ? previewState.outputEnabled : waitingForMeter ? null : state?.outputEnabled ?? null;
   const recording = isPreview ? previewState.recording : state?.recording ?? null;
+  // Stopping an existing host recording does not require device edit access.
+  const canToggleRecording = waitingForMeter
+    ? recording === true && context.hostAvailable && !!state.sessionId && state.sessionId !== 'none'
+    : canControl;
   const setpoint = isPreview ? previewState.setpoint : state?.setpoint ?? null;
   const [voltageDraft, setVoltageDraft] = useState('');
   const [currentDraft, setCurrentDraft] = useState('');
@@ -261,7 +268,7 @@ export function Dashboard({ context, telemetry, samples }: DashboardProps) {
         : state?.connection.hostBridge === 'ready'
           ? '宿主已就绪 · 未连接设备'
           : state?.connection.hostBridge === 'bootstrap-requested' ? '宿主启动中' : '宿主离线';
-  const faultKnown = isPreview || connected;
+  const faultKnown = isPreview || (connected && !waitingForMeter);
   const faultLabel = faultActive ? `故障 · ${state?.fault?.code ?? '已触发'}`
     : isPreview ? '仿真 · 无故障' : faultKnown ? '无故障' : '故障状态未知';
 
@@ -271,12 +278,12 @@ export function Dashboard({ context, telemetry, samples }: DashboardProps) {
         <div>
           <div className="eyebrow page-kicker"><span className="kicker-line" /> 工作站 / 01 · 控制</div>
           <h1>输出控制中心</h1>
-          <p>在同一视图中查看供电、保护和实时测量。</p>
+          <p>{waitingForMeter ? state.monitorPaused ? '设备保持连接，采集已暂停。可在设备诊断中恢复采集。' : '设备保持连接，等待仪表数据恢复。' : '在同一视图中查看供电、保护和实时测量。'}</p>
         </div>
         <div className="dashboard-session">
           <span className="session-label">会话</span>
           <strong>{telemetry?.sampledAt ? new Date(telemetry.sampledAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '--:--:--'}</strong>
-          <span>{isPreview ? '仿真时钟' : connected ? '最近宿主采样' : '尚未收到采样'}</span>
+          <span>{isPreview ? '仿真时钟' : waitingForMeter ? '等待仪表' : connected ? '最近宿主采样' : '尚未收到采样'}</span>
         </div>
       </div>
 
@@ -315,7 +322,7 @@ export function Dashboard({ context, telemetry, samples }: DashboardProps) {
         </div>
       )}
 
-      <section className="measurement-grid" aria-label="实时测量">
+      <section className="measurement-grid" aria-label={waitingForMeter ? '等待仪表数据' : '实时测量'}>
         <MeasurementCard label="输出电压" value={telemetry?.voltageV} unit="V" icon={Zap} accent="violet" loading={loading && !isPreview} />
         <MeasurementCard label="输出电流" value={telemetry?.currentA} unit="A" icon={ArrowDownRight} accent="rose" loading={loading && !isPreview} />
         <MeasurementCard label="输出功率" value={telemetry?.powerW} unit="W" icon={ArrowUpRight} accent="amber" loading={loading && !isPreview} />
@@ -329,13 +336,13 @@ export function Dashboard({ context, telemetry, samples }: DashboardProps) {
         <article className="panel glass-panel gauge-panel">
           <div className="panel-heading">
             <SectionTitle icon={Gauge} label="输出范围" meta="电压 · 电流 · 功率" />
-            <span className={`small-state ${isPreview ? 'small-state-amber' : connected ? 'small-state-green' : ''}`}><i />{isPreview ? '仿真' : connected ? '实时' : '空闲'}</span>
+            <span className={`small-state ${isPreview || waitingForMeter ? 'small-state-amber' : connected ? 'small-state-green' : ''}`}><i />{isPreview ? '仿真' : waitingForMeter ? '等待仪表' : connected ? '实时' : '空闲'}</span>
           </div>
           <InstrumentGauge key={gaugeKey} telemetry={telemetry}
             voltageDraft={displayVoltage} currentDraft={displayCurrent}
             disabled={locked}
             onDraftChange={updateDraft} onDragChange={onDragChange} onCommit={commitGrip} voltageStep={voltageStepV} />
-          <p className="gauge-draft-hint">拖动后松手即应用 · 按住 Shift 吸附整数</p>
+          <p className="gauge-draft-hint">{waitingForMeter ? '仪表数据暂不可用，请核对设备面板' : '拖动后松手即应用 · 按住 Shift 吸附整数'}</p>
           <div className="gauge-legend">
             <span><i className="legend-violet" />电压</span>
             <span><i className="legend-rose" />电流</span>
@@ -345,7 +352,7 @@ export function Dashboard({ context, telemetry, samples }: DashboardProps) {
 
         <article className="panel glass-panel trend-panel">
           <div className="panel-heading trend-heading">
-            <SectionTitle icon={Activity} label="实时趋势" meta="分轨多通道 · 60 秒窗口" />
+            <SectionTitle icon={Activity} label={waitingForMeter ? '波形趋势' : '实时趋势'} meta="分轨多通道 · 60 秒窗口" />
             <div className="trend-heading-right">
               <span className={`recording-indicator ${recording ? 'recording-on' : ''}`}><i />{recording ? '录制中' : '待机'}</span>
               <span className="trend-range">{trendWindow.windowSeconds >= 59.5 ? '60 s' : `${Math.max(1, Math.round(trendWindow.windowSeconds))} s`}</span>
@@ -366,10 +373,10 @@ export function Dashboard({ context, telemetry, samples }: DashboardProps) {
             <span>−{formatTrendSpan(trendWindow.windowSeconds)}</span>
             <span>−{formatTrendSpan(trendWindow.windowSeconds * 0.66)}</span>
             <span>−{formatTrendSpan(trendWindow.windowSeconds * 0.33)}</span>
-            <span>现在</span>
+            <span>{waitingForMeter ? '末次采样' : '现在'}</span>
           </div>
           <div className="trend-footer">
-            <span>{isPreview ? '本地合成数据' : connected ? '宿主实时数据' : '无数据源'}</span>
+            <span>{isPreview ? '本地合成数据' : waitingForMeter ? '等待仪表' : connected ? '宿主实时数据' : '无数据源'}</span>
             <span>{trendWindow.count ? `${formatTrendSpan(trendWindow.windowSeconds)}内 ${trendWindow.count} 点${trendWindow.rate > 0 ? ` · ${trendWindow.rate.toFixed(0)} Hz` : ''}` : '0 个采样点'}</span>
           </div>
         </article>
@@ -395,7 +402,7 @@ export function Dashboard({ context, telemetry, samples }: DashboardProps) {
               <strong>{formatValue(setpoint?.voltageV, 3)} <small>V</small></strong>
               <span className="control-subvalue">电流上限&nbsp; {setpoint ? `${setpoint.currentLimitA.toFixed(3)} A` : '--'}</span>
             </div>
-            <button
+            {waitingForMeter ? <span className="output-state output-unknown" role="status">输出状态未知</span> : <button
               className={`switch-control ${outputEnabled === true ? 'switch-on' : ''}`}
               type="button"
               role="switch"
@@ -407,7 +414,7 @@ export function Dashboard({ context, telemetry, samples }: DashboardProps) {
                 () => window.pss.setOutput(!outputEnabled),
                 () => setPreviewOutput(!outputEnabled),
               )}
-            ><span /></button>
+            ><span /></button>}
           </div>
           <div className="output-control-footer">
             <span className="control-availability"><i />{controlLocked ? '控制已锁定' : isPreview ? '仅本地仿真' : '宿主已就绪'}</span>
@@ -433,9 +440,9 @@ export function Dashboard({ context, telemetry, samples }: DashboardProps) {
           </div>
           <div className="recording-body">
             <div className="recording-symbol"><Disc3 size={24} strokeWidth={1.5} /></div>
-            <div><strong>{recording === true ? '正在录制' : recording === false ? '准备录制' : '会话不可用'}</strong><span>{isPreview ? '生成的采样数据仅保留在此窗口' : connected ? '由宿主管理的采集会话' : '连接宿主后即可开始采集'}</span></div>
+            <div><strong>{recording === true ? '正在录制' : waitingForMeter ? '等待仪表' : recording === false ? '准备录制' : '会话不可用'}</strong><span>{isPreview ? '生成的采样数据仅保留在此窗口' : connected ? '由宿主管理的采集会话' : '连接宿主后即可开始采集'}</span></div>
           </div>
-          <button className={`button ${recording ? 'button-record-stop' : 'button-secondary'} recording-action`} disabled={!canControl || busyAction !== null} onClick={() => runAction(recording ? '停止录制' : '开始录制', () => window.pss.setRecording(!recording), () => setPreviewRecording(!recording))}>
+          <button className={`button ${recording ? 'button-record-stop' : 'button-secondary'} recording-action`} disabled={!canToggleRecording || busyAction !== null} onClick={() => runAction(recording ? '停止录制' : '开始录制', () => window.pss.setRecording(!recording), () => setPreviewRecording(!recording))}>
             <CirclePlay size={15} />{recording ? '停止录制' : '开始录制'}
           </button>
         </article>

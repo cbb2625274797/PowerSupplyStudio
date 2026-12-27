@@ -20,6 +20,8 @@ export function DiagnosticsApp() {
   const [snapshot, setSnapshot] = useState<DiagnosticSnapshot | null>(null);
   const [paused, setPaused] = useState(false);
   const pausedRef = useRef(false);
+  const sessionRef = useRef<string | undefined>(undefined);
+  const inFlight = useRef(false);
   const [pending, setPending] = useState(false);
   const [notice, setNotice] = useState('');
   const [isError, setIsError] = useState(false);
@@ -34,15 +36,18 @@ export function DiagnosticsApp() {
       if (!silent) { setNotice('诊断桥接不可用，请从主界面重新打开窗口。'); setIsError(true); }
       return;
     }
-    if (pending && !silent) return;
+    if (inFlight.current) return;
+    inFlight.current = true;
     if (!silent) { setPending(true); setNotice(''); }
     try {
-      const reply = await bridge.command(command);
+      const reply = await bridge.command(command, command === 'snapshot' ? undefined : sessionRef.current);
       if (reply.ok) {
-        if (!pausedRef.current) setSnapshot(reply.snapshot);
-        else if (command === 'snapshot') setSnapshot(reply.snapshot);
+        if (!pausedRef.current || !silent) {
+          sessionRef.current = reply.snapshot.sessionId;
+          setSnapshot(reply.snapshot);
+        }
         if (!silent && command !== 'snapshot') {
-          setNotice(command === 'stop-measure' ? '已停止采集，蓝牙保持连接。'
+          setNotice(command === 'stop-measure' ? '已停止采集，设备保持连接。'
             : command === 'resume-measure' ? '已恢复采集监控。'
             : '已读取 GATT 列表。');
           setIsError(false);
@@ -57,9 +62,10 @@ export function DiagnosticsApp() {
         setIsError(true);
       }
     } finally {
+      inFlight.current = false;
       if (!silent) setPending(false);
     }
-  }, [bridge, pending]);
+  }, [bridge]);
 
   useEffect(() => {
     void runCommand('snapshot', true);
@@ -77,25 +83,30 @@ export function DiagnosticsApp() {
   const connected = snapshot?.connected ?? false;
   const measuring = snapshot?.measuring ?? false;
 
-  const sessionHint = !connected ? '当前未连接蓝牙设备。请先在主界面“设备”页连接 DP200。'
-    : snapshot?.isSimulated ? '当前为仿真会话，蓝牙诊断仅适用于真实 DP200。'
+  const sdkOnly = snapshot?.supportsGatt === false && snapshot.supportsRawFrames === false;
+  const stats = snapshot?.sdk;
+  const meter = stats?.sample;
+  const sessionHint = snapshot?.isSimulated ? '当前为仿真会话，设备诊断仅适用于真实 DP200。'
+    : !connected ? '当前未连接设备。请先在主界面“设备”页连接 DP200。'
+    : sdkOnly && measuring && !meter ? '仪表数据暂不可用，正在原会话内等待恢复。输出状态未知，请核对设备面板。'
     : snapshot?.isRecording ? '录制进行中：为保护数据完整性，暂停手动切换采集。'
     : snapshot?.isAutomationRunning ? '自动化运行中：暂停手动切换采集，避免中断程序。'
-    : !measuring ? '采集已停止，蓝牙保持连接。停止期间不会刷新实时电压电流，也不会关闭电源输出。'
+    : !measuring ? '采集已停止，设备保持连接。停止期间不会刷新实时电压电流，也不会关闭电源输出。'
+    : sdkOnly ? '正在采集遥测。可查看 SDK 返回的通道、丢样和保护状态。'
     : '正在采集遥测。可以停止采集以便观察链路，或展开查看 GATT 服务列表。';
 
   return <div className="diag-shell">
     <header className="diag-header">
       <div className="diag-title-block">
         <h1>设备诊断</h1>
-        <p>独立窗口 · 仅查看设备身份、GATT 结构、原始收发帧与采集状态；不提供底层写入或手动发帧。</p>
+        <p>{sdkOnly ? '官方 SDK · 设备身份与采集状态。此通道不提供 GATT 枚举或原始收发帧。' : '独立窗口 · 查看设备身份、GATT 结构、原始收发帧与采集状态。'}</p>
       </div>
       <div className="diag-badges">
         <span className="diag-badge" data-tone={connected ? 'good' : 'dim'}>
-          <Cable size={12} />蓝牙：{connected ? '已连接' : '未连接'}
+          <Cable size={12} />设备：{connected ? '已连接' : '未连接'}
         </span>
-        <span className="diag-badge" data-tone={measuring ? 'good' : 'warn'}>
-          <Activity size={12} />采集：{measuring ? '进行中' : connected ? '已停止' : '—'}
+        <span className="diag-badge" data-tone={measuring && (!sdkOnly || !!meter) ? 'good' : 'warn'}>
+          <Activity size={12} />采集：{measuring ? sdkOnly && !meter ? '等待数据' : '进行中' : connected ? '已停止' : '—'}
         </span>
         <span className="diag-badge" data-tone={snapshot?.hasTelemetry ? 'good' : 'dim'}>
           遥测：{snapshot?.hasTelemetry ? '有效' : '无'}
@@ -113,9 +124,9 @@ export function DiagnosticsApp() {
       <button className="button button-primary" disabled={pending || !connected || measuring || !snapshot?.canManage} onClick={() => void runCommand('resume-measure')}>
         <Play size={14} />恢复采集
       </button>
-      <button className="button button-secondary" disabled={pending || !bridge} onClick={() => void runCommand('gatt')}>
+      {!sdkOnly && <button className="button button-secondary" disabled={pending || !bridge} onClick={() => void runCommand('gatt')}>
         <RefreshCw size={14} />读取 GATT 列表（只读）
-      </button>
+      </button>}
       <button className="button button-secondary" onClick={() => setPaused(value => !value)}>
         {paused ? <Play size={14} /> : <Pause size={14} />}{paused ? '继续刷新' : '暂停刷新'}
       </button>
@@ -143,11 +154,34 @@ export function DiagnosticsApp() {
           <div><dt>自动化运行</dt><dd>{snapshot?.isAutomationRunning ? '是' : '否'}</dd></div>
           <div><dt>允许切换采集</dt><dd>{snapshot?.canManage ? '是' : '否（有占用或未连接）'}</dd></div>
         </dl>
-        <p className="diag-session-note">停止采集只停止蓝牙数据轮询并撤销触发监听，不会关闭电源输出，也不会修改电压电流设定。手动 GATT 写入和原始十六进制发送已在正式版中移除。</p>
+        <p className="diag-session-note">停止采集只停止设备数据轮询并撤销触发监听，不会关闭电源输出，也不会修改电压电流设定。手动 GATT 写入和原始十六进制发送已在正式版中移除。</p>
       </section>
     </div>
 
-    <div className="diag-main-grid">
+    {sdkOnly ? <div className="diag-main-grid">
+      <section className="panel diag-col">
+        <div className="diag-card-title"><h2>采集质量</h2><small>官方 SDK</small></div>
+        <dl className="diag-kv">
+          <div><dt>实测波形速率</dt><dd>{measuring && !snapshot?.isReplaying ? snapshot?.sampleRateHz + ' Hz' : '—'}</dd></div>
+          <div><dt>累计丢样</dt><dd>{stats?.droppedSamples ?? '—'}</dd></div>
+          <div><dt>通道状态码</dt><dd>{meter ? stats?.channelState : '—'}</dd></div>
+          <div><dt>保护码</dt><dd>{meter ? stats?.protection : '—'}</dd></div>
+          <div><dt>上次仪表 / 波形</dt><dd>{stats?.meterAgeMs == null ? '—' : stats.meterAgeMs + ' ms'} / {stats?.waveAgeMs == null ? '—' : stats.waveAgeMs + ' ms'}</dd></div>
+          <div><dt>最近 SDK 错误码</dt><dd>{stats?.lastSdkCode ?? '—'}</dd></div>
+          <div><dt>只读回查 / 采集重启</dt><dd>{stats?.probeCount ?? '—'} / {stats?.monitorRestarts ?? '—'}</dd></div>
+          <div><dt>跳过异常样本</dt><dd>{stats?.rejectedSamples ?? '—'}</dd></div>
+        </dl>
+      </section>
+      <section className="panel diag-col">
+        <div className="diag-card-title"><h2>最近设备读数</h2><small>{meter ? meter.outputOn ? '输出开启' : '输出关闭' : '无有效遥测'}</small></div>
+        <dl className="diag-kv">
+          <div><dt>电压</dt><dd>{meter ? meter.voltage.toFixed(3) + ' V' : '—'}</dd></div>
+          <div><dt>电流</dt><dd>{meter ? meter.current.toFixed(3) + ' A' : '—'}</dd></div>
+          <div><dt>功率</dt><dd>{meter ? meter.power.toFixed(3) + ' W' : '—'}</dd></div>
+          <div><dt>温度</dt><dd>{meter ? meter.temperature.toFixed(1) + ' °C' : '—'}</dd></div>
+        </dl>
+      </section>
+    </div> : <div className="diag-main-grid">
       <section className="panel diag-col">
         <div className="diag-card-title">
           <h2>GATT 服务与特征值</h2>
@@ -197,10 +231,10 @@ export function DiagnosticsApp() {
           </table> : <div className="diag-empty">{connected && measuring ? '正在等待收发帧…' : '当前没有新的收发帧。开启采集后会实时显示蓝牙收发内容。'}</div>}
         </div>
       </section>
-    </div>
+    </div>}
 
     <footer className="diag-safety-bar">
-      <span>{paused ? '自动刷新已暂停（仍可手动刷新）' : '每 1 秒自动刷新状态与帧记录'}</span>
+      <span>{paused ? '自动刷新已暂停（仍可手动刷新）' : '每 1 秒刷新诊断状态'}</span>
       <span>本窗口通过本机私有管道通信，不开放网络端口；关闭窗口不影响电源运行。</span>
     </footer>
   </div>;

@@ -75,6 +75,9 @@ export interface AppState {
   maskedSerial?: string | null;
   sampleRateHz?: number | null;
   desktopTools?: boolean;
+  rustTools?: boolean;
+  monitorPaused?: boolean;
+  simulationLoad?: { profile: number; ohms: number };
 }
 
 export interface Preset {
@@ -251,6 +254,14 @@ export interface DiagnosticFrame {
 }
 
 export interface DiagnosticSnapshot {
+  sessionId?: string;
+  supportsGatt?: boolean;
+  supportsRawFrames?: boolean;
+  sampleRateHz?: number;
+  sdk?: { droppedSamples: number; channelState: number; protection: number;
+    meterAgeMs?: number; waveAgeMs?: number | null; lastSdkCode?: number | null;
+    rejectedSamples?: number; probeCount?: number; monitorRestarts?: number;
+    sample: { voltage: number; current: number; power: number; temperature: number; outputOn: boolean } | null } | null;
   timestamp: number;
   connected: boolean;
   measuring: boolean;
@@ -269,7 +280,7 @@ export interface DiagnosticSnapshot {
 export type DiagnosticCommand = 'snapshot' | 'gatt' | 'stop-measure' | 'resume-measure';
 
 export interface DiagnosticApi {
-  command(command: DiagnosticCommand): Promise<{ ok: true; snapshot: DiagnosticSnapshot } | { ok: false; message: string }>;
+  command(command: DiagnosticCommand, expectedSessionId?: string): Promise<{ ok: true; snapshot: DiagnosticSnapshot } | { ok: false; message: string }>;
 }
 
 declare global {
@@ -281,6 +292,9 @@ declare global {
 export type DesktopTool = 'simulation' | 'log';
 export type ProgramKind = keyof AutomationPrograms;
 export type HostAction =
+  | { type: 'simulation-load'; expectedSessionId: string; profile: number; ohms: number }
+  | { type: 'simulation-stop'; expectedSessionId: string }
+  | { type: 'clear-host-logs' }
   | { type: 'save-local-preset'; preset: Preset }
   | { type: 'save-trigger-capture'; captureId: string }
   | { type: 'simulation-limits'; expectedSessionId: string; ovp: number; ocp: number; opp: number }
@@ -439,6 +453,9 @@ export interface PssApi extends Dp200Api {
   scanDevices(): Promise<ActionResult>;
   connectDevice(address: string): Promise<ActionResult>;
   disconnectDevice(): Promise<ActionResult>;
+  setSimulationLoad(expectedSessionId: string, profile: number, ohms: number): Promise<ActionResult>;
+  stopSimulation(expectedSessionId: string): Promise<ActionResult>;
+  clearHostLogs(): Promise<ActionResult>;
   startSimulation(): Promise<ActionResult>;
   startReplay(fileName: string): Promise<ActionResult>;
   stopReplay(): Promise<ActionResult>;

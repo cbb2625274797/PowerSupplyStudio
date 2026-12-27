@@ -98,6 +98,7 @@ function mount({ session = SESSION, state = {}, latest = { workSeconds: 3661 }, 
       }
     },
   };
+  react.useLayoutEffect = react.useEffect;
   const jsx = (type, props) => ({ type, props });
   const imports = {
     react, 'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'fragment' }, 'lucide-react': {},
@@ -369,4 +370,46 @@ test('session boundaries and offline states never call the device', async () => 
   assert.equal(preview.calls.length, 0);
   assert.ok(preview.hasText('连接并采集 DP200 后可读取设备信息、蓝牙名称和累计统计清零。'));
   assert.equal(preview.hasButton('清除统计'), false);
+});
+
+const gap = { rustTools: true, hasTelemetry: false, controlSurface: 'none' };
+const recovered = { hasTelemetry: true, controlSurface: 'dp200-dedicated-edit' };
+
+test('Rust meter gaps preserve the name draft and disable maintenance without rereading', async () => {
+  const ui = mount({ state: { rustTools: true } });
+  await ui.settle();
+  ui.edit('Unsaved');
+  const stale = ['清除统计', '保存蓝牙名称'].map(label => ui.button(label).onClick);
+  for (let cycle = 0; cycle < 3; cycle++) {
+    ui.setState(gap);
+    await ui.settle();
+    assert.ok(ui.hasText('等待仪表数据，暂不可操作'));
+    assert.equal(ui.hasText('USB HID · 已读取'), false);
+    assert.equal(ui.hasText('1h 01m 01s'), false);
+    assert.ok(ui.input().disabled);
+    for (const click of stale) click();
+    for (const label of ['刷新信息', '清除统计', '重新读取名称', '保存蓝牙名称']) {
+      assert.ok(ui.button(label).disabled);
+      ui.button(label).onClick();
+    }
+    ui.setState(recovered);
+    await ui.settle();
+    assert.equal(ui.input().value, 'Unsaved');
+    assert.ok(!ui.button('保存蓝牙名称').disabled);
+    assert.deepEqual(ui.calls, [['details', SESSION], ['name', SESSION]]);
+  }
+});
+
+test('Rust gap during details read does not start a name transaction on loss or recovery', async () => {
+  const ui = mount({ state: { rustTools: true } });
+  let release;
+  ui.pss.details = new Promise(resolve => { release = resolve; });
+  await ui.settle();
+  ui.setState(gap);
+  release({ sessionId: SESSION, details: DETAILS });
+  await ui.settle();
+  ui.setState(recovered);
+  await ui.settle();
+  assert.deepEqual(ui.calls, [['details', SESSION]]);
+  assert.ok(ui.button('保存蓝牙名称').disabled);
 });

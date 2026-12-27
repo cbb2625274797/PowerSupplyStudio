@@ -6,8 +6,7 @@ const root = resolve(__dirname, '../..');
 const source = join(root, '.agents/skills/dp200-studio');
 const script = join(source, 'scripts/dp200.py');
 const staging = join(root, 'bin/Release/dp200-staging');
-const stagedScript = join(staging, 'dp200.py');
-const stagedExe = join(staging, 'dist/dp200.exe');
+
 
 function pythonEnv() {
   const env = { ...process.env };
@@ -18,7 +17,9 @@ function pythonEnv() {
 }
 
 // Both publish and afterPack must contain this exact tree, without links or caches.
-function checkSkillFiles(skills) {
+function checkSkillFiles(skills, input = staging) {
+  const stagedScript = join(input, 'dp200.py');
+  const stagedExe = join(input, 'dist/dp200.exe');
   const folder = join(skills, 'dp200-studio');
   for (const [dir, directories, files] of [
     [skills, ['dp200-studio'], []],
@@ -45,13 +46,9 @@ function checkSkillFiles(skills) {
   return folder;
 }
 
-function buildSkill() {
-  const skills = join(root, 'bin/Release/publish-net10/skills');
-  const folder = join(skills, 'dp200-studio');
-  const scripts = join(folder, 'scripts');
-  const bin = join(folder, 'bin');
-  // Only this private workspace is disposable. Keep the exact build input for afterPack.
-  rmSync(staging, { recursive: true, force: true });
+// A Rust build uses its own fresh staging directory. It never removes the .NET fallback CLI.
+function buildClient(staging) {
+  const stagedScript = join(staging, 'dp200.py');
   mkdirSync(staging, { recursive: true });
   const options = { cwd: staging, env: { ...pythonEnv(), PYINSTALLER_CONFIG_DIR: join(staging, 'cache') }, stdio: 'inherit' };
   execFileSync('python', ['-I', '-c', [
@@ -62,6 +59,17 @@ function buildSkill() {
   copyFileSync(script, stagedScript);
   execFileSync('python', ['-I', '-m', 'PyInstaller', '--onefile', '--clean', '--noconfirm', '--noupx', stagedScript], options);
 
+}
+
+function buildSkill() {
+  const skills = join(root, 'bin/Release/publish-net10/skills');
+  const folder = join(skills, 'dp200-studio');
+  const scripts = join(folder, 'scripts');
+  const bin = join(folder, 'bin');
+  // Only this private workspace is disposable. Keep the exact build input for afterPack.
+  rmSync(staging, { recursive: true, force: true });
+  buildClient(staging);
+  const stagedExe = join(staging, 'dist/dp200.exe');
   // Never recursively clean publish or follow a redirected legacy scripts directory.
   for (const dir of [skills, folder, scripts, bin]) {
     const stat = lstatSync(dir, { throwIfNoEntry: false });
@@ -81,4 +89,4 @@ function buildSkill() {
 }
 
 if (require.main === module) buildSkill();
-module.exports = { root, script, pythonEnv, checkSkillFiles };
+module.exports = { root, source, script, pythonEnv, buildClient, checkSkillFiles };

@@ -43,6 +43,7 @@ function mount() {
     '../components/TelemetryCanvas': { InstrumentGauge: 'gauge', TrendCanvas: 'trend' },
   };
   const pss = {
+    async setRecording(enabled) { calls.push(['recording', enabled]); return { ok: true }; },
     async setSetpoint(...args) { calls.push(['setpoint', ...structuredClone(args)]); return { ok: true }; },
     async saveLocalPreset(preset) { calls.push(['save', structuredClone(preset)]); return { ok: true, confirmedPreset: preset }; },
   };
@@ -105,6 +106,7 @@ function mount() {
   const edit = (name, value) => { field(name).onChange({ target: { value, checked: value } }); render(); };
   return { context, state, settings, props, pss, calls, actions, render, field, button, click, edit,
     get text() { return text(nodes[0]); }, get gauge() { return find(n => n.type === 'gauge'); },
+    get outputSwitch() { return nodes.find(n => n.props.role === 'switch')?.props; },
     get apply() { return nodes.filter(n => n.props.className === 'local-apply').map(n => n.props); },
     async finish() { await pending; render(); },
   };
@@ -381,4 +383,67 @@ test('simulation protection limits render editable OVP/OCP/OPP and submit via se
   h.render();
   assert.deepEqual(simCalls, [{ sessionId: h.state.sessionId, ovp: 22.5, ocp: 10.5, opp: 205 }]);
   assert.equal(h.field('OVP').value, '22.500');
+});
+
+function loseRustMeter(h, recording = false) {
+  Object.assign(h.state, { rustTools: true, hasTelemetry: false, controlSurface: 'none',
+    outputEnabled: null, setpoint: null, recording });
+  Object.assign(h.context, { canControl: false, canManualControl: false });
+  h.render();
+}
+
+test('Rust meter loss replaces the switch and live indicators without discarding a typed draft', () => {
+  const h = mount();
+  h.state.rustTools = true;
+  h.edit('电压设定值', '7.25');
+  assert.equal(h.outputSwitch['aria-checked'], true);
+  loseRustMeter(h);
+  assert.equal(h.outputSwitch, undefined);
+  assert.match(h.text, /输出状态未知/);
+  assert.match(h.text, /故障状态未知/);
+  assert.match(h.text, /等待仪表/);
+  assert.doesNotMatch(h.text, /无故障|实时|拖动后松手|准备录制/);
+  assert.equal(h.gauge.telemetry, null, 'a stale latest sample cannot drive the gauge');
+  assert.ok(h.gauge.disabled && h.button('待机').disabled && h.button('应用').disabled);
+  assert.ok(h.button('开始录制').disabled);
+  h.state.fault = { active: true, code: 'FAULT' };
+  h.render();
+  assert.match(h.text, /故障 · FAULT/);
+  assert.doesNotMatch(h.text, /故障状态未知/);
+  Object.assign(h.state, { fault: null, hasTelemetry: true, controlSurface: 'dp200-dedicated-edit',
+    outputEnabled: false, setpoint: { voltageV: 5, currentLimitA: 1 } });
+  Object.assign(h.context, { canControl: true, canManualControl: true });
+  h.render();
+  assert.equal(h.outputSwitch['aria-checked'], false);
+  assert.equal(h.field('电压设定值').value, '7.25');
+  assert.match(h.text, /无故障/);
+  assert.doesNotMatch(h.text, /等待仪表|输出状态未知/);
+  assert.deepEqual(h.calls, []);
+});
+
+test('Rust meter loss allows stopping an existing recording only on an available, idle UI', async () => {
+  const h = mount();
+  loseRustMeter(h, true);
+  h.context.busyAction = 'busy'; h.render();
+  assert.ok(h.button('停止录制').disabled);
+  h.context.busyAction = null; h.context.hostAvailable = false; h.render();
+  assert.ok(h.button('停止录制').disabled);
+  h.context.hostAvailable = true; h.render();
+  h.click(h.button('停止录制'));
+  await h.finish();
+  assert.deepEqual(h.calls, [['recording', false]]);
+  assert.deepEqual(h.actions, ['停止录制']);
+});
+
+test('recording exception does not extend to invalid sessions, disconnection, .NET, replay or simulation', () => {
+  for (const patch of [{ sessionId: 'none' }, { sessionId: null }, { rustTools: false },
+    { connection: { mode: 'disconnected' } }, { isReplaying: true }, { sourceKind: 'simulation' }]) {
+    const h = mount();
+    loseRustMeter(h, true);
+    Object.assign(h.state, patch);
+    h.render();
+    assert.ok(h.button('停止录制').disabled);
+    if (!('sessionId' in patch)) assert.ok(h.outputSwitch.disabled);
+    assert.deepEqual(h.calls, []);
+  }
 });

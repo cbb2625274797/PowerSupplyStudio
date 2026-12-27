@@ -125,6 +125,28 @@ function fixture(t, ...replies) {
   };
 }
 
+test('Rust stale BLE telemetry and manual pause keep the handle, but not output or edit controls', async t => {
+  const stale = { ...state, rustTools: true, transport: 'BLE', hasTelemetry: false, controlSurface: 'none',
+    outputOn: null, voltageSetpoint: null, currentSetpoint: null };
+  const f = fixture(t, stale, { ...stale, monitorPaused: true }, { ...state, rustTools: true, transport: 'BLE' });
+  const waiting = await f.api.getState();
+  assert.equal(waiting.connection.mode, 'connected');
+  assert.equal(waiting.sessionId, sessionId);
+  assert.equal(waiting.outputEnabled, null);
+  assert.equal(waiting.setpoint, null);
+  assert.equal(waiting.controlSurface, 'none');
+  assert.equal(waiting.monitorPaused, false);
+  assert.match(waiting.connection.detail, /等待恢复/);
+  const paused = await f.api.getState();
+  assert.equal(paused.monitorPaused, true);
+  assert.match(paused.connection.detail, /暂停采集/);
+  const recovered = await f.api.getState();
+  assert.equal(recovered.sessionId, sessionId);
+  assert.equal(recovered.controlSurface, state.controlSurface);
+  assert.equal(recovered.hasTelemetry, true);
+  assert.deepEqual(f.routes(), [getState, getState, getState]);
+});
+
 test('telemetry IPC forwards the host cursor and epoch across empty, overwritten and restarted batches', async t => {
   const sample = { timestamp: '2026-01-01T00:00:00.123Z', voltage: 0.123456789012345, current: 0.000000012345678,
     power: 1.23456789012, temperature: 26.25, energyWh: 0.000000000123, capacityAh: 1.13123456789, mode: 1, workSeconds: 0 };
@@ -268,10 +290,32 @@ test('程序运行/停止：旧会话在写入、读取或发送前被拒绝', a
     await assert.rejects(method === 'run' ? f.api.runAutomation('timer', sessionId, edited) : f.api.stopAutomation(sessionId), /会话/);
     assert.deepEqual(f.routes(), [getState]);
   }
-  const f = fixture(t, state, operation({ ...state, isAutomationRunning: false }));
+  const f = fixture(t, state, operation({ ...state, isAutomationRunning: false, outputOn: false }));
   assert.equal((await f.api.stopAutomation(sessionId)).ok, true);
   assert.deepEqual(f.routes(), [getState, 'POST /api/v1/automation/stop']);
   assert.deepEqual(f.bodies(), [{ expectedSessionId: sessionId }]);
+});
+
+test('自动化先行中止后，不把未关断、未采集、过期或错误会话的响应报为停止成功', async t => {
+  const after = { ...state, isAutomationRunning: false, outputOn: false };
+  for (const change of [{ outputOn: true }, { outputOn: null }, { hasTelemetry: false },
+    { sessionId: otherSession }, { isAutomationRunning: true }, { isConnected: false }, { isReplaying: true }]) {
+    const f = fixture(t, state, operation({ ...after, ...change }));
+    await assert.rejects(f.api.stopAutomation(sessionId), /输出关闭未确认/);
+    assert.deepEqual(f.routes(), [getState, 'POST /api/v1/automation/stop']);
+  }
+});
+
+test('暂停时显式关断的单次读回不代表恢复采集', async t => {
+  const off = { ...state, rustTools: true, monitorPaused: true, offReadbackOnly: true,
+    hasTelemetry: true, outputOn: false, controlSurface: 'none' };
+  const f = fixture(t, off, operation(off), off, off);
+  assert.equal((await f.api.emergencyStop(sessionId)).ok, true);
+  const current = await f.api.getState();
+  assert.equal(current.hasTelemetry, false);
+  assert.equal(current.controlSurface, 'none');
+  assert.match(current.connection.detail, /已暂停采集/);
+  assert.deepEqual(f.routes(), [getState, stopRoute, getState, getState]);
 });
 
 test('程序保存/直接运行：动作白名单拒绝非法类型或缺失字段', async t => {
@@ -529,4 +573,105 @@ test('IPC 边界：外部页面或子框架不能执行迁移动作、读取捕�
     assert.deepEqual(f.routes(), []);
     assert.deepEqual(f.writes, []);
   }
+});
+
+
+// Rust desktop tools share a single private pipe with the bootstrap handshake.
+function rustFixture(t, ...responses) {
+  const f = fixture(t, ...responses);
+  f.desktop(false);
+  f.controller.consumeBootstrapLine('PSS_ELECTRON_BOOTSTRAP ' + JSON.stringify({ endpoint, token: fakeToken, rustTools: true }));
+  f.next = async (index = 0) => {
+    for (let n = 0; n < 20 && f.writes.length <= index; n++) await new Promise(resolve => setImmediate(resolve));
+    const line = f.writes[index];
+    assert.match(line, /^PSS_ELECTRON_TOOL [^\n]+\n$/);
+    assert.equal(line.includes(fakeToken), false);
+    const request = JSON.parse(line.slice('PSS_ELECTRON_TOOL '.length));
+    assert.match(request.id, /^[a-f0-9]{32}$/);
+    return request;
+  };
+  f.reply = (id, result, code) => f.controller.consumeBootstrapLine('PSS_ELECTRON_TOOL_REPLY ' +
+    JSON.stringify(code ? { id, ok: false, code } : { id, ok: true, result }));
+  return f;
+}
+
+test('Rust：仿真负载和结束仅用私有管道，先检查会话，再核对实际回读', async t => {
+  const f = rustFixture(t, simulation, simulation);
+  const change = f.api.setSimulationLoad(sessionId, 1, 4.25);
+  const req = await f.next();
+  assert.equal(req.command, 'simulation-load');
+  assert.deepEqual(req.body, { expectedSessionId: sessionId, profile: 1, ohms: 4.25 });
+  f.reply(req.id, { outcome: 'confirmed', sessionId, state: { ...simulation, simulationLoad: { profile: 1, ohms: 4.25 } } });
+  assert.equal((await change).ok, true);
+  const stop = f.api.stopSimulation(sessionId);
+  const end = await f.next(1);
+  assert.equal(end.command, 'simulation-stop');
+  assert.deepEqual(end.body, { expectedSessionId: sessionId });
+  f.reply(end.id, { outcome: 'confirmed', sessionId, state: { isConnected: false, sourceKind: 'none' } });
+  assert.equal((await stop).ok, true);
+  assert.deepEqual(f.routes(), [getState, getState]);
+});
+
+test('Rust：只接受配对工具回复，乱序、错误、超时和换宿主不会触发 HTTP 重试', async t => {
+  const f = rustFixture(t);
+  const query = f.controller.queryDiagnostics('snapshot');
+  const clear = f.api.clearHostLogs();
+  const a = await f.next();
+  const b = await f.next(1);
+  assert.notEqual(a.id, b.id);
+  assert.equal(b.command, 'clear-host-logs');
+  assert.deepEqual(b.body, {});
+  f.reply(otherSession, {});
+  f.controller.consumeBootstrapLine('PSS_ELECTRON_TOOL_REPLY {');
+  f.reply(b.id, { outcome: 'confirmed', state: simulation });
+  assert.equal((await clear).ok, true);
+  f.reply(a.id, { connected: false, services: [], frames: [] });
+  assert.equal((await query).snapshot.connected, false);
+  const stale = f.controller.queryDiagnostics('stop-measure', sessionId);
+  const c = await f.next(2);
+  assert.deepEqual(c.body, { expectedSessionId: sessionId });
+  f.reply(c.id, null, 'stale_session');
+  await assert.rejects(stale, /会话已变化/);
+  const replaced = f.api.clearHostLogs();
+  const d = await f.next(3);
+  f.controller.child = { ...f.controller.child };
+  f.reply(d.id, { outcome: 'confirmed', state: simulation });
+  await assert.rejects(replaced, /未确认/);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const expired = f.controller.queryDiagnostics('snapshot');
+  const e = await f.next(4);
+  const timeout = assert.rejects(expired, /未确认/);
+  t.mock.timers.tick(15001);
+  await timeout;
+  f.reply(e.id, { connected: true, services: [], frames: [] });
+  assert.equal(f.controller.toolReplies.size, 0);
+  assert.deepEqual(f.routes(), []);
+  assert.equal(f.writes.length, 5);
+});
+
+test('Rust：拒绝越界或过期操作，采集切换需要新的 sessionId 和匹配的采集状态', async t => {
+  const f = rustFixture(t, { ...simulation, sessionId: otherSession });
+  await assert.rejects(f.controller.queryDiagnostics('shell'));
+  await assert.rejects(f.controller.queryDiagnostics('stop-measure', 'not-a-session'));
+  assert.equal((await f.controller.queryDiagnostics('gatt')).ok, false);
+  await assert.rejects(f.api.setSimulationLoad(sessionId, 3, 10));
+  await assert.rejects(f.api.setSimulationLoad(sessionId, 0, NaN));
+  await assert.rejects(f.api.stopSimulation(sessionId), /会话/);
+  assert.deepEqual(f.writes, []);
+  for (const [i, sid] of [sessionId, otherSession].entries()) {
+    const pause = f.controller.queryDiagnostics('stop-measure', sessionId);
+    f.reply((await f.next(i)).id, { sessionId: sid, connected: true, measuring: false, services: [], frames: [] });
+    if (i === 0) await assert.rejects(pause, /未确认/);
+    else assert.equal((await pause).ok, true);
+  }
+  assert.deepEqual(f.routes(), [getState]);
+});
+
+test('Rust：仿真负载回读不一致不算成功，不重新派发', async t => {
+  const f = rustFixture(t, simulation);
+  const change = f.api.setSimulationLoad(sessionId, 0, 4.25);
+  f.reply((await f.next()).id, { outcome: 'confirmed', sessionId, state: { ...simulation, simulationLoad: { profile: 0, ohms: 5 } } });
+  await assert.rejects(change, /未确认/);
+  assert.deepEqual(f.routes(), [getState]);
+  assert.equal(f.writes.length, 1);
 });

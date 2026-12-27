@@ -660,8 +660,10 @@ export function App() {
   };
 
   const activeNavIndex = Math.max(0, navigation.findIndex((item) => item.id === activePage));
+  const meterHint = snapshot.state?.rustTools && snapshot.state.sourceKind === 'hardware' && !snapshot.state.hasTelemetry
+    ? (snapshot.state.monitorPaused ? ' · 采集暂停' : ' · 等待数据') : '';
   const connectionLabel = isPreview ? '仿真' : connected
-    ? (snapshot.state?.connection.deviceName ?? '设备已连接')
+    ? (snapshot.state?.connection.deviceName ?? '设备已连接') + meterHint
     : hostAvailable ? '宿主已就绪 · 未连接设备'
       : snapshot.state?.connection.hostBridge === 'bootstrap-requested' ? '宿主启动中' : '宿主离线';
 

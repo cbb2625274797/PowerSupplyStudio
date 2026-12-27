@@ -25,3 +25,17 @@ test('meter counters do not leak across acquisitions or into replay or simulatio
     assert.equal(latestFromWave({ ...current, state: { sourceKind } }, point, 'a'), point);
   }
 });
+
+test('Rust hardware without a meter cannot promote wave history, even on epoch change', () => {
+  const state = { sourceKind: 'hardware', rustTools: true, hasTelemetry: false, controlSurface: 'none' };
+  for (const epoch of ['a', 'b']) {
+    for (const sample of [point, undefined]) {
+      assert.equal(latestFromWave({ ...current, state }, sample, epoch), null);
+    }
+  }
+  for (const patch of [{ rustTools: false }, { sourceKind: 'simulation' }, { sourceKind: 'replay' }, { isReplaying: true }]) {
+    assert.equal(latestFromWave({ ...current, state: { ...state, ...patch } }, point, 'a'), point);
+  }
+  const restored = { ...state, hasTelemetry: true, controlSurface: 'dp200-dedicated-edit' };
+  assert.deepEqual(latestFromWave({ ...current, state: restored }, point, 'a'), { ...meter, voltageV: 2, currentA: 1 });
+});
