@@ -20,9 +20,9 @@
 | 仪表盘 | 实时量与趋势；输入设定或拖动手柄，**松手即提交**；输出、待机、紧急停止、录制、十个本地预设、单项保护编辑 | 待机不是紧急停止。本地预设与 M0–M9 独立；API `preset-apply` 仅仿真。保护编辑只提交所选字段，不能把未知保护值当作关闭。 |
 | 波形 | 电压、电流、功率、温度、能量、容量；分轨/叠加、通道、统计、0.5 秒至 1 小时/屏时基、缩放平移、网格、暂停/回到实时、X/Y 游标；录制和回放 | 绘图状态只在界面，暂停显示不停止采集、录制或供电。录制和回放则会改变宿主状态。 |
 | 触发 | 编辑、保存、布防、解除、查看完整/部分捕获、轨迹悬停和保存 CSV | 样本分页和固定目录保存有 API，轨迹交互只在界面。 |
-| 自动化 | 序列、扫描、定时；分组、循环、复制、拖动重排、命名序列库、序列 JSON 导入导出、直接运行当前草稿与停止 | 界面点「运行」会把当前草稿自动提交到宿主内存（必要时写入并回读核对）再启动，无需先保存；导入只替换编辑器草稿，不自动运行。API 的 `automation-run` 仍运行宿主内存程序，Agent 通过 API 运行时仍须先核对或更新程序。文件操作只能用界面。 |
-| 设备 | BLE 扫描、选择、连接、断开；仿真、负载与回放；「设备设置」下的「显示与声音」「保护与预设」「开机与面板」；「打开设备诊断窗口」 | 默认选择不是用户指定目标；连接不代表已有有效测量。浏览 M0–M9 不切换活动组。诊断窗口可只读查看设备身份、GATT 服务/特征值和原始收发帧，并可停止/恢复采集监控；这些操作没有 HTTP 接口。旧版手动 GATT 写入和原始发送已移除，不要猜测或自行发送命令。 |
-| 系统 | 采集设置、安全状态、事件日志、Agent 接入两个独立复制操作 | 完整日志与清空、仿真负载窗口是可按需打开的桌面工具；设备诊断是独立 Electron 窗口。界面操作只走可见控件。设备保护和 M0–M9 在设备页。应用版本不是 API 版本。 |
+| 自动化 | 序列、扫描、定时；分组、循环、复制、拖动重排、命名序列库、序列 JSON 导入导出、直接运行当前草稿与停止 | 界面点「运行」会把当前草稿自动提交到宿主内存（必要时写入并回读核对）再启动，无需先保存；导入（包括 Rust 迁移 3 的「读取 .NET 序列」）只替换编辑器草稿，不自动运行。API 的 `automation-run` 仍运行宿主内存程序，Agent 通过 API 运行时仍须先核对或更新程序。文件操作只能用界面。 |
+| 设备 | BLE 扫描、选择、连接、断开；仿真、负载与回放；「设备设置」下的「显示与声音」「保护与预设」「开机与面板」；「打开设备诊断窗口」 | 默认选择不是用户指定目标；连接不代表已有有效测量。浏览 M0–M9 不切换活动组。诊断窗口可停止/恢复采集监控；.NET 可查看 GATT 和收发帧，Rust 显示 SDK 状态与恢复计数。这些操作没有 HTTP 接口。旧版手动 GATT 写入和原始发送已移除，不要猜测或自行发送命令。 |
+| 系统 | 采集设置、安全状态、事件日志、Agent 接入两个独立复制操作 | Rust 迁移 3 在页内查询最近 1000 条日志、导出匹配的脱敏 TXT 或清空；仿真负载在设备页。旧版 .NET 用独立 WPF 窗口提供完整日志与仿真负载。界面操作只走可见控件。设备保护和 M0–M9 在设备页。应用版本不是 API 版本。 |
 
 **实机设置和草稿。** Electron 在合格的硬件会话就绪后会依次读取系统设置和预设组，仪表盘的保护摘要取自快照；这不是 `inspect` 发出的请求。设备页「重新读取」会清除未保存的草稿，操作前先留意用户编辑。编辑或还原草稿不下发，保存才会写入；保护、预设、开机自动输出和面板锁分别提交。Electron 与 Agent 共用 API，同一资源的新 GET 可令另一方的 `revision` 过期。遇到 `stale_revision` 时先停止并核实差异，不自动覆盖或重放。
 
@@ -150,12 +150,12 @@
 | `replay-start --file-name <文件名>` | `POST /api/v1/replay/start` | `{fileName}`；只选本次列表中的原样文件名，不接受目录、路径或上传。录制、自动化或输出写入中不可启动。会解除触发布防并切换遥测源，不关输出。 |
 | `replay-stop` | `POST /api/v1/replay/stop` | `{}`；退出回放。有仍然有效的会话才恢复实时源；重读 `state`、`latest` 和分页 epoch。 |
 | `settings` | `GET /api/v1/settings` | `{voltageSetpoint,currentSetpoint,meterIndex,waveIndex,presets}`；十项本地预设，非实机读回。 |
-| `refresh --meter-index <档> --wave-index <档>` | `PUT /api/v1/settings/refresh` | `{meterIndex,waveIndex}`；0/1/2 分别为仪表跟随波形/5/10 Hz，波形 10/50/100 Hz。是采集设置写入，不是刷新页面。 |
+| `refresh --meter-index <档> --wave-index <档>` | `PUT /api/v1/settings/refresh` | `{meterIndex,waveIndex}`；仪表 0/1/2 为自动（.NET 界面标为跟随波形）/5/10 Hz，波形 0/1/2 为 10/50/100 Hz。Rust 自动档为 5 Hz，BLE 仪表三档均按 200 ms 请求，波形独立。这是采集设置写入，不是刷新页面。 |
 | `preset-update --index <索引>` | `PUT /api/v1/settings/presets/{index}` | 0–9；`{name,voltage,current,enabled}` 对应 `--name --voltage --current --enabled`。非空白名称 ≤64 字符，0–30 V、0–10 A、布尔开关。 |
 | `preset-apply --index <索引> --session <ID>` | `POST /api/v1/settings/presets/{index}/apply` | `{expectedSessionId}`；仅对仿真应用已启用的本地预设。 |
 | `settings-save` | `POST /api/v1/settings/save` | `{}`；持久化当前应用设置，不接受路径。刷新档位和本地预设更新已保存，不另补发。 |
 
-活动录制阻止连接、断开、切换仿真或启动回放；不要为切换来源自行停录。录制文件位于 `%LOCALAPPDATA%\PowerSupplyStudio\recordings`；回放文件名只含 ASCII 字母数字、`.`、`_`、`-`，含扩展名最多 128 字符。契约模式写小写 `.csv`，客户端和后端对扩展名不区分大小写。回放是切换数据来源的写操作，不是只读查询。
+活动录制阻止连接、断开、切换仿真或启动回放；不要为切换来源自行停录。正常运行时，录制写入应用数据目录下的 `recordings`（.NET 为 `%LOCALAPPDATA%\PowerSupplyStudio`，Rust 为 `%LOCALAPPDATA%\PowerSupplyStudio-Rust`）；回放文件名只含 ASCII 字母数字、`.`、`_`、`-`，含扩展名最多 128 字符。契约模式写小写 `.csv`，客户端和后端对扩展名不区分大小写。回放是切换数据来源的写操作，不是只读查询。
 
 ## 触发捕获
 
@@ -170,7 +170,7 @@
 | `trigger-disarm --session <ID>` | `POST /api/v1/trigger/disarm` | `{expectedSessionId}`；需已布防，核对是否留下部分捕获。 |
 | `trigger-captures` | `GET /api/v1/trigger/captures` | 最近捕获元数据，最新在前，内存最多 32 条、合计 500000 个样本。 |
 | `trigger-samples --capture-id <GUID>` | `GET /api/v1/trigger/samples` | 查询 `captureId`、`cursor`（0–total）、`limit`（1–2000，默认 200）；用 `--cursor`、`--limit` 分页。返回 `{captureId,nextCursor,total,samples}`，不传 epoch。 |
-| `trigger-save --capture-id <GUID>` | `POST /api/v1/trigger/save` | `{captureId}`；仅保存到 `%LOCALAPPDATA%\PowerSupplyStudio\captures`，不接受路径。查 `csvFileName`、`saveError` 核对。 |
+| `trigger-save --capture-id <GUID>` | `POST /api/v1/trigger/save` | `{captureId}`；仅保存到对应宿主应用数据目录下的 `captures`，不接受路径。查 `csvFileName`、`saveError` 核对。 |
 
 元数据含 `id,sessionId,sourceKind,reason,triggeredAt,completedAt,triggerIndex,sampleCount,configuration,csvFileName`。检查 `preTriggerComplete,postTriggerComplete,isComplete,incompleteReason`；有样本不代表窗口完整，自动保存也不代表写盘成功。
 

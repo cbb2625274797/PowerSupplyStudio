@@ -1,5 +1,6 @@
 import { app, BrowserWindow, clipboard, ipcMain, Menu, protocol } from 'electron';
 import { copyText, makeAgentPrompt } from './src/agentAccess';
+import { RustLogHistory } from './src/hostLogs';
 import { createDp200Bridge, Dp200Error, dp200HostError } from './src/dp200Bridge';
 import type { AgentCopyStatus, Dp200Api, Dp200Reply } from './src/shared/pss';
 import { spawn } from 'node:child_process';
@@ -58,7 +59,7 @@ interface HostBridge {
   getLatest(): Promise<Telemetry | null>;
   getSamples(query?: SampleQuery): Promise<import('./src/shared/pss').TelemetryBatch>;
   getSettings(): Promise<SystemSettings | null>;
-  getAutomation(): Promise<AutomationSnapshot>;
+  getAutomation(statusOnly?: boolean): Promise<AutomationSnapshot>;
   getDevices(): Promise<import('./src/shared/pss').Device[]>;
   getReplayFiles(): Promise<import('./src/shared/pss').ReplayFile[]>;
   getLogs(): Promise<LogEntry[]>;
@@ -76,6 +77,8 @@ interface HostBootstrapCredentials {
   instanceId: string | null;
   diagPipe: string | null;
   rustTools: boolean;
+  logHistory?: RustLogHistory;
+  managedSequence?: boolean;
 }
 
 interface ApiState {
@@ -306,8 +309,9 @@ class HttpHostBridge implements HostBridge {
     };
   }
 
-  async getAutomation(): Promise<AutomationSnapshot> {
-    const [status, programs] = await Promise.all([this.request('/api/v1/automation'), this.request('/api/v1/automation/programs')]);
+  async getAutomation(statusOnly = false): Promise<AutomationSnapshot> {
+    const [status, programs] = await Promise.all([this.request('/api/v1/automation'),
+      statusOnly ? null : this.request('/api/v1/automation/programs')]);
     const run = record(status);
     return { available: true, isRunning: Boolean(run.isRunning), progress: Number(run.progress) || 0,
       status: String(run.status ?? ''), currentStep: typeof run.currentStep === 'string' ? run.currentStep : null,
@@ -628,6 +632,9 @@ class HostController {
         if (!this.toolReplies.delete(id)) return;
         globalThis.clearTimeout(timer);
         if (child !== this.child || bootstrap !== this.bootstrap || this.shuttingDown || !reply) reject(new Error('宿主工具未确认，请刷新状态。'));
+        else if (command === 'managed-sequence' && reply.ok !== true)
+          reject(new Error(reply.code === 'body_too_large' ? '旧版序列超过 64 KiB，请用「导入 JSON」在本地编辑。'
+            : '无法读取旧版 sequence.json，请确认文件存在且格式有效，或使用「导入 JSON」。'));
         else if (reply.ok !== true || !reply.result || typeof reply.result !== 'object' || Array.isArray(reply.result))
           reject(new Error(reply.code === 'stale_session' ? '会话已变化，请刷新状态。' : '当前会话不可执行此操作，请确认设备和采集状态。'));
         else resolve(reply.result as Record<string, unknown>);
@@ -662,6 +669,8 @@ class HostController {
       const diagPipe = typeof record.diagPipeName === 'string' && /^PowerSupplyStudio\.Diag\.\d+$/.test(record.diagPipeName)
         ? record.diagPipeName : null;
       this.bootstrap = { endpoint: endpoint.toString(), token: record.token, desktopTools: record.desktopTools === true, instanceId, diagPipe, rustTools: record.rustTools === true };
+      if (this.bootstrap.rustTools && record.logHistory === true) this.bootstrap.logHistory = new RustLogHistory();
+      if (this.bootstrap.rustTools && record.managedSequence === true) this.bootstrap.managedSequence = true;
       this.bridge = new HttpHostBridge(this.bootstrap);
       this.autoRestartAttempts = 0;
       this.processExited = false;
@@ -759,7 +768,10 @@ class HostController {
   }
 
   getState(): Promise<AppState> {
-    if (this.bridge) return this.bridge.getState().then(state => ({ ...state, desktopTools: !!this.bootstrap?.desktopTools }));
+    if (this.bridge) return this.bridge.getState().then(state => ({ ...state, desktopTools: !!this.bootstrap?.desktopTools,
+      ...(this.bootstrap?.logHistory && { logHistory: true }),
+      ...(this.bootstrap?.managedSequence && { managedSequence: true }),
+    }));
     const receivedBootstrap = this.bootstrap !== null;
     return Promise.resolve({
       connection: { mode: 'disconnected', hostBridge: this.bridgeStatus, deviceName: null, detail: receivedBootstrap ? '正在等待宿主状态。' : this.statusDetail },
@@ -786,8 +798,8 @@ class HostController {
     return this.bridge?.getSettings() ?? Promise.resolve(null);
   }
 
-  getAutomation(): Promise<AutomationSnapshot> {
-    return this.bridge?.getAutomation() ?? Promise.resolve({
+  getAutomation(statusOnly = false): Promise<AutomationSnapshot> {
+    return this.bridge?.getAutomation(statusOnly) ?? Promise.resolve({
       available: false,
       isRunning: false,
       progress: 0,
@@ -806,8 +818,27 @@ class HostController {
     return this.bridge?.getReplayFiles() ?? Promise.resolve([]);
   }
 
-  getLogs(): Promise<LogEntry[]> {
-    return this.bridge?.getLogs() ?? Promise.resolve([]);
+  async getLogs(afterId?: unknown) {
+    const history = this.bootstrap?.logHistory;
+    if (afterId !== undefined && (!history || typeof afterId !== 'string' || afterId.length > 40))
+      throw new Error('日志游标不可用。');
+    if (!history) return this.bridge?.getLogs() ?? [];
+    const rows = await history.read(cursor => {
+      if (this.bootstrap?.logHistory !== history) throw new Error('日志已重置。');
+      return this.rustTool('log-page', { cursor });
+    });
+    if (this.bootstrap?.logHistory !== history) throw new Error('日志已重置。');
+    if (afterId === undefined) return rows;
+    if (rows.at(-1)?.id === afterId) return null;
+    const index = afterId ? rows.findIndex(row => row.id === afterId) : -1;
+    return { append: index !== -1, entries: index === -1 ? rows : rows.slice(index + 1) };
+  }
+
+  async readManagedSequence() {
+    if (!this.bootstrap?.managedSequence) throw new Error('当前宿主不支持读取旧版序列。');
+    const draft = await this.rustTool('managed-sequence', {});
+    assertExactKeys(draft, ['loop', 'loopCount', 'outputOffAtEnd', 'groups']);
+    return draft;
   }
 
   getTriggerConfig(): Promise<TriggerConfig | null> {
@@ -906,6 +937,7 @@ class HostController {
         || (type === 'simulation-load' && (after.sessionId !== action.expectedSessionId || after.sourceKind !== 'simulation'
           || after.simulationLoad?.profile !== action.profile || after.simulationLoad?.ohms !== action.ohms)))
         throw new Error('宿主未确认操作，请刷新状态。');
+      if (type === 'clear-host-logs' && this.bootstrap?.logHistory) this.bootstrap.logHistory = new RustLogHistory();
       return { ok: true, commandSent: false, message: '宿主已确认操作。' };
     }
     if (action.type === 'set-output' || action.type === 'set-setpoint' || action.type === 'apply-preset' || action.type === 'emergency-stop'
@@ -1094,10 +1126,11 @@ function registerIpcHandlers(): void {
   on(IPC_CHANNELS.getLatest, () => hostController.getLatest());
   on(IPC_CHANNELS.getSamples, (query: unknown) => hostController.getSamples(validateSampleQuery(query)));
   on(IPC_CHANNELS.getSettings, () => hostController.getSettings());
-  on(IPC_CHANNELS.getAutomation, () => hostController.getAutomation());
+  on(IPC_CHANNELS.getAutomation, (statusOnly?: unknown) => hostController.getAutomation(statusOnly === true));
+  on(IPC_CHANNELS.readManagedSequence, () => hostController.readManagedSequence());
   on(IPC_CHANNELS.getDevices, () => hostController.getDevices());
   on(IPC_CHANNELS.getReplayFiles, () => hostController.getReplayFiles());
-  on(IPC_CHANNELS.getLogs, () => hostController.getLogs());
+  on(IPC_CHANNELS.getLogs, (afterId?: unknown) => hostController.getLogs(afterId));
   on(IPC_CHANNELS.getTriggerConfig, () => hostController.getTriggerConfig());
   on(IPC_CHANNELS.getTriggerStatus, () => hostController.getTriggerStatus());
   on(IPC_CHANNELS.getTriggerSamples, (id: string, cursor: number, limit: number) => hostController.getTriggerSamples(id, cursor, limit));
@@ -1338,6 +1371,7 @@ app.on('will-quit', () => {
   ipcMain.removeHandler(IPC_CHANNELS.saveDp200Settings);
   ipcMain.removeHandler(IPC_CHANNELS.saveDp200Preset);
   ipcMain.removeHandler(IPC_CHANNELS.getAutomation);
+  ipcMain.removeHandler(IPC_CHANNELS.readManagedSequence);
   ipcMain.removeHandler(IPC_CHANNELS.getDevices);
   ipcMain.removeHandler(IPC_CHANNELS.getReplayFiles);
   ipcMain.removeHandler(IPC_CHANNELS.getLogs);

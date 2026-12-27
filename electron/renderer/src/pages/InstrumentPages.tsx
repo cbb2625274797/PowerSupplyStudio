@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
-import { Bot, Copy, KeyRound, Activity, AlertCircle, Check, Cpu, Database, HardDrive, LockKeyhole, Play, Radio, RefreshCw, Save, Settings2, ShieldCheck, Square, Unplug } from 'lucide-react';
-import { SessionTools, ToolButton } from '../components/SessionTools';
-import type { LogEntry, ReplayFile } from '@shared/pss';
+import { Bot, Copy, KeyRound, AlertCircle, Check, Cpu, Database, HardDrive, LockKeyhole, Play, Radio, RefreshCw, Save, Settings2, ShieldCheck, Square, Unplug } from 'lucide-react';
+import { SessionTools } from '../components/SessionTools';
+import { RuntimeLog } from '../components/RuntimeLog';
+import type { ReplayFile } from '@shared/pss';
 import { Dropdown } from '../components/Dropdown';
 import { Dp200Panel } from '../components/Dp200Panel';
 import { Dp200AdvancedPanel } from '../components/Dp200AdvancedPanel';
@@ -18,9 +19,6 @@ function PageNotice({ context }: PageProps) {
   if (context.loading) return <div className="page-loading-note"><span className="loading-pip" /> 正在通过本地宿主桥接读取数据…</div>;
   return null;
 }
-function EmptyState({ icon: Icon, title, detail }: { icon: typeof Activity; title: string; detail: string }) {
-  return <div className="empty-state"><div className="empty-state-icon"><Icon size={20} strokeWidth={1.6} /></div><strong>{title}</strong><span>{detail}</span></div>;
-}
 
 export function ScopePage({ context }: PageProps) {
   return <div className="page-view subpage-view scope-page">
@@ -29,7 +27,6 @@ export function ScopePage({ context }: PageProps) {
   </div>;
 }
 
-const logLevelLabels: Record<LogEntry['level'], string> = { info: '信息', warning: '警告', error: '错误' };
 const sourceKindLabel = (sourceKind: string) => ({ none: '无', hardware: '硬件', simulation: '仿真', replay: '回放' } as Record<string, string>)[sourceKind] ?? sourceKind;
 export function DevicePage({ context }: PageProps) {
   const connection = context.snapshot.state?.connection;
@@ -102,25 +99,17 @@ function AgentAccess({ context }: PageProps) {
 
 export function SystemPage({ context }: PageProps) {
   const settings = context.snapshot.settings;
-  const [filter, setFilter] = useState('');
-  const [level, setLevel] = useState('all');
-  const logs = context.snapshot.logs.filter(log => (level === 'all' || log.level === level)
-    && log.message.toLowerCase().includes(filter.trim().toLowerCase()));
+  const rust = !!context.snapshot.state?.rustTools;
+  const ble = rust && context.snapshot.state?.transport === 'BLE';
+  const version = context.snapshot.state?.logHistory ? 'Rust 候选版 · 迁移 3' : rust ? 'Rust 候选版 · BLE 2' : '桌面版';
   const [meterIndex, setMeterIndex] = useState('0');
   const [waveIndex, setWaveIndex] = useState('0');
   useEffect(() => { setMeterIndex(settings ? String(settings.meterIndex) : '0'); setWaveIndex(settings ? String(settings.waveIndex) : '0'); }, [settings?.meterIndex, settings?.waveIndex]);
   const save = () => context.runAction('保存采集设置', () => window.pss.updateRefresh(Number(meterIndex), Number(waveIndex)));
   return <div className="page-view subpage-view"><PageHeader title="系统" subtitle="连接本机 Agent，管理采集设置并查看诊断信息。" /><PageNotice context={context} />
     <AgentAccess context={context} />
-    <section className="system-grid"><article className="panel system-settings-panel"><div className="panel-heading"><div className="section-title-row"><div className="section-title-icon"><Settings2 size={15} /></div><div><h2>采集设置</h2><span>宿主服务管理的首选项</span></div></div></div><div className="settings-form-grid"><label className="form-field"><span>仪表刷新</span><Dropdown ariaLabel="仪表刷新" value={meterIndex} options={[{ value: '0', label: '跟随波形' }, { value: '1', label: '5 Hz' }, { value: '2', label: '10 Hz' }]} onChange={setMeterIndex} /></label><label className="form-field"><span>波形采样率</span><Dropdown ariaLabel="波形采样率" value={waveIndex} options={[{ value: '0', label: '10 Hz' }, { value: '1', label: '50 Hz' }, { value: '2', label: '100 Hz' }]} onChange={setWaveIndex} /></label><div className="settings-readonly"><span>实测采样率</span><strong>{context.snapshot.state?.sampleRateHz == null ? '--' : `${context.snapshot.state.sampleRateHz.toFixed(1)} Hz`}</strong></div><div className="settings-readonly"><span>通信方式 / 数据源</span><strong>{context.snapshot.state?.transport ?? '--'} · {sourceKindLabel(context.snapshot.state?.sourceKind ?? 'none')}</strong></div></div><div className="form-footer"><span>此处仅可编辑文档定义的采样档位。</span><button className="button button-primary" disabled={!context.hostAvailable || context.busyAction !== null} onClick={save}><Save size={14} />应用设置</button></div></article>
-      <article className="panel security-panel"><div className="panel-heading"><div className="section-title-row"><div className="section-title-icon"><ShieldCheck size={15} /></div><div><h2>客户端安全</h2><span>Windows 桌面沙箱</span></div></div></div><div className="security-check-list"><div><span className="security-check-icon"><Check size={13} /></span><div><strong>上下文隔离</strong><small>已启用 · 仅允许类型化桥接</small></div><span className="security-on">开启</span></div><div><span className="security-check-icon"><Check size={13} /></span><div><strong>渲染进程 Node 访问</strong><small>已禁用 · 沙箱进程</small></div><span className="security-on">关闭</span></div><div><span className="security-check-icon"><Check size={13} /></span><div><strong>内容安全策略</strong><small>仅限本地回环宿主服务</small></div><span className="security-on">严格</span></div><div><span className="security-check-icon"><Check size={13} /></span><div><strong>设备通信</strong><small>由 {context.snapshot.state?.rustTools ? 'Rust' : '.NET'} 宿主服务管理</small></div><span className="security-on">已阻止</span></div></div><div className="system-version-row"><span>应用版本</span><strong>1.0.5 · {context.snapshot.state?.rustTools ? 'Rust 候选版 · BLE 2' : '桌面版'}</strong></div></article></section>
-    <section className="panel logs-panel"><div className="panel-heading"><div className="section-title-row"><div className="section-title-icon"><Database size={15} /></div><div><h2>事件日志</h2><span>最近 200 条 · 匹配 {logs.length} 条</span></div></div>
-      {context.snapshot.state?.rustTools
-        ? <button className="button button-secondary button-small" disabled={!context.hostAvailable || !!context.busyAction || context.isPreview}
-            onClick={() => context.runAction('清空日志', () => window.pss.clearHostLogs())}>清空日志</button>
-        : <ToolButton context={context} tool="log">完整日志与清空</ToolButton>}</div>
-      <div className="log-filters"><input type="search" aria-label="筛选日志" placeholder="搜索日志消息" value={filter} onChange={event => setFilter(event.target.value)} />
-        <Dropdown ariaLabel="日志级别" value={level} onChange={setLevel} options={[{ value: 'all', label: '全部级别' }, ...Object.entries(logLevelLabels).map(([value, label]) => ({ value, label }))]} /></div>
-      {logs.length ? <div className="log-table"><div className="log-table-head"><span>时间</span><span>级别</span><span>消息</span></div>{logs.map((log) => <div className="log-table-row" key={log.id}><span>{new Date(log.timestamp).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })}</span><span className={`log-level log-${log.level}`}>{logLevelLabels[log.level]}</span><span title={log.message}>{log.message}</span></div>)}</div> : <EmptyState icon={Database} title="暂无事件" detail="当前没有可显示的运行信息。" />}</section>
+    <section className="system-grid"><article className="panel system-settings-panel"><div className="panel-heading"><div className="section-title-row"><div className="section-title-icon"><Settings2 size={15} /></div><div><h2>采集设置</h2><span>宿主服务管理的首选项</span></div></div></div><div className="settings-form-grid"><label className="form-field"><span>仪表刷新</span><Dropdown ariaLabel="仪表刷新" value={meterIndex} options={[{ value: '0', label: rust ? '自动（5 Hz）' : '跟随波形' }, { value: '1', label: '5 Hz' }, { value: '2', label: ble ? '10 Hz（蓝牙 5 Hz）' : '10 Hz' }]} onChange={setMeterIndex} /></label><label className="form-field"><span>波形采样率</span><Dropdown ariaLabel="波形采样率" value={waveIndex} options={[{ value: '0', label: '10 Hz' }, { value: '1', label: '50 Hz' }, { value: '2', label: '100 Hz' }]} onChange={setWaveIndex} /></label><div className="settings-readonly"><span>实测采样率</span><strong>{context.snapshot.state?.sampleRateHz == null ? '--' : `${context.snapshot.state.sampleRateHz.toFixed(1)} Hz`}</strong></div><div className="settings-readonly"><span>通信方式 / 数据源</span><strong>{context.snapshot.state?.transport ?? '--'} · {sourceKindLabel(context.snapshot.state?.sourceKind ?? 'none')}</strong></div></div><div className="form-footer"><span>{ble ? '蓝牙仪表刷新最高 5 Hz，波形采样率独立。' : '此处仅可编辑文档定义的采样档位。'}</span><button className="button button-primary" disabled={!context.hostAvailable || context.busyAction !== null} onClick={save}><Save size={14} />应用设置</button></div></article>
+      <article className="panel security-panel"><div className="panel-heading"><div className="section-title-row"><div className="section-title-icon"><ShieldCheck size={15} /></div><div><h2>客户端安全</h2><span>Windows 桌面沙箱</span></div></div></div><div className="security-check-list"><div><span className="security-check-icon"><Check size={13} /></span><div><strong>上下文隔离</strong><small>已启用 · 仅允许类型化桥接</small></div><span className="security-on">开启</span></div><div><span className="security-check-icon"><Check size={13} /></span><div><strong>渲染进程 Node 访问</strong><small>已禁用 · 沙箱进程</small></div><span className="security-on">关闭</span></div><div><span className="security-check-icon"><Check size={13} /></span><div><strong>内容安全策略</strong><small>仅限本地回环宿主服务</small></div><span className="security-on">严格</span></div><div><span className="security-check-icon"><Check size={13} /></span><div><strong>设备通信</strong><small>由 {context.snapshot.state?.rustTools ? 'Rust' : '.NET'} 宿主服务管理</small></div><span className="security-on">已阻止</span></div></div><div className="system-version-row"><span>应用版本</span><strong>1.0.5 · {version}</strong></div></article></section>
+    <RuntimeLog key={context.snapshot.state?.logHistory ? 'history' : 'http'} context={context} />
   </div>;
 }

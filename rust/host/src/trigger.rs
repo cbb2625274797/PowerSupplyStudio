@@ -90,12 +90,12 @@ impl Rules {
 #[derive(Default, Clone, Copy)]
 struct Watch {
     last: Option<f64>,
-    since: Option<i64>,
+    since: Option<DateTime<Utc>>,
     satisfied: bool,
-    observed: Option<i64>,
+    observed: Option<DateTime<Utc>>,
 }
 impl Watch {
-    fn matches(&mut self, c: &Condition, v: f64, t: i64) -> bool {
+    fn matches(&mut self, c: &Condition, v: f64, t: DateTime<Utc>) -> bool {
         let old = self.last.replace(v);
         let a = c.threshold;
         let b = c.upper_threshold;
@@ -117,7 +117,8 @@ impl Watch {
             self.since = None;
             return false;
         }
-        t - *self.since.get_or_insert(t) >= i64::from(c.duration_milliseconds)
+        t - *self.since.get_or_insert(t)
+            >= TimeDelta::milliseconds(i64::from(c.duration_milliseconds))
     }
 }
 use archive::{Capture, MAX_RECORDS, MAX_SAMPLES, Metadata};
@@ -182,16 +183,19 @@ pub struct Trigger {
     pending: Vec<Save>,
     error: Option<&'static str>,
 }
+// Nanoseconds preserve the 100 ns ticks in managed timestamps. Truncating
+// intervals to microseconds can discard distinct points as duplicates.
+const MS: i64 = 1_000_000;
 fn median(mut intervals: Vec<i64>) -> i64 {
     if intervals.is_empty() {
-        return 10_000;
+        return 10 * MS;
     }
     intervals.sort_unstable();
     intervals[intervals.len() / 2]
 }
 fn interval(a: &Sample, b: &Sample) -> i64 {
     (b.timestamp - a.timestamp)
-        .num_microseconds()
+        .num_nanoseconds()
         .unwrap_or(i64::MAX)
 }
 fn status_signal(s: &str) -> bool {
@@ -400,9 +404,9 @@ impl Trigger {
     }
     fn gap_limit(&self) -> i64 {
         if self.intervals.is_empty() {
-            return 100_000;
+            return 100 * MS;
         }
-        (median(self.intervals.iter().copied().collect()).saturating_mul(7) / 2).max(50_000)
+        (median(self.intervals.iter().copied().collect()).saturating_mul(7) / 2).max(50 * MS)
     }
     // A status response, lost connection or silent interval carries an event time,
     // not a waveform sample. Never add a copy of the previous reading at that time.
@@ -457,11 +461,11 @@ impl Trigger {
             return;
         }
         let slew = if gap > 0 && gap <= limit {
-            (s.current - prev.unwrap().current) * 1e6 / gap as f64
+            (s.current - prev.unwrap().current) / (gap as f64 / 1e9)
         } else {
             0.
         };
-        let now = s.timestamp.timestamp_millis();
+        let now = s.timestamp;
         let mut all = true;
         let mut first = None;
         let mut gap_match = false;
@@ -483,7 +487,7 @@ impl Trigger {
                 let v = value(
                     &c.signal,
                     s,
-                    gap.max(0) as f64 / 1000.,
+                    gap.max(0) as f64 / MS as f64,
                     slew,
                     event == Event::Lost,
                 );
@@ -517,8 +521,10 @@ impl Trigger {
     fn start(&mut self, ctx: Context<'_>, s: Sample, event: Event, reason: &str) {
         let r = ctx.rules;
         let at = s.timestamp;
-        let start = at - TimeDelta::microseconds((r.pre_trigger_seconds * 1e6).round() as i64);
-        let end = at + TimeDelta::microseconds((r.post_trigger_seconds * 1e6).round() as i64);
+        // TimeSpan.FromSeconds truncates fractional ticks.
+        let window = |seconds: f64| TimeDelta::nanoseconds((seconds * 1e7) as i64 * 100);
+        let start = at - window(r.pre_trigger_seconds);
+        let end = at + window(r.post_trigger_seconds);
         let mut rows: Vec<_> = ctx
             .history
             .samples
@@ -538,12 +544,12 @@ impl Trigger {
                 .filter(|dt| *dt > 0)
                 .collect(),
         );
-        let gap_limit = (dt.saturating_mul(7) / 2).max(50000);
+        let gap_limit = (dt.saturating_mul(7) / 2).max(50 * MS);
         let pre = start == at
             || (rows.first().is_some_and(|s| {
-                s.timestamp <= start + TimeDelta::microseconds((dt * 2).max(20000))
+                s.timestamp <= start + TimeDelta::nanoseconds(dt.saturating_mul(2).max(20 * MS))
             }) && rows.last().is_some_and(|s| {
-                (at - s.timestamp).num_microseconds().unwrap_or(i64::MAX) <= gap_limit.max(500000)
+                (at - s.timestamp).num_nanoseconds().unwrap_or(i64::MAX) <= gap_limit.max(500 * MS)
             }) && rows
                 .windows(2)
                 .all(|w| (1..=gap_limit).contains(&interval(&w[0], &w[1]))));
@@ -769,15 +775,49 @@ mod tests {
         assert!(t.armed);
     }
     #[test]
+    fn tick_window_retains_distinct_samples() {
+        let mut t = Trigger::default();
+        let mut h = History::default();
+        let mut r = rules("Current", 2.);
+        r.pre_trigger_seconds = 0.0000001;
+        r.post_trigger_seconds = 0.0000001;
+        t.arm(&r, &h);
+        for i in 0..3 {
+            let s = Sample {
+                current: if i == 1 { 3. } else { 0. },
+                timestamp: DateTime::from_timestamp_nanos(100 * i),
+                ..Sample::blank()
+            };
+            t.observe(
+                Context {
+                    rules: &r,
+                    history: &h,
+                    session: "test",
+                    source: "simulation",
+                    dir: Path::new("."),
+                },
+                s,
+                Event::Sample,
+            );
+            h.push(s);
+        }
+        let capture = &t.captures[0];
+        assert_eq!(capture.meta.trigger_index, 1);
+        assert_eq!(capture.rows.len(), 3);
+        assert!(capture.meta.pre_trigger_complete && capture.meta.post_trigger_complete);
+    }
+    #[test]
     fn edges_and_dwell() {
         let mut r = Rules::default();
         let mut w = Watch::default();
         let c = &mut r.conditions[0];
-        assert!(!w.matches(c, 3., 0));
-        assert!(w.matches(c, 3., 100));
+        let at = DateTime::from_timestamp_nanos(999_900);
+        assert!(!w.matches(c, 3., at));
+        assert!(!w.matches(c, 3., DateTime::from_timestamp_nanos(100_000_000)));
+        assert!(w.matches(c, 3., at + TimeDelta::milliseconds(100)));
         c.comparison = "FallingEdge".into();
         c.duration_milliseconds = 0;
-        assert!(w.matches(c, 1., 110));
-        assert!(!w.matches(c, 1., 120));
+        assert!(w.matches(c, 1., at + TimeDelta::milliseconds(110)));
+        assert!(!w.matches(c, 1., at + TimeDelta::milliseconds(120)));
     }
 }

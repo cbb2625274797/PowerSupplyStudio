@@ -46,14 +46,104 @@ struct Timer {
     #[serde(rename = "outputOffAtEnd")]
     _off: bool,
 }
+// File import only, never a fallback for the strict API decoder. Parse bytes
+// directly so duplicate properties cannot silently replace an edit.
+pub fn import_sequence(bytes: &[u8]) -> Result<Value> {
+    // Untagged struct variants require maps, unlike ordinary derived structs
+    // which also accept a positional array (including for output edits).
+    #[derive(Deserialize)]
+    #[serde(untagged, rename_all_fields = "PascalCase", deny_unknown_fields)]
+    enum FileStep {
+        Step {
+            name: Option<String>,
+            voltage: Option<f64>,
+            current: Option<f64>,
+            output: Option<bool>,
+            dwell_seconds: f64,
+        },
+    }
+    #[derive(Deserialize)]
+    #[serde(untagged, rename_all_fields = "PascalCase", deny_unknown_fields)]
+    enum FileGroup {
+        Group {
+            name: Option<String>,
+            repeat_count: usize,
+            steps: Vec<FileStep>,
+        },
+    }
+    #[derive(Deserialize)]
+    #[serde(untagged, deny_unknown_fields, rename_all_fields = "PascalCase")]
+    enum File {
+        Grouped {
+            version: u32,
+            r#loop: bool,
+            loop_count: usize,
+            output_off_at_end: bool,
+            groups: Vec<FileGroup>,
+        },
+        Flat {
+            r#loop: bool,
+            loop_count: usize,
+            output_off_at_end: bool,
+            steps: Vec<FileStep>,
+        },
+    }
+    let file = serde_json::from_slice(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes))
+        .map_err(|_| INVALID)?;
+    let (enabled, count, off, groups) = match file {
+        File::Grouped {
+            version,
+            r#loop,
+            loop_count,
+            output_off_at_end,
+            groups,
+        } => {
+            ensure(version == 2)?;
+            (r#loop, loop_count, output_off_at_end, groups)
+        }
+        File::Flat {
+            r#loop,
+            loop_count,
+            output_off_at_end,
+            steps,
+        } => (
+            r#loop,
+            loop_count,
+            output_off_at_end,
+            vec![FileGroup::Group {
+                name: None,
+                repeat_count: 1,
+                steps,
+            }],
+        ),
+    };
+    let step = |FileStep::Step {
+                    name,
+                    voltage,
+                    current,
+                    output,
+                    dwell_seconds,
+                }| {
+        json!({
+            "name": name.as_deref().unwrap_or("步骤"), "voltage": voltage,
+            "current": current, "output": output, "dwellSeconds": dwell_seconds
+        })
+    };
+    let groups: Vec<_> = groups.into_iter().map(|FileGroup::Group { name, repeat_count, steps }| {
+        let steps: Vec<_> = steps.into_iter().map(step).collect();
+        json!({"name":name.as_deref().unwrap_or("分组"), "repeatCount":repeat_count, "steps":steps})
+    }).collect();
+    let draft = json!({"loop":enabled,"loopCount":count,"outputOffAtEnd":off,"groups":groups});
+    Plan::compile("sequence", &draft)?;
+    Ok(draft)
+}
+
 pub fn defaults() -> Value {
     json!({
         "sequence": {"loop":false,"loopCount":1,"outputOffAtEnd":false,"groups":[
-            {"name":"分组 1","repeatCount":1,"steps":[
-                {"name":"步骤 1","voltage":5.0,"current":1.0,"output":null,"dwellSeconds":1.0}
-            ]}
+            {"name":"分组","repeatCount":1,"steps":[]}
         ]},
-        "sweep":{"target":"Voltage","start":1.0,"stop":5.0,"step":1.0,"dwellSeconds":1.0,"outputOffAtEnd":true},
+        "sweep":{"target":"Voltage","start":0.0,"stop":5.0,"step":0.5,"dwellSeconds":1.0,"outputOffAtEnd":true},
         "timer":{"totalSeconds":60.0,"outputOffAtEnd":true}
     })
 }
@@ -110,6 +200,8 @@ fn valid_name(name: &str) -> bool {
 }
 impl Plan {
     pub fn compile(key: &str, v: &Value) -> Result<Self> {
+        // Serde also accepts positional arrays for structs; the API does not.
+        ensure(v.is_object())?;
         let (program, count) = match key {
             "sequence" => {
                 let mut p: Sequence = parse(v)?;
@@ -117,6 +209,7 @@ impl Plan {
                 let loops = if p.r#loop { p.loop_count } else { 1 };
                 let (mut authored, mut total) = (0, 0);
                 for (idx, g) in p.groups.iter().enumerate() {
+                    ensure(v["groups"][idx].is_object())?;
                     ensure((1..=10000).contains(&g.repeat_count) && valid_name(&g.name))?;
                     authored += g.steps.len();
                     ensure(authored <= 10000)?;
@@ -171,8 +264,14 @@ impl Plan {
     }
     pub fn start(self, startup: Output, hardware_max: Option<u32>) -> Result<Run> {
         // Empty sequences are valid drafts, never valid executable plans.
-        ensure(self.count > 0)?;
+        ensure(
+            self.count > 0
+                && (0.0..=30.).contains(&startup.voltage)
+                && (0.0..=10.).contains(&startup.current),
+        )?;
         if let Some(max) = hardware_max {
+            // Transport tolerance for arithmetic noise must not round authored edits.
+            let precise = |x: f64| (x * 1000.).round() / 1000. == x;
             startup.units(max)?;
             match &self.program {
                 Program::Sequence(groups, loops) => {
@@ -183,6 +282,10 @@ impl Plan {
                         for g in groups {
                             for _ in 0..g.repeat_count.min(2) {
                                 for step in &g.steps {
+                                    ensure(
+                                        step.voltage.is_none_or(precise)
+                                            && step.current.is_none_or(precise),
+                                    )?;
                                     next = next.apply(step);
                                     next.units(max)?;
                                 }
@@ -191,6 +294,7 @@ impl Plan {
                     }
                 }
                 Program::Sweep(p) => {
+                    ensure(precise(p.start) && precise(p.stop) && precise(p.step))?;
                     millunits(p.step.abs(), u32::MAX)?;
                     p.at(startup, p.start).units(max)?;
                     p.at(startup, p.stop).units(max)?;
@@ -199,6 +303,7 @@ impl Plan {
             }
         }
         Ok(Run {
+            hardware: hardware_max.is_some(),
             plan: self,
             startup,
             expected: startup,
@@ -208,11 +313,13 @@ impl Plan {
             step: 0,
             deadline: Instant::now(),
             current: None,
+            countdown: false,
         })
     }
 }
 #[derive(Debug)]
 pub struct Run {
+    hardware: bool,
     plan: Plan,
     pub startup: Output,
     pub expected: Output,
@@ -222,6 +329,7 @@ pub struct Run {
     step: usize,
     deadline: Instant,
     current: Option<String>,
+    countdown: bool,
 }
 pub struct Advance {
     pub target: Option<Output>,
@@ -244,8 +352,48 @@ impl Run {
         }
         self.index.saturating_sub(1) as f64 / self.plan.count as f64
     }
-    pub fn current(&self) -> Option<&str> {
+    fn current(&self) -> Option<&str> {
         self.current.as_deref()
+    }
+    // Format only when a client asks. Polling must not change the deadline,
+    // issue a write or start a new countdown after an overdue step.
+    pub fn current_step(&self, now: Instant) -> Option<String> {
+        let label = self.current()?;
+        let remaining = self.deadline.saturating_duration_since(now).as_secs_f64();
+        Some(if matches!(self.plan.program, Program::Timer(_)) {
+            format!("剩余 {remaining:.1} 秒")
+        } else if self.countdown {
+            format!("{label} · 剩余 {remaining:.1} s")
+        } else {
+            label.to_owned()
+        })
+    }
+    // Keep authored names out of the event history. A hold is not an SDK
+    // confirmation; an already matching target does not need a write either.
+    pub fn point_event(&self, step: &Advance, started: Instant) -> String {
+        let label = match self.plan.program {
+            Program::Sequence(..) => format!("序列 {}/{}", self.index + 1, self.plan.count),
+            Program::Sweep(_) => format!("扫描 {}/{}", self.index + 1, self.plan.count),
+            Program::Timer(seconds) => format!("定时 {seconds} s"),
+        };
+        let Some(target) = step.target else {
+            return format!("{label} · 保持，无写入");
+        };
+        let output = if target.on { "开" } else { "关" };
+        let timing = if !self.hardware {
+            " · 仿真".to_owned()
+        } else if target == self.expected {
+            " · 已一致，无写入".to_owned()
+        } else {
+            format!(
+                " · SDK 写出至确认 {:.1} ms",
+                started.elapsed().as_secs_f64() * 1000.
+            )
+        };
+        format!(
+            "{label} · 已确认设定 {} V / {} A · 输出{output}{timing}",
+            target.voltage, target.current
+        )
     }
     pub fn due(&self) -> bool {
         Instant::now() >= self.deadline
@@ -261,16 +409,20 @@ impl Run {
             };
         }
         let (name, target, dwell) = match &self.plan.program {
-            Program::Sequence(groups, _) => {
+            Program::Sequence(groups, loops) => {
                 let group = &groups[self.group];
                 let s = &group.steps[self.step];
                 let target = (s.output.is_some() || s.voltage.is_some() || s.current.is_some())
                     .then(|| self.expected.apply(s));
                 let name = format!(
-                    "{}/{} · {} · {}",
-                    self.index + 1,
-                    self.plan.count,
+                    "{}/{} · {} {}/{} · {}/{} · {}",
+                    self.index / (self.plan.count / loops) + 1,
+                    loops,
                     group.name,
+                    self.repeat + 1,
+                    group.repeat_count,
+                    self.step + 1,
+                    group.steps.len(),
                     s.name
                 );
                 (name, target, s.dwell_seconds)
@@ -278,8 +430,20 @@ impl Run {
             Program::Sweep(p) => {
                 let value = (p.start + self.index as f64 * p.step)
                     .clamp(p.start.min(p.stop), p.start.max(p.stop));
+                let value = if self.hardware {
+                    (value * 1000.).round() / 1000.
+                } else {
+                    value
+                };
+                let display = format!("{value:.3}");
+                let unit = if p.target == "Voltage" { "V" } else { "A" };
                 (
-                    format!("扫描 {}/{} · {:.3}", self.index + 1, self.plan.count, value),
+                    format!(
+                        "扫描 {}/{} · {} {unit}",
+                        self.index + 1,
+                        self.plan.count,
+                        display.trim_end_matches('0').trim_end_matches('.')
+                    ),
                     Some(p.at(self.expected, value)),
                     p.dwell_seconds,
                 )
@@ -310,6 +474,7 @@ impl Run {
             }
             self.index += 1;
             self.current = step.name;
+            self.countdown = step.dwell >= Duration::from_millis(200);
         }
         if let Some(next) = step.target {
             self.expected = next;
@@ -332,8 +497,150 @@ mod tests {
         on: false,
     };
     #[test]
+    fn positional_arrays_are_not_program_objects() {
+        assert!(Plan::compile("timer", &json!([60, true])).is_err());
+        let mut draft = defaults()["sequence"].clone();
+        draft["groups"] = json!([["g", 1, []]]);
+        assert!(Plan::compile("sequence", &draft).is_err());
+        let invalid =
+            br#"{"Loop":false,"LoopCount":1,"OutputOffAtEnd":true,"Steps":[["set",5,1,true,0]]}"#;
+        assert!(import_sequence(invalid).is_err());
+        let duplicate=br#"{"Loop":false,"LoopCount":1,"OutputOffAtEnd":true,"Steps":[{"Output":false,"Output":true,"DwellSeconds":0}]}"#;
+        assert!(import_sequence(duplicate).is_err());
+    }
+    #[test]
+    fn managed_files_are_drafts_not_api_payloads() {
+        let flat = json!({"Loop":true,"LoopCount":3,"OutputOffAtEnd":true,"Steps":[
+            {"Name":"set","Voltage":5.5,"Current":null,"Output":true,"DwellSeconds":0.25},
+            {"Name":null,"Current":0.3,"DwellSeconds":1}
+        ]});
+        assert!(Plan::compile("sequence", &flat).is_err());
+        let mut bytes = vec![0xef, 0xbb, 0xbf];
+        bytes.extend(serde_json::to_vec(&flat).unwrap());
+        let mut draft = import_sequence(&bytes).unwrap();
+        assert_eq!(draft["groups"][0]["name"], "分组");
+        assert_eq!(draft["groups"][0]["steps"][1]["name"], "步骤");
+        let startup = Output { on: true, ..OFF };
+        let mut run = Plan::compile("sequence", &draft)
+            .unwrap()
+            .start(startup, None)
+            .unwrap();
+        for i in 0..6 {
+            let step = run.advance();
+            assert!(!step.restore);
+            assert_eq!(
+                step.target,
+                Some(Output {
+                    voltage: 5.5,
+                    current: if i == 0 { 1. } else { 0.3 },
+                    on: true
+                })
+            );
+            run.confirmed(step, Instant::now());
+        }
+        assert!(run.advance().restore);
+        assert_eq!(run.advance().target, Some(startup));
+        draft["groups"][0]["steps"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("output");
+        assert!(Plan::compile("sequence", &draft).is_err());
+    }
+    #[test]
+    fn grouped_file_rejects_mixed_versions_and_invalid_steps() {
+        let file = json!({"Version":2,"Loop":false,"LoopCount":1,"OutputOffAtEnd":false,
+            "Groups":[{"Name":"g","RepeatCount":2,"Steps":[{"DwellSeconds":1}]}]});
+        let import = |v: &Value| import_sequence(&serde_json::to_vec(v).unwrap());
+        let draft = import(&file).unwrap();
+        assert_eq!(Plan::compile("sequence", &draft).unwrap().count, 2);
+        for (path, value) in [
+            ("/Version", json!(3)),
+            ("/Groups/0/RepeatCount", json!(0)),
+            ("/Groups/0/Steps/0", Value::Null),
+            ("/Groups/0/Steps/0/DwellSeconds", json!(-1)),
+        ] {
+            let mut bad = file.clone();
+            *bad.pointer_mut(path).unwrap() = value;
+            assert!(import(&bad).is_err());
+        }
+        let mut mixed = file;
+        mixed["Steps"] = json!([]);
+        assert!(import(&mixed).is_err());
+        mixed.as_object_mut().unwrap().remove("Version");
+        assert!(import(&mixed).is_err());
+    }
+    #[test]
+    fn simulation_validates_snapshot_without_hardware_quantization() {
+        let p = defaults();
+        assert!(
+            Plan::compile("sequence", &p["sequence"])
+                .unwrap()
+                .start(OFF, None)
+                .is_err()
+        );
+        for bad in [
+            Output {
+                voltage: f64::NAN,
+                ..OFF
+            },
+            Output {
+                current: 10.01,
+                ..OFF
+            },
+            Output {
+                voltage: -0.1,
+                ..OFF
+            },
+        ] {
+            assert!(
+                Plan::compile("timer", &p["timer"])
+                    .unwrap()
+                    .start(bad, None)
+                    .is_err()
+            );
+        }
+        let mut sweep = p["sweep"].clone();
+        sweep["start"] = json!(1.00000000001);
+        let plan = || Plan::compile("sweep", &sweep).unwrap();
+        assert!(plan().start(OFF, Some(30000)).is_err());
+        let sim = plan()
+            .start(
+                Output {
+                    current: 0.12345,
+                    ..OFF
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            sim.advance().target,
+            Some(Output {
+                voltage: 1.00000000001,
+                current: 0.12345,
+                ..OFF
+            })
+        );
+    }
+    #[test]
+    fn hardware_sweep_rounds_generated_points_not_authored_inputs() {
+        let p = json!({"target":"Current","start":0.1,"stop":0.45,"step":0.1,"dwellSeconds":0,"outputOffAtEnd":true});
+        let mut r = Plan::compile("sweep", &p)
+            .unwrap()
+            .start(OFF, Some(30000))
+            .unwrap();
+        for current in [0.1, 0.2, 0.3, 0.4] {
+            let a = r.advance();
+            assert_eq!(a.target, Some(Output { current, ..OFF }));
+            r.confirmed(a, Instant::now());
+        }
+        assert_eq!(r.current(), Some("扫描 4/4 · 0.4 A"));
+        assert!(r.advance().restore);
+    }
+    #[test]
     fn bounded_drafts() {
         let mut p = defaults();
+        p["sequence"]["groups"][0]["steps"] =
+            json!([{"name":"hold","voltage":null,"current":null,"output":null,"dwellSeconds":0}]);
         p["sequence"]["loop"] = json!(true);
         p["sequence"]["loopCount"] = json!(10000);
         p["sequence"]["groups"][0]["repeatCount"] = json!(10000);
@@ -399,11 +706,11 @@ mod tests {
         };
         let end = Output { voltage: 4., ..set };
         let cycle = [
-            ("A · set", Some(set)),
-            ("A · hold", None),
-            ("A · set", Some(set)),
-            ("A · hold", None),
-            ("B · end", Some(end)),
+            ("A 1/2 · 1/2 · set", Some(set)),
+            ("A 1/2 · 2/2 · hold", None),
+            ("A 2/2 · 1/2 · set", Some(set)),
+            ("A 2/2 · 2/2 · hold", None),
+            ("B 1/1 · 1/1 · end", Some(end)),
         ];
         for (i, (label, target)) in cycle.into_iter().cycle().take(10).enumerate() {
             let cursor = (r.index, r.group, r.repeat, r.step);
@@ -421,7 +728,7 @@ mod tests {
             let dispatched = Instant::now();
             r.confirmed(step, dispatched);
             assert_eq!(r.index, i + 1);
-            assert_eq!(r.current().unwrap(), format!("{}/10 · {label}", i + 1));
+            assert_eq!(r.current().unwrap(), format!("{}/2 · {label}", i / 5 + 1));
             assert_eq!(r.expected, target.unwrap_or(before.0));
             assert_eq!(r.deadline, dispatched + Duration::from_secs(1));
         }
@@ -430,9 +737,53 @@ mod tests {
             assert!(restore.restore);
             assert_eq!(restore.target, Some(OFF));
             assert_eq!(r.expected, end);
-            assert_eq!(r.current(), Some("10/10 · B · end"));
+            assert_eq!(r.current(), Some("2/2 · B 1/1 · 1/1 · end"));
             assert_eq!((r.index, r.group, r.repeat, r.step), (10, 0, 0, 0));
         }
+    }
+    #[test]
+    fn countdown_and_point_history_follow_only_confirmed_steps() {
+        let mut p = defaults();
+        p["sequence"]["groups"][0]["steps"] = json!([
+            {"name":"private", "voltage":4., "current":null,"output":null,"dwellSeconds":1.25},
+            {"name":"hold", "voltage":null, "current":null,"output":null,"dwellSeconds":0.199}
+        ]);
+        let mut r = Plan::compile("sequence", &p["sequence"])
+            .unwrap()
+            .start(OFF, None)
+            .unwrap();
+        let at = Instant::now();
+        let first = r.advance();
+        assert!(r.current_step(at).is_none());
+        assert_eq!(
+            r.point_event(&first, at),
+            "序列 1/2 · 已确认设定 4 V / 1 A · 输出关 · 仿真"
+        );
+        r.confirmed(first, at);
+        assert!(
+            r.current_step(at + Duration::from_millis(250))
+                .unwrap()
+                .ends_with("剩余 1.0 s")
+        );
+        assert!(
+            r.current_step(at + Duration::from_secs(2))
+                .unwrap()
+                .ends_with("剩余 0.0 s")
+        );
+        assert_eq!(r.deadline, at + Duration::from_millis(1250));
+        let second = r.advance();
+        assert_eq!(r.point_event(&second, at), "序列 2/2 · 保持，无写入");
+        r.confirmed(second, r.deadline);
+        assert!(!r.current_step(r.deadline).unwrap().contains("剩余"));
+        let mut t = Plan::compile("timer", &p["timer"])
+            .unwrap()
+            .start(OFF, None)
+            .unwrap();
+        t.confirmed(t.advance(), at);
+        assert_eq!(
+            t.current_step(at + Duration::from_millis(300)).unwrap(),
+            "剩余 59.7 秒"
+        );
     }
     #[test]
     fn sweep_and_timer_only_start_on_confirmation() {
@@ -458,9 +809,9 @@ mod tests {
                 assert_eq!(r.deadline, deadline + Duration::from_secs(60));
                 assert!(r.advance().restore);
             } else {
-                assert_eq!(r.current(), Some("扫描 1/5 · 1.000"));
-                assert_eq!(r.expected.voltage, 1.);
-                assert_eq!(r.advance().target.unwrap().voltage, 2.);
+                assert_eq!(r.current(), Some("扫描 1/11 · 0 V"));
+                assert_eq!(r.expected.voltage, 0.);
+                assert_eq!(r.advance().target.unwrap().voltage, 0.5);
             }
         }
     }
@@ -468,7 +819,8 @@ mod tests {
     fn repeated_steps_and_restoration() {
         let mut p = defaults()["sequence"].clone();
         p["groups"][0]["repeatCount"] = json!(3);
-        p["groups"][0]["steps"][0]["voltage"] = json!(3.3);
+        p["groups"][0]["steps"] =
+            json!([{"name":"set","voltage":3.3,"current":null,"output":null,"dwellSeconds":1}]);
         let mut r = Plan::compile("sequence", &p)
             .unwrap()
             .start(OFF, None)

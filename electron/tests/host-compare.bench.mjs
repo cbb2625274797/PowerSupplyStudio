@@ -1,5 +1,5 @@
 // Windows offline comparison. Only the two explicit, isolated child processes are used.
-// node tests/host-compare.bench.mjs <managed PowerSupplyStudio.exe> <Rust PowerSupplyStudio.exe> [rounds]
+// node tests/host-compare.bench.mjs <baseline PowerSupplyStudio.exe> <Rust PowerSupplyStudio.exe> [rounds] [--replay] [--rust-baseline]
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -19,7 +19,10 @@ const percentile = (list, fraction) => [...list].sort((a, b) => a - b)[Math.ceil
 const median = list => percentile(list, 0.5);
 const round = value => Number(value.toFixed(3));
 const temp = mkdtempSync(join(tmpdir(), 'pss-host-comparison-'));
-const replayBench = process.argv[5] === '--replay';
+const flags = process.argv.slice(5);
+assert.ok(flags.every(flag => ['--replay', '--rust-baseline'].includes(flag)));
+const replayBench = flags.includes('--replay');
+const rustBaseline = flags.includes('--rust-baseline');
 const fileName = 'bench_400k.csv';
 if (replayBench) {
   // One canonical synthetic file for both children. Repeated leading timestamps
@@ -44,7 +47,7 @@ function memory(pid) {
   const m = JSON.parse(info);
   return { rssMiB: m.WorkingSet64 / 1048576, privateMiB: m.PrivateMemorySize64 / 1048576 };
 }
-async function measure(exe) {
+async function measure(exe, expectRust) {
   const home = mkdtempSync(join(temp, 'child-'));
   const env = { ...process.env, TEMP: home, TMP: home, LOCALAPPDATA: home, PSS_OFFLINE_RUNTIME_DIR: join(home, 'runtime') };
   delete env.DP200_API_TOKEN;
@@ -58,7 +61,8 @@ async function measure(exe) {
       exit.then(() => { throw Error('Isolated host exited before handshake'); })]);
     const prefix = 'PSS_ELECTRON_BOOTSTRAP ';
     assert.ok(line.startsWith(prefix));
-    const { endpoint, token } = JSON.parse(line.slice(prefix.length));
+    const { endpoint, token, rustTools } = JSON.parse(line.slice(prefix.length));
+    assert.equal(rustTools === true, expectRust, 'Unexpected host type; check --rust-baseline');
     const bootMs = performance.now() - start;
     assert.ok(/^http:\/\/127\.0\.0\.1:\d+\/?$/.test(endpoint) && /^[0-9a-f]{64}$/i.test(token));
     const get = async (path, body = undefined) => {
@@ -154,10 +158,10 @@ async function measure(exe) {
 }
 for (let n = 0; n < rounds; n++) {
   for (const i of n % 2 === 0 ? [0, 1] : [1, 0]) {
-    const sample = await measure(paths[i]);
+    const sample = await measure(paths[i], i === 1 || rustBaseline);
     results[i].push(sample);
-    console.log(JSON.stringify({ host: i ? 'Rust' : '.NET', round: n + 1, ...sample }));
+    console.log(JSON.stringify({ host: i ? 'Rust' : rustBaseline ? 'Rust baseline' : '.NET', round: n + 1, ...sample }));
   }
 }
 const summary = results.map(group => Object.fromEntries(Object.keys(group[0]).map(key => [key, median(group.map(row => row[key]))])));
-console.log(JSON.stringify({ rounds, medians: { managed: summary[0], rust: summary[1] } }));
+console.log(JSON.stringify({ rounds, medians: { [rustBaseline ? 'rustBaseline' : 'managed']: summary[0], rust: summary[1] } }));

@@ -41,7 +41,7 @@ writeFileSync(join(entry, 'entry.mjs'), "import './harness.mjs';\nimport '../stu
 const harness = ble ? './rust-ble-ui.harness.mjs' : './rust-electron.harness.mjs';
 copyFileSync(fileURLToPath(new URL(harness, import.meta.url)), join(entry, 'harness.mjs'));
 const result = spawnSync(join(copy, exe), [ble ? '--fake-ble-test' : '--no-hardware', '--user-data-dir=' + profile, '--disable-gpu'], {
-  cwd: ble ? join(resources, 'backend') : copy, windowsHide: true, encoding: 'utf8', timeout: ble ? 75000 : 45000, env,
+  cwd: ble ? join(resources, 'backend') : copy, windowsHide: true, encoding: 'utf8', timeout: 75000, env,
 });
 const report = join(home, 'result.json');
 if (!existsSync(report)) throw new Error('Missing Electron result: ' + (result.error?.message ?? result.status));
@@ -53,9 +53,13 @@ assert.equal(summary.visible, false);
 if (ble) {
   assert.equal(summary.ok, true);
   assert.ok(summary.staleChecks > 0 && summary.recovered && summary.downMs >= 0);
+  assert.equal(summary.legacy.draftImports, 1);
+  assert.equal(summary.legacy.originalFilesIntact, true);
 } else {
   assert.equal(summary.diagnostics, true);
   assert.equal(summary.tools, true);
+  assert.equal(summary.migration.exported, 225);
+  assert.equal(summary.migration.cleared, true);
 }
 const runtime = ble ? join(home, 'PowerSupplyStudio/runtime') : env.PSS_OFFLINE_RUNTIME_DIR;
 assert.ok(!existsSync(runtime) || !readdirSync(runtime).some(file => file.endsWith('.json')));

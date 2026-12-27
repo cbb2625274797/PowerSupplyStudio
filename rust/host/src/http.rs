@@ -1,16 +1,18 @@
 use super::*;
 use axum::{
     Json, Router,
-    body::to_bytes,
+    body::{Body, Bytes},
     extract::{Request, State},
     http::{HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
+use http_body_util::{BodyExt, Limited};
 use std::sync::{Arc, Mutex};
 use subtle::ConstantTimeEq;
 use tokio::sync::{Semaphore, oneshot};
 const CONTRACT: &str = include_str!("../../../Api/openapi.json");
 const MAX_BODY: usize = 65536;
+const TOO_BIG: Error = Error(413, "body_too_large");
 pub struct Call {
     pub method: String,
     pub path: String,
@@ -187,6 +189,11 @@ impl<'de> Deserialize<'de> for Unique {
         d.deserialize_any(Strict)
     }
 }
+pub(super) fn unique_json(bytes: &[u8]) -> Result<Value> {
+    serde_json::from_slice::<Unique>(bytes)
+        .map(|v| v.0)
+        .map_err(|_| INVALID)
+}
 fn header<'a>(h: &'a HeaderMap, k: &str) -> Result<&'a str> {
     let mut vs = h.get_all(k).iter();
     let value = vs
@@ -215,9 +222,33 @@ async fn route(State(s): State<Arc<Server>>, r: Request) -> Response {
     );
     response
 }
+// Returning 413 with unread bytes can reset a Windows loopback socket while
+// the client is still sending. Discard a bounded tail without buffering it,
+// accepting the request, or waiting on the device worker.
+async fn reject_body(body: &mut Body) -> Error {
+    let discard = async {
+        let mut remaining = 2 * MAX_BODY;
+        while let Some(Ok(frame)) = body.frame().await {
+            remaining = remaining.saturating_sub(frame.data_ref().map_or(0, Bytes::len));
+            if remaining == 0 {
+                break;
+            }
+        }
+    };
+    let _ = tokio::time::timeout(Duration::from_millis(150), discard).await;
+    TOO_BIG
+}
+async fn read_body(mut body: Body) -> Result<Bytes> {
+    let read = Limited::new(&mut body, MAX_BODY).collect();
+    match tokio::time::timeout(Duration::from_secs(4), read).await {
+        Ok(Ok(bytes)) => Ok(bytes.to_bytes()),
+        Ok(Err(_)) => Err(reject_body(&mut body).await),
+        Err(_) => Err(INVALID),
+    }
+}
 async fn handle(s: Arc<Server>, r: Request) -> Result<Response> {
     use std::hash::BuildHasher;
-    let (p, body) = r.into_parts();
+    let (p, mut body) = r.into_parts();
     let h = &p.headers;
     let method = p.method.to_string();
     let path = p.uri.path().to_owned();
@@ -255,12 +286,11 @@ async fn handle(s: Arc<Server>, r: Request) -> Result<Response> {
             ensure(!v.is_empty() && query.insert(k, v).is_none())?;
         }
     }
-    let too_big = Error(413, "body_too_large");
     if header(h, "content-length")?
         .parse::<usize>()
         .is_ok_and(|n| n > MAX_BODY)
     {
-        return Err(too_big);
+        return Err(reject_body(&mut body).await);
     }
     let body = if write {
         let origin = header(h, "origin")?;
@@ -289,10 +319,7 @@ async fn handle(s: Arc<Server>, r: Request) -> Result<Response> {
         {
             return Err(Error(400, "idempotency_key_required"));
         }
-        let bytes = tokio::time::timeout(Duration::from_secs(4), to_bytes(body, MAX_BODY))
-            .await
-            .map_err(|_| INVALID)?
-            .map_err(|_| too_big)?;
+        let bytes = read_body(body).await?;
         let fingerprint = s.hasher.hash_one((&method, &path, &bytes));
         let mut keys = s.keys.lock().map_err(|_| UNAVAILABLE)?;
         if let Some(old) = keys.get(key) {
@@ -310,19 +337,11 @@ async fn handle(s: Arc<Server>, r: Request) -> Result<Response> {
         }
         keys.insert(key.into(), fingerprint);
         drop(keys);
-        let v = serde_json::from_slice::<Unique>(&bytes)
-            .map_err(|_| INVALID)?
-            .0;
+        let v = unique_json(&bytes)?;
         ensure(v.is_object())?;
         v
     } else {
-        ensure(
-            tokio::time::timeout(Duration::from_secs(4), to_bytes(body, MAX_BODY))
-                .await
-                .map_err(|_| INVALID)?
-                .map_err(|_| too_big)?
-                .is_empty(),
-        )?;
+        ensure(read_body(body).await?.is_empty())?;
         if path == "/openapi.json" {
             ensure(query.is_empty())?;
             return Ok((
@@ -415,7 +434,7 @@ fn cached_read(call: &Call) -> bool {
                 | "trigger/captures"
                 | "trigger/samples"
         ),
-        "DESKTOP" => call.path == "snapshot",
+        "DESKTOP" => matches!(call.path.as_str(), "snapshot" | "log-page"),
         _ => false,
     }
 }
@@ -468,6 +487,7 @@ fn execute_queued(
 pub struct Desktop {
     tx: mpsc::SyncSender<Job>,
     gate: Interlock,
+    managed_sequence: Option<PathBuf>,
 }
 impl Desktop {
     pub fn handle(&self, line: &str) -> Option<Value> {
@@ -485,6 +505,18 @@ impl Desktop {
     fn submit(&self, mut request: Value) -> Result<Value> {
         exact(&request, &["id", "command", "body"])?;
         let command = string(&request, "command")?;
+        // Read the one managed default file only on explicit import. Keep
+        // disk/JSON work off the device worker and never install or run it.
+        if command == "managed-sequence" {
+            exact(&request["body"], &[])?;
+            let path = self.managed_sequence.as_deref().ok_or(UNAVAILABLE)?;
+            let bytes = data::read_bounded(path, 1024 * 1024)?;
+            let draft = automation::import_sequence(&bytes)?;
+            if serde_json::to_vec(&draft).map_err(|_| INVALID)?.len() > MAX_BODY {
+                return Err(TOO_BIG);
+            }
+            return Ok(draft);
+        }
         ensure(matches!(
             command,
             "snapshot"
@@ -492,6 +524,7 @@ impl Desktop {
                 | "resume-measure"
                 | "simulation-stop"
                 | "simulation-load"
+                | "log-page"
                 | "clear-host-logs"
         ))?;
         let path = command.to_owned();
@@ -520,6 +553,7 @@ pub fn router(
     mut engine: engine::Engine,
 ) -> (Router, std::thread::JoinHandle<()>, impl FnOnce(), Desktop) {
     let recordings = engine.recordings.clone();
+    let managed_sequence = engine.managed_sequence();
     let interlock = engine.interlock.clone();
     let stop_signal = interlock.clone();
     let stop = move || stop_signal.stop();
@@ -554,6 +588,7 @@ pub fn router(
     let desktop = Desktop {
         tx: tx.clone(),
         gate: interlock.clone(),
+        managed_sequence,
     };
     let state = Server {
         interlock,
@@ -625,14 +660,23 @@ mod tests {
         let (presets, preset_reply) = queued("GET", "dp200/presets", &sid);
         let (state, state_reply) = queued("GET", "state", &sid);
         let (diagnostics, diag_reply) = queued("DESKTOP", "snapshot", &sid);
+        let (mut logs, logs_reply) = queued("DESKTOP", "log-page", &sid);
+        logs.call.body = json!({"cursor":0});
         let (edit, edit_reply) = queued("PUT", "control/output", &sid);
         let deadline = edit.deadline;
-        for job in [state, diagnostics, edit] {
+        for job in [state, diagnostics, logs, edit] {
             tx.send(job).unwrap();
         }
         let next = execute_queued(presets, &mut e, Some(&rx)).unwrap();
         assert_eq!(next.deadline, deadline);
         assert_eq!(next.call.path, "control/output");
+        let history = logs_reply
+            .blocking_recv()
+            .unwrap()
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(history["entries"].as_array().unwrap().len(), 2);
         assert_eq!(
             preset_reply
                 .blocking_recv()
@@ -663,6 +707,7 @@ mod tests {
             ("GET", "dp200/presets"),
             ("GET", "dp200/details"),
             ("DESKTOP", "stop-measure"),
+            ("DESKTOP", "clear-host-logs"),
             ("POST", "automation/run"),
         ] {
             assert!(!cached_read(&queued(method, path, &sid).0.call));
@@ -743,6 +788,35 @@ mod tests {
         assert_eq!(state["outputOn"], false);
         assert_eq!(state["isAutomationRunning"], false);
         assert!(!e.interlock.admitted(generation, false, true));
+    }
+    #[test]
+    fn import_default_sequence_is_read_only_and_never_queues_a_device_job() {
+        let root = std::env::temp_dir().join(id());
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("sequence.json");
+        let (tx, rx) = mpsc::sync_channel(0);
+        let desktop = Desktop {
+            tx,
+            gate: Interlock::default(),
+            managed_sequence: Some(path.clone()),
+        };
+        let request = || json!({"id":id(),"command":"managed-sequence","body":{}});
+        assert!(desktop.submit(request()).is_err());
+        let mut file = json!({"Loop":false,"LoopCount":1,"OutputOffAtEnd":true,
+            "Steps":[{"Output":true,"Voltage":3.3,"Name":"导入测试","DwellSeconds":1}]});
+        let raw = serde_json::to_vec(&file).unwrap();
+        std::fs::write(&path, &raw).unwrap();
+        let result = desktop.submit(request()).unwrap();
+        assert_eq!(result["groups"][0]["steps"][0]["name"], "导入测试");
+        assert_eq!(std::fs::read(&path).unwrap(), raw);
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        let mut invalid = request();
+        invalid["body"]["fileName"] = json!("other.json");
+        assert_eq!(desktop.submit(invalid), Err(INVALID));
+        file["Steps"] = json!(vec![file["Steps"][0].clone(); 900]);
+        std::fs::write(&path, file.to_string()).unwrap();
+        assert_eq!(desktop.submit(request()), Err(Error(413, "body_too_large")));
+        assert!(rx.try_recv().is_err());
     }
     #[test]
     fn reject_duplicates() {

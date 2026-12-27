@@ -1,6 +1,6 @@
 # Power Supply Studio · Electron
 
-Electron provides the main Windows UI. React and TypeScript implement the six pages plus a separate diagnostic window, while **two small utility windows remain native**. The .NET 10 host runs a WPF dispatcher without a window by default. It owns BLE, DP200 transactions, telemetry and automation.
+Electron provides the main Windows UI. React and TypeScript implement six pages and a separate diagnostic window. The default .NET 10 host uses WPF for two optional tools. The [Rust candidate](../rust/host/README.md) keeps both tools in Electron.
 
 See the [root README](../README.md) for the overall architecture, features, safety model and verification commands.
 
@@ -20,7 +20,8 @@ Brightness, screen timeout and key volume can be saved with output on. System pr
 
 - Edit a sequence, voltage/current sweep or timer. Sequence groups repeat before advancing; the outer loop repeats the group list. Fold, duplicate, delete or reorder groups and steps. Drag a step onto another group header to append it. Blank voltage/current fields retain their values; output can hold, turn on or turn off. A timer does not turn output on.
 - **Local storage:** `renderer/src/automation/library.ts` keeps a recovery copy per program type and up to 32 named sequences in `localStorage`. Save under a new name, overwrite, load or delete a library entry. Deleting an entry keeps the current draft. Restoring a program does not send or run it.
-- **JSON files:** Only sequences support import/export. Import accepts UTF-8 JSON up to 8 MiB, either PascalCase `Version: 2` with `Groups` or unversioned `Steps` converted to one group. It validates the file and replaces the editor draft only. Export downloads the current grouped, version 2 sequence as `sequence.json`. File handling stays in the renderer, not the HTTP API.
+- **JSON files:** Only sequences support import/export. Import accepts UTF-8 JSON up to 8 MiB, either PascalCase `Version: 2` with `Groups` or unversioned `Steps` converted to one group. It validates the file and replaces the editor draft only. Export downloads the current grouped, version 2 sequence as `sequence.json`. The file picker and export stay in the renderer.
+- **Rust 迁移 3:** Clicking **读取 .NET 序列** asks the host to read only the legacy default `sequence.json` via private IPC (1 MiB source, 64 KiB normalized). It replaces the draft without saving, sending or running it. This option is unavailable with `--no-hardware`.
 - **Host and run:** Clicking Run applies the current editor draft directly: if the host in-memory program differs, it writes that program, verifies the readback, and then starts once. There is no separate save-before-run step. Load host snapshot brings the host version back into the editor. The host request limit is 64 KiB, independent of the import limit. Run requires a controllable, fault-free live session with telemetry. Editing locks while running; the page shows progress, readings and events. Normal completion attempts to restore the starting setpoints and output state. Manual stop or failure attempts shutdown instead. Emergency shutdown is a separate action.
 
 ## Trigger, simulation and logs
@@ -29,17 +30,17 @@ Trigger observes live hardware or host simulation, never replay, and does not co
 
 Dashboard preview synthesizes data locally, even without a host. It does not run host automation or write recordings. For a live software session, stop scanning and replay, disconnect hardware, then choose **设备 → 启动仿真**. Host simulation supports output control, automation, triggers and recording. The Device page also sets simulated OVP/OCP/OPP and clears simulated faults. Preview does not disable host startup scanning; use `--no-hardware` to block BLE.
 
-### Diagnostic window and two native tools
+### Diagnostic window and host-specific tools
 
-The Device page opens an Electron diagnostic window (`diagnostics.html`, `preload-diagnostics.ts`). It shows device identity, read-only GATT services/characteristics and recent TX/RX frames, and can stop/resume DP200 acquisition monitoring without disconnecting Bluetooth or changing output. It uses a private named pipe (`DiagnosticPipe.cs`, current-user only) instead of adding HTTP routes. Legacy manual GATT writes and raw frame sending are not included.
+Both hosts support an Electron diagnostic window and stopping/resuming monitoring without turning off output. Neither exposes arbitrary GATT writes or raw frame sending.
 
-| Electron entry point | Tool |
-| --- | --- |
-| 设备 → 打开设备诊断窗口 | Electron window: identity, read-only GATT list, TX/RX frames, stop/resume monitoring. |
-| 设备 → 负载设置与结束仿真 | Native simulation load (`simulation`): apply constant-resistance, pulse or staircase loads to the active simulation, or end it. |
-| 系统 → 完整日志与清空 | Native runtime log (`log`): view the latest 1,000 entries or clear the log. |
+| Entry | Rust candidate · 迁移 3 | .NET 10 |
+| --- | --- | --- |
+| 设备 → 设备诊断 | SDK status, data age and recovery counters over child stdio | Read-only GATT list and recent TX/RX frames via `DiagnosticPipe.cs` |
+| 设备 → 宿主仿真 | Inline constant-resistance, pulse and staircase controls; load changes blocked during recording, automation or a latched fault | WPF simulation tool (`simulation`) |
+| 系统 → 事件日志 | Search and filter 1,000 entries, export all matching sanitized rows as UTF-8 TXT, or clear | 200 entries inline; WPF tool (`log`) for 1,000 entries and clearing |
 
-`window.pss.openDesktopTool` passes an allow-listed tool ID to `main.ts` for simulation and log. Main writes a fixed command to child stdin; `../ElectronToolPipe.cs` dispatches to `../DesktopToolWindows.cs`. `window.pss.openDiagnostics` opens the Electron diagnostic window, which talks to main via `pss:diag-command`.
+`RuntimeLog.tsx` polls only on the System page and displays 50 rows per page. With `logHistory`, `src/hostLogs.ts` caches incremental `log-page` replies (up to 100 per request) per host process. Older hosts use HTTP `GET /api/v1/logs` (maximum 200). Only .NET uses `window.pss.openDesktopTool` to dispatch WPF commands via `ElectronToolPipe.cs`.
 
 ## Development and packaging
 

@@ -27,16 +27,19 @@ try {
   const first = await Promise.race([once(lines, 'line', { signal: AbortSignal.timeout(8000) }), exit.then(() => { throw Error('Host exited before bootstrap'); })]);
   const prefix = 'PSS_ELECTRON_BOOTSTRAP ';
   assert.ok(first[0].startsWith(prefix));
-  const { endpoint, token, instanceId, rustTools } = JSON.parse(first[0].slice(prefix.length));
+  const { endpoint, token, instanceId, rustTools, logHistory, managedSequence } = JSON.parse(first[0].slice(prefix.length));
   assert.match(endpoint, /^http:\/\/127\.0\.0\.1:\d+\/?$/);
   assert.ok(/^[0-9a-f]{64}$/i.test(token));
   assert.match(instanceId, /^[0-9a-f]{32}$/);
   assert.equal(rustTools, true);
+  assert.equal(logHistory, true);
+  assert.equal(managedSequence, false);
   async function desktop(command, body = {}, ok = true) {
     const id = randomUUID().replaceAll('-', '');
     const response = once(lines, 'line', { signal: AbortSignal.timeout(5000) });
     child.stdin.write('PSS_ELECTRON_TOOL ' + JSON.stringify({ id, command, body }) + '\n');
     const [line] = await response;
+    assert.ok(Buffer.byteLength(line) < 256 * 1024);
     const prefix = 'PSS_ELECTRON_TOOL_REPLY ';
     assert.ok(line.startsWith(prefix));
     const reply = JSON.parse(line.slice(prefix.length));
@@ -54,9 +57,17 @@ try {
   async function call(method, name, body, status = 200, extra = {}) {
     const path = name.startsWith('/') ? name : '/api/v1/' + name;
     const headers = { Authorization: 'Bearer ' + token, ...(method === 'GET' ? {} : { 'Content-Type': 'application/json', 'Idempotency-Key': randomUUID() }), ...extra };
-    const response = await fetch(new URL(path, endpoint), { method, headers, redirect: 'error', signal: AbortSignal.timeout(8000),
-      body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body) });
-    const value = await response.json();
+    let response, value;
+    try {
+      const stream = body instanceof ReadableStream;
+      response = await fetch(new URL(path, endpoint), { method, headers, redirect: 'error', signal: AbortSignal.timeout(8000),
+        ...(stream && { duplex: 'half' }),
+        body: stream || body === undefined || typeof body === 'string' ? body : JSON.stringify(body) });
+      value = await response.json();
+    } catch (error) {
+      throw new Error(method + ' ' + path.split('?')[0] + ' expecting ' + status + ': '
+        + (error.cause?.code ?? error.name) + ' after ' + count + ' successful checks');
+    }
     assert.equal(response.status, status, method + ' ' + name + ' expected ' + status + ' received ' + response.status + ' ' + (value.code ?? ''));
     assert.equal(response.headers.get('cache-control'), 'no-store');
     assert.match(response.headers.get('x-request-id'), /^[0-9a-f]{32}$/);
@@ -97,12 +108,36 @@ try {
   assert.equal(initial[1].sample, null);
   assert.equal(initial[3].presets.length, 10);
   assert.equal(initial[6].length, 0);
+  assert.deepEqual(initial[5].sequence.groups[0].steps, []);
+  assert.deepEqual(await desktop('log-page', { cursor: 0 }), { oldest: 0, end: 1, entries: initial[8] });
+  for (const body of [{}, { cursor: 0, limit: 10 }, { cursor: -1 }, { cursor: 1.5 }, { cursor: '0' }, { cursor: 2 }]) {
+    assert.equal(await desktop('log-page', body, false), 'invalid_request');
+  }
+  assert.equal(await desktop('managed-sequence', {}, false), 'unavailable');
+  assert.equal(await desktop('managed-sequence', { path: 'arbitrary.json' }, false), 'invalid_request');
+  await get('logs?limit=201', 422);
+  await get('log-page', 404);
+  await get('managed-sequence', 404);
   await call('GET', 'state', undefined, 401, { Authorization: '' });
   await call('GET', 'state', undefined, 403, { Cookie: 'test=1' });
   await call('POST', 'simulation/start', {}, 403, { Origin: 'https://test.invalid' });
   await call('POST', 'simulation/start', {}, 400, { 'Idempotency-Key': 'short' });
   await call('POST', 'simulation/start', {}, 415, { 'Content-Type': 'text/plain' });
-  await post('simulation/start', { extra: 'x'.repeat(65536) }, 413);
+  for (const size of [65536, 65537, 100000]) {
+    // Whitespace + {} would be a valid start if an oversized body slipped through.
+    const payload = '{}'.padEnd(size);
+    const status = size === 65536 ? 422 : 413;
+    const fixed = await post('simulation/start', size === 65536 ? '{"extra":1}'.padEnd(size) : payload, status);
+    assert.equal(fixed.code, size === 65536 ? 'invalid_request' : 'body_too_large');
+    if (size > 65536) {
+      const stream = new ReadableStream({ start(controller) {
+        for (let i = 0; i < size; i += 8192) controller.enqueue(Buffer.from(payload.slice(i, i + 8192)));
+        controller.close();
+      } });
+      assert.equal((await post('simulation/start', stream, 413)).code, 'body_too_large');
+    }
+    assert.equal((await get('state')).sourceKind, 'none');
+  }
   await post('simulation/start', { extra: true }, 422);
   await get('/openapi.json?extra=true', 422);
   await post('simulation/start', '{"x":1,"x":2}', 422);
@@ -158,6 +193,8 @@ try {
   await put('trigger/config', rule, 409);
   await post('trigger/disarm', sid);
   await post('recording/start', sid);
+  assert.equal(await desktop('simulation-load', { ...sid, profile: 2, ohms: 2 }, false), 'recording_active');
+  assert.deepEqual((await get('state')).simulationLoad, { profile: 0, ohms: 10 });
   await post('trigger/arm', sid);
   await delay(100);
   await put('control/output', { ...sid, enabled: true });
@@ -186,13 +223,13 @@ try {
   const programs = initial[5];
   await put('automation/programs/sequence', { ...programs.sequence, groups: [] });
   await post('automation/run', { ...sid, program: 'sequence' }, 422);
+  programs.sequence.groups[0].steps = [{ name: '恒压', voltage: 3, current: 0.8, output: true, dwellSeconds: 0.08 }];
   for (const badName of [' ', 'x'.repeat(65)]) {
     const bad = structuredClone(programs.sequence);
     bad.groups[0].steps[0].name = badName;
     await put('automation/programs/sequence', bad, 422);
   }
   programs.timer.totalSeconds = 0.08;
-  programs.sequence.groups[0].steps = [{ name: '恒压', voltage: 3, current: 0.8, output: true, dwellSeconds: 0.08 }];
   programs.sweep = { target: 'Voltage', start: 2, stop: 3, step: 0.5, dwellSeconds: 0.04, outputOffAtEnd: true };
   for (const [kind, program] of Object.entries(programs)) {
     const savedPrograms = await put('automation/programs/' + kind, program);
@@ -207,6 +244,16 @@ try {
   }
   await put('automation/programs/timer', { totalSeconds: 5, outputOffAtEnd: false });
   await post('automation/run', { ...sid, program: 'timer' });
+  const running = await until(async () => {
+    const status = await get('automation');
+    return status.currentStep && status;
+  }, 'timer countdown');
+  assert.equal(running.status, '定时运行中');
+  assert.match(running.currentStep, /^剩余 [0-5]\.\d 秒$/);
+  assert.equal(running.events.at(-1).message, '定时 5 s · 保持，无写入');
+  assert.equal(running.events.filter(e => e.message.startsWith('扫描 ')).length, 3);
+  assert.ok(!(await get('logs')).some(e => e.message.startsWith('扫描 ')));
+  assert.equal(await desktop('simulation-load', { ...sid, profile: 2, ohms: 2 }, false), 'busy');
   await put('control/output', { ...sid, enabled: false }, 409);
   assert.equal((await post('automation/stop', sid)).state.outputOn, false);
   await put('control/output', { ...sid, enabled: true });
@@ -220,6 +267,7 @@ try {
   const protectedSample = (await get('telemetry/latest')).sample;
   assert.deepEqual([protectedSample.voltage, protectedSample.current, protectedSample.power, protectedSample.outputOn], [0, 0, 0, false]);
   assert.equal((await put('control/output', { ...sid, enabled: true }, 409)).code, 'fault_latched');
+  assert.equal(await desktop('simulation-load', { ...sid, profile: 2, ohms: 2 }, false), 'fault_latched');
   await post('control/fault/clear', sid);
   // Replay is a read-only telemetry overlay, not a disconnect or an output command.
   await put('control/limits', { ...sid, ovp: 6, ocp: 3, opp: 10 });
@@ -265,9 +313,18 @@ try {
   assert.equal(finished.replayFileName, null);
   assert.equal((await get('telemetry/latest')).sample, null);
   assert.ok((await get('logs')).some(row => row.message === 'CSV 回放已结束'));
+  const beforeClear = await desktop('log-page', { cursor: 0 });
+  assert.deepEqual(beforeClear.entries, await get('logs'));
   await desktop('clear-host-logs');
   assert.equal((await get('logs')).length, 0);
+  assert.deepEqual(await desktop('log-page', { cursor: 0 }), { oldest: beforeClear.end, end: beforeClear.end, entries: [] });
   assert.equal((await get('state')).sourceKind, 'none');
+  const manual = (await post('simulation/start')).state;
+  assert.equal(manual.outputOn, false);
+  const pair = { expectedSessionId: manual.sessionId, voltage: 7.125, current: 0.65 };
+  await put('control/setpoints', pair);
+  assert.equal((await get('settings')).voltageSetpoint, pair.voltage);
+  assert.equal((await desktop('simulation-stop', { expectedSessionId: manual.sessionId })).state.sourceKind, 'none');
   assert.deepEqual([...paths].filter(r => !seen.has(r)), []);
   console.log('PASS: ' + count + ' HTTP requests, ' + paths.size + ' contract routes covered including offline rejections.');
 } finally {
@@ -279,3 +336,9 @@ try {
   assert.ok(!existsSync(join(home, 'runtime')) || !readdirSync(join(home, 'runtime')).some(f => f.endsWith('.json')));
   console.log('Child exit and private registry cleanup confirmed. Test directory:', home);
 }
+const stores = readdirSync(home).filter(name => /^pss-offline-[a-f0-9]{32}$/.test(name));
+assert.equal(stores.length, 1);
+const savedPreferences = JSON.parse(readFileSync(join(home, stores[0], 'settings.rust.json'), 'utf8'));
+assert.deepEqual([savedPreferences.voltageSetpoint, savedPreferences.currentSetpoint], [7.125, 0.65]);
+assert.ok(!Object.hasOwn(savedPreferences, 'outputOn') && !Object.hasOwn(savedPreferences, 'checkpoint'));
+console.log('Shutdown preferences: confirmed manual simulation pair persisted, no output switch.');

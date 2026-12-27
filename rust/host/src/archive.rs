@@ -173,3 +173,49 @@ pub fn recent(dir: &Path, legacy: Option<PathBuf>) -> VecDeque<Capture> {
     retained.sort_by_key(|c| std::cmp::Reverse(c.meta.triggered_at));
     retained.into()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn managed_capture_pair_restores_with_utc_stem_and_tick_precision() {
+        let root = std::env::temp_dir().join(format!("pss-archive-{}", id()));
+        let dir = root.join("legacy");
+        fs::create_dir_all(&dir).unwrap();
+        let stem = "capture_20260102_030405_133_00112233445566778899aabbccddeeff";
+        let metadata = r#"{
+            "id":"00112233-4455-6677-8899-aabbccddeeff",
+            "sessionId":"test","reason":"Current",
+            "triggeredAt":"2026-01-02T11:04:05.1334567+08:00",
+            "completedAt":"2026-01-02T11:04:05.1334568+08:00",
+            "triggerIndex":0,"preTriggerComplete":true,"postTriggerComplete":true,
+            "incompleteReason":null,
+            "csvFileName":"capture_20260102_030405_133_00112233445566778899aabbccddeeff.csv",
+            "sampleCount":2,"sourceKind":"replay",
+            "configuration":{"matchMode":"Any","conditions":[{"signal":"Current",
+                "comparison":"GreaterThan","threshold":1.0000076293945312,
+                "upperThreshold":0,"durationMilliseconds":0,"enabled":true}],
+                "preTriggerSeconds":0,"postTriggerSeconds":1E-07,"singleShot":true,"autoSave":true}
+        }"#;
+        let csv = concat!(
+            "timestamp_utc,voltage_V,current_A,power_W,temperature_C,energy_Wh,capacity_Ah,output_on,mode\r\n",
+            "2026-01-02T03:04:05.1334567+00:00,1.0000076293945312,2,2,26,0,0,true,Cv\r\n",
+            "2026-01-02T03:04:05.1334568+00:00,1,2,2,26,0,0,true,Cc\r\n"
+        );
+        let path = dir.join(format!("{stem}.json"));
+        fs::write(&path, metadata).unwrap();
+        fs::write(dir.join(format!("{stem}.csv")), csv).unwrap();
+        assert!(Capture::load(&path, 1).is_err());
+        let restored = recent(&root.join("local"), Some(dir));
+        assert_eq!(restored.len(), 1);
+        let c = &restored[0];
+        assert_eq!(c.rows[0].timestamp, c.meta.triggered_at);
+        assert_eq!(Some(c.rows[1].timestamp), c.meta.completed_at);
+        assert_eq!(c.rows[0].voltage, 1. + 1. / 131072.);
+        assert_eq!(
+            c.meta.view()["configuration"]["conditions"][0]["threshold"],
+            c.rows[0].voltage
+        );
+    }
+}

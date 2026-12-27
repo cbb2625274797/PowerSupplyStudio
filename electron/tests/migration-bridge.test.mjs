@@ -23,6 +23,7 @@ function compile(file, suffix = '') {
 }
 
 const shared = compile('src/shared/pss.ts')({});
+const hostLogs = compile('src/hostLogs.ts')({});
 const loadMain = compile('main.ts', '\nexport { registerIpcHandlers, hostController, HttpHostBridge };');
 const loadPreload = compile('preload.ts');
 const sessionId = 'a'.repeat(32);
@@ -72,6 +73,7 @@ function fixture(t, ...replies) {
   };
   const imports = {
     electron, './src/shared/pss': shared, './src/agentAccess': {},
+    './src/hostLogs': hostLogs,
     // Dedicated DP200 transactions are outside these migration tests.
     './src/dp200Bridge': { createDp200Bridge: () => ({}) },
     'node:path': { default: { dirname: () => '/offline' } }, 'node:url': { fileURLToPath: () => '/offline/main.js' },
@@ -228,6 +230,17 @@ test('会话预检期间宿主被替换时，取消关断而不调用旧桥接',
   f = fixture(t, () => { f.controller.bridge = {}; return state; });
   await assert.rejects(f.api.emergencyStop(sessionId), /宿主已切换/);
   assert.deepEqual(f.routes(), [getState]);
+});
+
+test('自动化：首读含程序，倒计时轮询只读状态，不重复传输完整草稿', async t => {
+  const status = { isRunning: true, progress: 0.25, status: '定时运行中', currentStep: '剩余 3.0 秒', events: [] };
+  const f = fixture(t, { body: status }, programs, { body: { ...status, progress: 0.5, currentStep: '剩余 2.0 秒' } });
+  assert.deepEqual((await f.api.getAutomation()).programs, programs);
+  const tick = await f.api.getAutomation(true);
+  assert.equal(tick.programs, null);
+  assert.equal(tick.progress, 0.5);
+  assert.equal(tick.currentStep, '剩余 2.0 秒');
+  assert.deepEqual(f.routes(), ['GET /api/v1/automation', getPrograms, 'GET /api/v1/automation']);
 });
 
 // Program consistency uses the production deep comparison, not a copied comparator.
@@ -570,6 +583,8 @@ test('IPC 边界：外部页面或子框架不能执行迁移动作、读取捕�
     await assert.rejects(f.api.emergencyStop(sessionId), /不受信任/);
     await assert.rejects(f.api.getTriggerSamples(captureId, 0, 1), /不受信任/);
     await assert.rejects(f.api.openDesktopTool('log'), /不受信任/);
+    await assert.rejects(f.api.getLogs(), /不受信任/);
+    await assert.rejects(f.api.readManagedSequence(), /不受信任/);
     assert.deepEqual(f.routes(), []);
     assert.deepEqual(f.writes, []);
   }
@@ -674,4 +689,142 @@ test('Rust：仿真负载回读不一致不算成功，不重新派发', async t
   await assert.rejects(change, /未确认/);
   assert.deepEqual(f.routes(), [getState]);
   assert.equal(f.writes.length, 1);
+});
+
+function migrate(f) {
+  f.controller.consumeBootstrapLine('PSS_ELECTRON_BOOTSTRAP ' + JSON.stringify({ endpoint, token: fakeToken,
+    rustTools: true, logHistory: true, managedSequence: true }));
+}
+const log = i => ({ timestamp: '2026-12-27T12:23:45.1234567Z', level: 'INFO', message: '事件 ' + i });
+
+test('Rust 日志：一次读满 1000 条后只取增量，滚动与清空不重复或串宿主', async t => {
+  const f = rustFixture(t);
+  migrate(f);
+  const read = f.api.getLogs(), sharedRead = f.api.getLogs();
+  for (let n = 0; n < 10; n++) {
+    const req = await f.next(n);
+    assert.equal(req.command, 'log-page');
+    assert.deepEqual(req.body, { cursor: n ? 20 + n * 100 : 0 });
+    f.reply(req.id, { oldest: 20, end: 1020, entries: Array.from({ length: 100 }, (_, i) => log(20 + 100*n + i)) });
+  }
+  const rows = await read;
+  assert.deepEqual(await sharedRead, rows);
+  assert.equal(rows.length, 1000);
+  assert.match(rows.at(0).id, /^\d+:20$/);
+  assert.equal(rows.at(-1).message, '事件 1019');
+  const update = f.api.getLogs();
+  const req = await f.next(10);
+  assert.deepEqual(req.body, { cursor: 1020 });
+  f.reply(req.id, { oldest: 21, end: 1021, entries: [log(1020)] });
+  const updated = await update;
+  assert.equal(updated.length, 1000);
+  assert.equal(updated[0].id, rows[1].id);
+  assert.match(updated.at(-1).id, /:1020$/);
+  const clear = f.api.getLogs();
+  f.reply((await f.next(11)).id, { oldest: 1022, end: 1023, entries: [log(1022)] });
+  assert.deepEqual((await clear).map(x => x.message), ['事件 1022']);
+  const stale = f.api.getLogs();
+  const old = await f.next(12);
+  migrate(f);
+  f.reply(old.id, { oldest: 1022, end: 1023, entries: [] });
+  await assert.rejects(stale, /未确认/);
+  const next = f.api.getLogs();
+  const fresh = await f.next(13);
+  assert.deepEqual(fresh.body, { cursor: 0 });
+  f.reply(fresh.id, { oldest: 0, end: 1, entries: [log(0)] });
+  assert.deepEqual((await next).map(x => x.message), ['事件 0']);
+  assert.equal(f.writes.length, 14);
+  assert.deepEqual(f.routes(), []);
+});
+
+test('Rust 日志：渲染进程只收增量；过期或进程切换后重取，同游标不串行', async t => {
+  const f = rustFixture(t);
+  migrate(f);
+  await assert.rejects(f.api.getLogs(1), /日志游标/);
+  await assert.rejects(f.api.getLogs('x'.repeat(41)), /日志游标/);
+  let n = 0;
+  async function poll(id, oldest, end, entries) {
+    const read = f.api.getLogs(id);
+    f.reply((await f.next(n++)).id, { oldest, end, entries });
+    return read;
+  }
+  const first = await poll('', 0, 2, [log(0), log(1)]);
+  assert.equal(first.append, false);
+  const last = first.entries.at(-1).id;
+  assert.equal(await poll(last, 0, 2, []), null);
+  const diff = await poll(last, 0, 3, [log(2)]);
+  assert.equal(diff.append, true);
+  assert.deepEqual(diff.entries.map(x => x.message), ['事件 2']);
+  const expired = await poll(last, 4, 5, [log(4)]);
+  assert.equal(expired.append, false);
+  assert.deepEqual(expired.entries.map(x => x.message), ['事件 4']);
+  migrate(f);
+  const restarted = await poll(last, 0, 2, [log(0), log(1)]);
+  assert.equal(restarted.append, false);
+  assert.notEqual(restarted.entries.at(-1).id, last);
+  assert.deepEqual(f.routes(), []);
+});
+
+test('Rust 日志：分页响应损坏不会提交半页；清空期间不能重新发布旧缓存', async t => {
+  const f = rustFixture(t);
+  migrate(f);
+  const read = f.api.getLogs();
+  f.reply((await f.next(0)).id, { oldest: 0, end: 102, entries: Array.from({ length: 100 }, (_, i) => log(i)) });
+  f.reply((await f.next(1)).id, { oldest: 0, end: 102, entries: [log(100)] });
+  await assert.rejects(read, /不完整/);
+  const again = f.api.getLogs();
+  const retry = await f.next(2);
+  assert.deepEqual(retry.body, { cursor: 0 });
+  const clear = f.api.clearHostLogs();
+  f.reply((await f.next(3)).id, { outcome: 'confirmed', state: simulation });
+  assert.equal((await clear).ok, true);
+  f.reply(retry.id, { oldest: 0, end: 1, entries: [log(0)] });
+  await assert.rejects(again, /重置/);
+  const after = f.api.getLogs();
+  f.reply((await f.next(4)).id, { oldest: 102, end: 102, entries: [] });
+  assert.deepEqual(await after, []);
+});
+
+test('Rust 日志：时间到毫秒，消除标识、路径、原始换行和多余字段', async () => {
+  const history = new hostLogs.RustLogHistory();
+  const extra = ['SDK -4 01:23:45:67:89:ab 112233445566', '出错 C:\\data path\\record',
+    '路径 /home/user/test', 'Bearer synthetic-value\r\n伪造行', 'token=synthetic-value'];
+  const rows = await history.read(async () => ({ oldest: 0, end: extra.length,
+    entries: extra.map(message => ({ ...log(0), level: 'WARN', message, extra: 'not-forwarded' })) }));
+  assert.equal(rows[0].timestamp, Date.parse('2026-12-27T12:23:45.123Z'));
+  assert.equal(rows[0].level, 'warning');
+  assert.equal(rows[0].message, 'SDK -4 [标识] [标识]');
+  assert.doesNotMatch(JSON.stringify(rows), /user|data path|synthetic|not-forwarded/);
+  assert.ok(rows.every(row => !/[\r\n]/.test(row.message)));
+});
+
+test('Rust 旧程序：固定私有读取命令，拒绝意外回包，不运行也不提交', async t => {
+  const f = rustFixture(t, { ...state, rustTools: true });
+  await assert.rejects(f.api.readManagedSequence(), /不支持/);
+  migrate(f);
+  const flags = await f.api.getState();
+  assert.equal(flags.managedSequence, true);
+  assert.equal(flags.logHistory, true);
+  for (const [i, reply] of [programs.sequence, { ...programs.sequence, extra: 'bad' }, null].entries()) {
+    const task = f.api.readManagedSequence('ignore.json');
+    const req = await f.next(i);
+    assert.equal(req.command, 'managed-sequence');
+    assert.deepEqual(req.body, {});
+    f.reply(req.id, reply, reply ? undefined : 'body_too_large');
+    if (i === 0) assert.deepEqual(await task, programs.sequence);
+    else await assert.rejects(task, i === 2 ? /64 KiB/ : /非预期/);
+  }
+  assert.deepEqual(f.routes(), [getState]);
+});
+
+test('旧版 Rust 与 .NET 继续使用 HTTP 200 条日志，不调用新工具', async t => {
+  for (const legacy of [false, true]) {
+    const f = legacy ? rustFixture(t, [log(0)]) : fixture(t, [log(0)]);
+    if (!legacy) f.desktop();
+    const rows = await f.api.getLogs();
+    assert.equal(rows[0].message, '事件 0');
+    await assert.rejects(f.api.readManagedSequence(), /不支持/);
+    assert.deepEqual(f.routes(), ['GET /api/v1/logs?limit=200']);
+    assert.deepEqual(f.writes, []);
+  }
 });

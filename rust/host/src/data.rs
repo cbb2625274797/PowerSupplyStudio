@@ -10,6 +10,9 @@ use std::{
 
 const CAPACITY: usize = 400_000;
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
+// Even the longest canonical sample is under 1 KiB. Leave ample room for
+// extra import columns, but never buffer an entire corrupt file as one row.
+const MAX_REPLAY_LINE: usize = 64 * 1024;
 const NO_REPLAY: Error = Error(409, "replay_not_found");
 
 // The only file roots are owned by the host. Don't follow Windows junctions or
@@ -35,7 +38,7 @@ fn redirected(m: &fs::Metadata) -> bool {
         m.is_symlink()
     }
 }
-fn ordinary(path: &Path, max: u64) -> Result<File> {
+pub(super) fn ordinary(path: &Path, max: u64) -> Result<File> {
     safe_dir(path.parent().ok_or(IO)?)?;
     let metadata = fs::symlink_metadata(path)?;
     ensure(metadata.is_file() && !redirected(&metadata) && metadata.len() <= max)?;
@@ -57,7 +60,28 @@ fn timestamp(t: DateTime<Utc>) -> String {
         t.timestamp_subsec_nanos() / 100
     )
 }
+// Keep the previous Rust spelling readable, but write the same shortest
+// ties-to-even digits as Double.ToString("R") (Rust Display rounds ties up).
 fn roundtrip(n: f64) -> String {
+    if !n.is_finite() || n.fract() == 0. && n.abs() < 1e17 {
+        return n.to_string();
+    }
+    let raw = serde_json::to_string(&n).unwrap();
+    if let Some((digits, exp)) = raw.split_once('e') {
+        return format!("{digits}E{:+03}", exp.parse::<i32>().unwrap());
+    }
+    // serde_json also uses fixed notation for exponent -5.
+    if n.abs() < 1e-4 {
+        let digits = raw.trim_start_matches('-').strip_prefix("0.").unwrap();
+        let sig = digits.trim_start_matches('0');
+        let exp = sig.len() as i32 - digits.len() as i32 - 1;
+        let sign = if n < 0. { "-" } else { "" };
+        let dot = if sig.len() > 1 { "." } else { "" };
+        return format!("{sign}{}{dot}{}E{exp:+03}", &sig[..1], &sig[1..]);
+    }
+    raw
+}
+fn legacy_roundtrip(n: f64) -> String {
     if n != 0. && !(1e-4..1e17).contains(&n.abs()) {
         let raw = format!("{n:E}");
         let (v, e) = raw.split_once('E').unwrap();
@@ -110,16 +134,19 @@ impl Sample {
         }
     }
     fn row(&self, w: &mut impl Write) -> std::io::Result<()> {
+        self.write_row(w, roundtrip)
+    }
+    fn write_row(&self, w: &mut impl Write, number: fn(f64) -> String) -> std::io::Result<()> {
         writeln!(
             w,
             "{},{},{},{},{},{},{},{},{}",
             timestamp(self.timestamp),
-            roundtrip(self.voltage),
-            roundtrip(self.current),
-            roundtrip(self.power),
-            roundtrip(self.temperature),
-            roundtrip(self.energy_wh),
-            roundtrip(self.capacity_ah),
+            number(self.voltage),
+            number(self.current),
+            number(self.power),
+            number(self.temperature),
+            number(self.energy_wh),
+            number(self.capacity_ah),
             self.output_on,
             self.mode
         )
@@ -356,8 +383,7 @@ impl Recordings {
             .map_err(|_| Error(409, "replay_load_failed"))
     }
 }
-fn parse_row(row: &csv::StringRecord, index: &[usize]) -> Option<Sample> {
-    let cell = |i: usize| row.get(index[i]).map(str::trim);
+fn fields<'a>(cell: impl Fn(usize) -> Option<&'a str>) -> Option<Sample> {
     let n = |i| cell(i)?.parse::<f64>().ok().filter(|v| v.is_finite());
     let mode = match cell(8)? {
         v if v == "0" || v.eq_ignore_ascii_case("off") => "Off",
@@ -372,7 +398,7 @@ fn parse_row(row: &csv::StringRecord, index: &[usize]) -> Option<Sample> {
         _ => return None,
     };
     Some(Sample {
-        timestamp: cell(0)?.parse().ok()?,
+        timestamp: parse_time(cell(0)?)?,
         voltage: n(1)?,
         current: n(2)?,
         power: n(3)?,
@@ -384,6 +410,50 @@ fn parse_row(row: &csv::StringRecord, index: &[usize]) -> Option<Sample> {
         work_seconds: 0,
         protection: 0,
     })
+}
+// Studio's fixed UTC format can be decoded without a general RFC3339 scan.
+// Keep the same parser for nonstandard formats, including offset timestamps.
+fn parse_time(text: &str) -> Option<DateTime<Utc>> {
+    let b = text.as_bytes();
+    if b.len() != 33
+        || !b.ends_with(b"+00:00")
+        || [b[4], b[7], b[10], b[13], b[16], b[19]] != *b"--T::."
+        || &b[17..19] == b"60"
+    {
+        return text.parse().ok();
+    }
+    let digits = |part: &[u8]| {
+        let mut n = 0u32;
+        for byte in part {
+            if !byte.is_ascii_digit() {
+                return None;
+            }
+            n = 10 * n + u32::from(byte - b'0');
+        }
+        Some(n)
+    };
+    let date = chrono::NaiveDate::from_ymd_opt(
+        digits(&b[..4])? as i32,
+        digits(&b[5..7])?,
+        digits(&b[8..10])?,
+    )?;
+    Some(
+        date.and_hms_nano_opt(
+            digits(&b[11..13])?,
+            digits(&b[14..16])?,
+            digits(&b[17..19])?,
+            digits(&b[20..27])? * 100,
+        )?
+        .and_utc(),
+    )
+}
+fn parse_row(row: &csv::StringRecord, index: &[usize]) -> Option<Sample> {
+    fields(|i| row.get(index[i]).map(str::trim))
+}
+fn standard_row(line: &str) -> Option<Sample> {
+    let mut parts = line.split(',');
+    let cells: [&str; 9] = std::array::from_fn(|_| parts.next().unwrap_or_default());
+    fields(|i| Some(cells[i]))
 }
 // Unlike ordinary replay, archives must match their metadata exactly. Never skip a
 // malformed row, silently change indices, or load an unbounded line from a corrupt file.
@@ -410,7 +480,11 @@ pub fn archived_rows(path: &Path, count: usize) -> Result<Vec<Sample>> {
         let row = parse_row(&cells, &[0, 1, 2, 3, 4, 5, 6, 7, 8]).ok_or(INVALID)?;
         canonical.clear();
         row.row(&mut canonical)?;
-        ensure(canonical.strip_suffix(b"\n") == Some(content.as_bytes()))?;
+        if canonical.strip_suffix(b"\n") != Some(content.as_bytes()) {
+            canonical.clear();
+            row.write_row(&mut canonical, legacy_roundtrip)?;
+            ensure(canonical.strip_suffix(b"\n") == Some(content.as_bytes()))?;
+        }
         rows.push(row);
     }
     ensure(r.fill_buf()?.is_empty())?;
@@ -423,14 +497,125 @@ pub struct Replay {
     due_at: Duration,
     pub skipped: usize,
 }
+// CsvTelemetryPlayer reads one physical line at a time. In particular, an
+// unmatched quote in a damaged row must not consume later valid samples.
+fn replay_cells(line: &str, row: &mut csv::StringRecord) {
+    row.clear();
+    if !line.contains('"') {
+        row.extend(line.split(','));
+        return;
+    }
+    let mut quoted = false;
+    let mut field = String::new();
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' if quoted && chars.next_if_eq(&'"').is_some() => field.push('"'),
+            '"' => quoted = !quoted,
+            ',' if !quoted => {
+                row.push_field(&field);
+                field.clear();
+            }
+            _ => field.push(ch),
+        }
+    }
+    row.push_field(&field);
+}
+
 impl Replay {
     fn load(file: File, name: &str) -> Result<Self> {
-        let mut reader = csv::ReaderBuilder::new()
-            .flexible(true)
-            .trim(csv::Trim::Headers)
-            .buffer_capacity(64 * 1024)
-            .from_reader(file.take(MAX_BYTES + 1));
-        let headers = reader.headers().map_err(|_| INVALID)?;
+        // Limit bytes before decoding, not the expanded UTF-8 text. Only replay
+        // detects BOMs; archived_rows deliberately requires canonical UTF-8.
+        let mut reader = BufReader::with_capacity(64 * 1024, file.take(MAX_BYTES + 1));
+        let (bom, utf16) = match reader.fill_buf()? {
+            [0xff, 0xfe, ..] => (2, Some(u16::from_le_bytes as fn([u8; 2]) -> u16)),
+            [0xfe, 0xff, ..] => (2, Some(u16::from_be_bytes as fn([u8; 2]) -> u16)),
+            [0xef, 0xbb, 0xbf, ..] => (3, None),
+            _ => (0, None),
+        };
+        reader.consume(bom);
+        let mut bytes = Vec::new();
+        let mut units = Vec::new();
+        enum Line {
+            End,
+            Text,
+            Invalid,
+        }
+        let mut read_line = |line: &mut String| -> Result<Line> {
+            line.clear();
+            let mut seen = false;
+            let mut invalid = false;
+            if let Some(decode) = utf16 {
+                units.clear();
+                while !reader.fill_buf()?.is_empty() {
+                    seen = true;
+                    let mut pair = [0; 2];
+                    if let Err(e) = reader.read_exact(&mut pair) {
+                        if e.kind() != std::io::ErrorKind::UnexpectedEof {
+                            return Err(e.into());
+                        }
+                        invalid = true;
+                        break;
+                    }
+                    let unit = decode(pair);
+                    if matches!(unit, 10 | 13) {
+                        break;
+                    }
+                    if units.len() < MAX_REPLAY_LINE / 2 {
+                        units.push(unit);
+                    } else {
+                        invalid = true;
+                    }
+                }
+                if !invalid {
+                    line.extend(
+                        char::decode_utf16(units.iter().copied())
+                            .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)),
+                    );
+                }
+            } else {
+                bytes.clear();
+                // CR, LF and CRLF are all accepted. A leftover LF simply
+                // yields an empty data line, ignored below.
+                loop {
+                    let buf = reader.fill_buf()?;
+                    if buf.is_empty() {
+                        break;
+                    }
+                    seen = true;
+                    let end = memchr::memchr2(b'\r', b'\n', buf);
+                    let content = end.unwrap_or(buf.len());
+                    let n = end.map_or(buf.len(), |i| {
+                        i + 1 + usize::from(buf[i] == b'\r' && buf.get(i + 1) == Some(&b'\n'))
+                    });
+                    invalid |= bytes.len() + content > MAX_REPLAY_LINE;
+                    if !invalid {
+                        bytes.extend_from_slice(&buf[..content]);
+                    }
+                    reader.consume(n);
+                    if end.is_some() {
+                        break;
+                    }
+                }
+                if !invalid {
+                    line.push_str(&String::from_utf8_lossy(&bytes));
+                }
+            }
+            ensure(reader.get_ref().limit() > 0)?;
+            Ok(if invalid {
+                Line::Invalid
+            } else if seen {
+                Line::Text
+            } else {
+                Line::End
+            })
+        };
+        let mut line = String::new();
+        ensure(matches!(read_line(&mut line)?, Line::Text))?;
+        let standard = line.trim_end() == HEADER;
+        let mut headers = csv::StringRecord::new();
+        replay_cells(line.trim_end(), &mut headers);
+        headers.trim();
         let mut names = std::collections::HashSet::new();
         ensure(headers.iter().all(|k| names.insert(k.to_ascii_lowercase())))?;
         let mut index = Vec::new();
@@ -442,18 +627,32 @@ impl Replay {
                     .ok_or(INVALID)?,
             );
         }
-        // Reuse a single row even for nonstandard column order or quoted CSV.
-        // The high-level records() iterator clones a record for each input row.
         let mut row = csv::StringRecord::with_capacity(256, 9);
         let mut queue = VecDeque::new();
         let mut skipped = 0;
         loop {
-            let parsed = match reader.read_record(&mut row) {
-                Ok(false) => break,
-                Ok(true) => parse_row(&row, &index),
-                Err(e) if e.is_io_error() => return Err(IO),
-                Err(_) => None,
-            };
+            match read_line(&mut line)? {
+                Line::End => break,
+                Line::Invalid => {
+                    ensure(queue.len() + skipped < 1_000_000)?;
+                    skipped += 1;
+                    continue;
+                }
+                Line::Text => (),
+            }
+            let text = line.trim_end();
+            if text.is_empty() {
+                continue;
+            }
+            let parsed = if standard && !text.contains('"') {
+                standard_row(text)
+            } else {
+                None
+            }
+            .or_else(|| {
+                replay_cells(text, &mut row);
+                parse_row(&row, &index)
+            });
             ensure(queue.len() + skipped < 1_000_000)?;
             if let Some(s) = parsed {
                 queue.push_back(s);
@@ -461,7 +660,6 @@ impl Replay {
                 skipped += 1;
             }
         }
-        ensure(reader.position().byte() <= MAX_BYTES)?;
         ensure(!queue.is_empty())?;
         Ok(Self {
             name: name.into(),
@@ -550,6 +748,138 @@ mod tests {
         )
         .unwrap();
         assert!(files.load("invalid.csv").is_err());
+    }
+    #[test]
+    fn recording_fast_path_matches_general_parser_at_tick_and_calendar_boundaries() {
+        for time in [
+            "0001-01-01T00:00:00.0000000+00:00",
+            "9999-12-31T23:59:59.9999999+00:00",
+            "2024-02-29T23:59:59.9999999+00:00",
+            "2016-12-31T23:59:60.0000000+00:00",
+            "2025-02-29T23:59:59.9999999+00:00",
+            "2026-00-01T00:00:00.0000000+00:00",
+            "2026-01-01T24:00:00.0000000+00:00",
+            "2026-01-01T00:60:00.0000000+00:00",
+            "2026-12-26T23:59:58.1234567+08:00",
+            "2026-12-26T23:59:58.1234567Z",
+            "2026-12-26T23:59:58.1234x67+00:00",
+        ] {
+            assert_eq!(parse_time(time), time.parse().ok(), "{time}");
+            let line = format!("{time},12.345,0.45,4.321,26.5,1.23456E-06,7.89E-08,true,Cv");
+            let mut row = csv::StringRecord::new();
+            replay_cells(&line, &mut row);
+            assert_eq!(
+                standard_row(&line),
+                parse_row(&row, &[0, 1, 2, 3, 4, 5, 6, 7, 8])
+            );
+        }
+    }
+    #[test]
+    fn managed_utf16_reordered_replay() {
+        let file = std::env::temp_dir().join(format!("pss-{}.csv", id()));
+        let header = HEADER.replace("voltage_V,current_A", "current_A,voltage_V");
+        let text = format!(
+            "\u{feff}{header}\r\n1970-01-01T00:00:00.0000001+00:00,10.001,0,0,-3.4,0,0,true,Cv\r\n"
+        );
+        for encode in [u16::to_le_bytes, u16::to_be_bytes] {
+            fs::write(
+                &file,
+                text.encode_utf16().flat_map(encode).collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let replay = Replay::load(File::open(&file).unwrap(), "test.csv").unwrap();
+            assert_eq!(
+                (replay.queue[0].voltage, replay.queue[0].current),
+                (0., 10.001)
+            );
+            assert_eq!(replay.queue[0].timestamp.timestamp_subsec_nanos(), 100);
+            assert!(archived_rows(&file, 1).is_err());
+        }
+    }
+    #[test]
+    fn oversized_lines_are_isolated_and_header_is_required() {
+        let file = std::env::temp_dir().join(format!("pss-{}.csv", id()));
+        let row = "1970-01-01T00:00:00.0000001+00:00,1,2,3,4,5,6,true,Cv";
+        for utf16 in [false, true] {
+            let limit = MAX_REPLAY_LINE / if utf16 { 2 } else { 1 };
+            let full = format!("{row},{}", "x".repeat(limit - row.len() - 1));
+            let write = |s: String| {
+                let bytes = if utf16 {
+                    s.encode_utf16()
+                        .flat_map(u16::to_le_bytes)
+                        .collect::<Vec<_>>()
+                } else {
+                    s.into_bytes()
+                };
+                fs::write(&file, bytes).unwrap();
+                Replay::load(File::open(&file).unwrap(), "test.csv")
+            };
+            // An overlong row may begin with a perfectly valid sample. Don't
+            // accept the prefix and don't consume the next physical row.
+            let text = format!(
+                "\u{feff}{HEADER}\r\n{full}\r\n{full}x\n{}\r{row}",
+                ",".repeat(3 * limit)
+            );
+            let replay = write(text).unwrap();
+            assert_eq!((replay.queue.len(), replay.skipped), (2, 2));
+            assert!(write(format!("\u{feff}{HEADER},{}\n{row}", "x".repeat(limit))).is_err());
+        }
+    }
+    #[test]
+    fn truncated_utf16_tail_keeps_complete_samples() {
+        let file = std::env::temp_dir().join(format!("pss-{}.csv", id()));
+        let text =
+            format!("\u{feff}{HEADER}\n1970-01-01T00:00:00.0000001+00:00,1,2,3,4,5,6,true,Cv\n");
+        let mut bytes = text
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect::<Vec<_>>();
+        bytes.push(0);
+        fs::write(&file, bytes).unwrap();
+        let replay = Replay::load(File::open(&file).unwrap(), "test.csv").unwrap();
+        assert_eq!((replay.queue.len(), replay.skipped), (1, 1));
+    }
+    #[test]
+    fn managed_bad_quote_does_not_swallow_later_samples() {
+        let file = std::env::temp_dir().join(format!("pss-{}.csv", id()));
+        let row = "1970-01-01T00:00:00.0000001+00:00,1,2,3,4,5,6,true,Cv";
+        fs::write(&file, format!("{HEADER}\n{row}\n\"bad,row\n  \n{row}\n")).unwrap();
+        let replay = Replay::load(File::open(&file).unwrap(), "test.csv").unwrap();
+        assert_eq!((replay.queue.len(), replay.skipped), (2, 1));
+    }
+    #[test]
+    fn replay_cadence_uses_positive_tick_deltas_in_file_order() {
+        let file = std::env::temp_dir().join(format!("pss-{}.csv", id()));
+        let mut text = format!("{HEADER}\r");
+        for ticks in [1, 100002, 100002, 1, 2] {
+            text.push_str(&format!(
+                "1970-01-01T00:00:00.{ticks:07}+00:00,1,2,3,4,5,6,\"true\",\"Cv\"\r"
+            ));
+        }
+        fs::write(&file, text).unwrap();
+        let mut replay = Replay::load(File::open(&file).unwrap(), "test.csv").unwrap();
+        replay.start -= Duration::from_secs(1);
+        for due in [10000100, 10000100, 10000100, 10000200, 10000200] {
+            assert!(replay.due().is_some());
+            assert_eq!(replay.due_at, Duration::from_nanos(due));
+        }
+    }
+    #[test]
+    fn managed_roundtrip_midpoint() {
+        let file = std::env::temp_dir().join(format!("pss-{}.csv", id()));
+        let row = "1970-01-01T00:00:00.0000001+00:00,1.0000076293945312,-0,5E-324,1E-05,10000000000000000,1E+17,true,Cv";
+        fs::write(&file, format!("{HEADER}\r\n{row}\r\n")).unwrap();
+        assert_eq!(roundtrip(1. + 1. / 131072.), "1.0000076293945312");
+        let s = archived_rows(&file, 1).unwrap()[0];
+        assert_eq!(s.voltage, 1. + 1. / 131072.);
+        assert!(s.current.is_sign_negative());
+        assert_eq!(s.power.to_bits(), 1);
+        let old = row.replace("5312,", "5313,");
+        fs::write(&file, format!("{HEADER}\n{old}\n")).unwrap();
+        assert_eq!(archived_rows(&file, 1).unwrap()[0], s);
+        let noncanonical = row.replace("5312,", "53120,");
+        fs::write(&file, format!("{HEADER}\n{noncanonical}\n")).unwrap();
+        assert!(archived_rows(&file, 1).is_err());
     }
     #[test]
     fn invalid_paths() {

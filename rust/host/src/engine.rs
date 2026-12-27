@@ -3,6 +3,8 @@ use config::{Config, Sim};
 use data::{Recorder, Replay};
 use http::Call;
 const HARDWARE_DISABLED: Error = Error(409, "hardware_disabled");
+const LOG_CAPACITY: usize = 1000;
+const LOG_PAGE: usize = 100;
 pub enum Reply {
     Json(Value),
     Page(data::Page),
@@ -30,6 +32,7 @@ pub struct Engine {
     next_silence: Instant,
     cfg: Config,
     logs: VecDeque<Value>,
+    log_cursor: u64,
     session: String,
     sim: Option<Sim>,
     device: Option<sdk::Session>,
@@ -79,14 +82,16 @@ impl Engine {
             legacy.as_ref().map(|p| p.join("captures")),
         );
         let failed = loaded.is_err();
+        let (cfg, repaired) = loaded.unwrap_or_default();
         let mut e = Self {
             interlock: Default::default(),
             root,
             offline,
             recordings,
             next_silence: Instant::now(),
-            cfg: loaded.unwrap_or_default(),
+            cfg,
             logs: VecDeque::new(),
+            log_cursor: 0,
             session: "none".into(),
             sim: None,
             device: None,
@@ -115,23 +120,53 @@ impl Engine {
         }
         if failed {
             e.log("WARN", "设置读取失败，使用默认值");
+        } else if !repaired.is_empty() {
+            e.log(
+                "WARN",
+                &format!(
+                    "已修复旧版快捷预设 {repaired:?} 的无效字段，电压或电流异常的组已禁用，请核对"
+                ),
+            );
         }
         e
     }
-    fn log(&mut self, level: &str, message: &str) {
-        if self.logs.len() == 200 {
+    // Fixed descriptions and non-identifying counters only. Do not include
+    // raw SDK text, paths, addresses, arbitrary names or request bodies.
+    fn log(&mut self, level: &'static str, message: &str) {
+        if self.logs.len() == LOG_CAPACITY {
             self.logs.pop_front();
         }
+        // Bound even a full desktop page below the 256 KiB child pipe limit.
+        let message: String = message
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(512)
+            .collect();
+        self.log_cursor += 1;
         self.logs
             .push_back(json!({"timestamp":Utc::now(),"level":level,"message":message}));
     }
-    fn event(&mut self, status: &'static str) {
+    fn log_page(&self, body: &Value) -> Result<Value> {
+        exact(body, &["cursor"])?;
+        let cursor = body["cursor"].as_u64().ok_or(INVALID)?;
+        ensure(cursor <= self.log_cursor)?;
+        // Never recycle cursors on clear, even when the log is refilled
+        // before the desktop next polls it.
+        let oldest = self.log_cursor - self.logs.len() as u64;
+        let offset = cursor.saturating_sub(oldest) as usize;
+        let rows: Vec<_> = self.logs.iter().skip(offset).take(LOG_PAGE).collect();
+        Ok(json!({"oldest":oldest,"end":self.log_cursor,"entries":rows}))
+    }
+    fn event(&mut self, level: &'static str, status: &'static str) {
         self.status = status;
-        self.log("INFO", status);
+        self.log(level, status);
+        self.push_event(self.logs.back().unwrap().clone());
+    }
+    fn push_event(&mut self, entry: Value) {
         if self.events.len() == 100 {
             self.events.pop_front();
         }
-        self.events.push_back(self.logs.back().unwrap().clone());
+        self.events.push_back(entry);
     }
     fn source(&self) -> &'static str {
         if self.replay.is_some() {
@@ -149,6 +184,13 @@ impl Engine {
     }
     pub fn active(&self) -> bool {
         self.live() || self.replay.is_some()
+    }
+    pub fn managed_sequence(&self) -> Option<PathBuf> {
+        (!self.offline).then(|| {
+            self.root
+                .with_file_name("PowerSupplyStudio")
+                .join("sequence.json")
+        })
     }
     fn guard(&self, s: &str) -> Result<()> {
         self.guard_live(s)?;
@@ -227,12 +269,21 @@ impl Engine {
             let _ = self.stop_output(false);
         }
         self.detach();
+        // Release any hardware first. This preference is only ever changed
+        // by a manual simulation setpoint or a confirmed local preset.
+        let legacy = (!self.offline).then(|| self.root.with_file_name("PowerSupplyStudio"));
+        if self
+            .cfg
+            .save_on_exit(&self.root, legacy.as_deref())
+            .is_err()
+        {
+            eprintln!("PSS_ELECTRON_ERROR simulation-settings");
+        }
     }
     fn detach(&mut self) {
         if let Some(rec) = self.recorder.take() {
-            let file = rec.name.clone();
             if rec.stop().is_err() {
-                self.log("ERROR", &format!("录制收尾失败，请检查文件完整性：{file}"));
+                self.log("ERROR", "录制收尾失败，请检查文件完整性");
             }
         }
         self.close();
@@ -375,6 +426,14 @@ impl Engine {
         }
         self.history.push(s);
     }
+    fn manual_setpoints(&mut self, v: f64, i: f64) -> Result<()> {
+        self.apply(Some(v), Some(i), None)?;
+        if self.sim.is_some() {
+            self.cfg.voltage_setpoint = v;
+            self.cfg.current_setpoint = i;
+        }
+        Ok(())
+    }
     fn apply(&mut self, v: Option<f64>, i: Option<f64>, on: Option<bool>) -> Result<()> {
         if let Some(s) = &mut self.sim {
             if s.fault.is_some() && (on != Some(false) || v.is_some() || i.is_some()) {
@@ -382,11 +441,9 @@ impl Engine {
             }
             if let Some(v) = v {
                 s.v = v;
-                self.cfg.voltage_setpoint = v;
             }
             if let Some(i) = i {
                 s.i = i;
-                self.cfg.current_setpoint = i;
             }
             if let Some(on) = on {
                 s.output(on);
@@ -430,28 +487,38 @@ impl Engine {
             (startup, Some(max))
         };
         self.run = Some(plan.start(startup, max)?);
-        self.event("运行中");
+        self.event(
+            "INFO",
+            if kind == "timer" {
+                "定时运行中"
+            } else {
+                "运行中"
+            },
+        );
         Ok(())
     }
     fn stop_output(&mut self, emergency: bool) -> Result<()> {
         if self.run.take().is_some() && emergency {
-            self.event("自动化已中止，紧急关断接管");
+            self.event("WARN", "自动化已中止，紧急关断接管");
         }
         let result = if let Some(d) = &mut self.device {
             d.off(emergency)
         } else {
             self.apply(None, None, Some(false))
         };
-        self.event(match (emergency, result.is_ok()) {
-            (true, true) => "紧急关断已确认",
-            (false, true) => "已停止，已确认关闭输出",
-            _ => "关断未确认，请核对设备面板",
-        });
+        match (emergency, result.is_ok()) {
+            (true, true) => self.event("WARN", "紧急关断已确认"),
+            (false, true) => self.event("INFO", "已停止，已确认关闭输出"),
+            _ => self.event("ERROR", "关断未确认，请核对设备面板"),
+        }
         result
     }
     fn abort_stale_plan(&mut self) {
         if self.run.take().is_some() {
-            self.event("仪表状态失效，自动化已中止。输出是否关闭未确认，请核对设备面板");
+            self.event(
+                "ERROR",
+                "仪表状态失效，自动化已中止。输出是否关闭未确认，请核对设备面板",
+            );
         }
     }
     fn step(&mut self) {
@@ -474,19 +541,32 @@ impl Engine {
             (Some(target), Some(d)) => d.automation(run.expected, target),
             (Some(target), None) => self
                 .apply(Some(target.voltage), Some(target.current), Some(target.on))
-                .map(|_| Instant::now()),
+                .and_then(|_| {
+                    if self.sim.as_ref().is_some_and(|s| {
+                        s.fault.is_none()
+                            && (s.v, s.i, s.on) == (target.voltage, target.current, target.on)
+                    }) {
+                        Ok(Instant::now())
+                    } else {
+                        Err(Error(409, "operation_unconfirmed"))
+                    }
+                }),
             (None, _) => Ok(Instant::now()),
         };
         match result {
             // An interlock took over between the preflight and the SDK call.
             // Leave the run for the owner to cancel, without advancing it again.
             Err(BUSY) => self.run = Some(run),
-            Err(_) if step.restore => self.event("恢复启动状态未确认，未重试，请核对设备"),
-            Err(_) => self.event("步骤未确认，自动化已中止，未重试"),
-            Ok(_) if step.restore => self.event("已完成"),
+            Err(_) if step.restore => self.event("ERROR", "恢复启动状态未确认，未重试，请核对设备"),
+            Err(_) => self.event("ERROR", "步骤未确认，自动化已中止，未重试"),
+            Ok(_) if step.restore => self.event("INFO", "已完成"),
             Ok(started) => {
+                // Like the managed host, keep per-point details separate from
+                // the system log, so a fast sweep won't evict device warnings.
+                let message = run.point_event(&step, started);
                 run.confirmed(step, started);
                 self.run = Some(run);
+                self.push_event(json!({"timestamp":Utc::now(),"level":"INFO","message":message}));
             }
         }
     }
@@ -607,7 +687,7 @@ impl Engine {
                 if !protected && let Some(fault) = sim.fault {
                     self.log("ERROR", &format!("仿真保护触发：{fault}"));
                     if self.run.take().is_some() {
-                        self.event("触发保护，自动化已中止");
+                        self.event("ERROR", "触发保护，自动化已中止");
                     }
                 }
                 self.push(sample);
@@ -641,7 +721,7 @@ impl Engine {
         }
         self.trigger.poll_saves();
     }
-    fn save(&mut self, cfg: Config) -> Result<()> {
+    fn save(&mut self, mut cfg: Config) -> Result<()> {
         cfg.save(&self.root)?;
         self.cfg = cfg;
         Ok(())
@@ -675,7 +755,7 @@ impl Engine {
             "settings" => self.cfg.settings(),
             "automation/programs" => self.cfg.programs.clone(),
             "automation" => {
-                json!({"isRunning":self.run.is_some(),"progress":self.run.as_ref().map_or(if self.status=="已完成" {1.}else{0.},|r|r.progress()),"currentStep":self.run.as_ref().and_then(|r|r.current()),"status":self.status,"events":self.events})
+                json!({"isRunning":self.run.is_some(),"progress":self.run.as_ref().map_or(if self.status=="已完成" {1.}else{0.},|r|r.progress()),"currentStep":self.run.as_ref().and_then(|r|r.current_step(Instant::now())),"status":self.status,"events":self.events})
             }
             "ble/devices" => {
                 Value::Array(self.devices.iter().map(|d| d.descriptor.clone()).collect())
@@ -816,11 +896,18 @@ impl Engine {
             ("DESKTOP", ["simulation-load"]) => {
                 exact(&b, &["expectedSessionId", "ohms", "profile"])?;
                 self.idle()?;
+                if self.recorder.is_some() {
+                    return Err(Error(409, "recording_active"));
+                }
                 let s = self.sim.as_mut().ok_or(REFUSED)?;
+                if s.fault.is_some() {
+                    return Err(Error(409, "fault_latched"));
+                }
                 let ohms = number(&b, "ohms")?;
                 ensure((0.2..=100000.).contains(&ohms))?;
                 s.profile = index(&b["profile"], 2)?;
                 s.ohms = ohms;
+                self.log("INFO", "仿真负载已更新");
             }
             ("DESKTOP", ["simulation-stop"]) => {
                 session_body()?;
@@ -831,6 +918,7 @@ impl Engine {
                 self.interlock.try_session(None)?;
                 self.close();
             }
+            ("DESKTOP", ["log-page"]) => return self.log_page(&b).map(Reply::Json),
             ("DESKTOP", ["clear-host-logs"]) => {
                 exact(&b, &[])?;
                 self.logs.clear();
@@ -838,7 +926,16 @@ impl Engine {
             ("PUT", ["control", "output"]) => {
                 exact(&b, &["expectedSessionId", "enabled"])?;
                 self.idle()?;
-                self.apply(None, None, Some(b["enabled"].as_bool().ok_or(INVALID)?))?;
+                let enabled = b["enabled"].as_bool().ok_or(INVALID)?;
+                self.apply(None, None, Some(enabled))?;
+                self.log(
+                    "INFO",
+                    if enabled {
+                        "已确认开启输出"
+                    } else {
+                        "已确认关闭输出"
+                    },
+                );
             }
             ("PUT", ["control", "setpoints"]) => {
                 exact(&b, &["expectedSessionId", "voltage", "current"])?;
@@ -847,7 +944,8 @@ impl Engine {
                 let i = number(&b, "current")?;
                 millunits(v, 30000)?;
                 millunits(i, 10000)?;
-                self.apply(Some(v), Some(i), None)?;
+                self.manual_setpoints(v, i)?;
+                self.log("INFO", "电压与电流设定已确认");
             }
             ("POST", ["control", "emergency-stop"]) => {
                 session_body()?;
@@ -873,6 +971,7 @@ impl Engine {
                 let sim = self.sim.as_mut().ok_or(REFUSED)?;
                 sim.fault = None;
                 sim.output(false);
+                self.log("INFO", "仿真故障已复位，输出保持关闭");
             }
             ("POST", ["recording", "start"]) => {
                 session_body()?;
@@ -910,9 +1009,10 @@ impl Engine {
                 self.history = History::default();
                 self.history.push_at(first, Utc::now());
                 if r.skipped != 0 {
-                    self.log("WARN", "回放已跳过格式错误的行");
+                    self.log("WARN", &format!("CSV 回放已跳过 {} 行无效数据", r.skipped));
                 }
                 self.replay = Some(r);
+                self.log("INFO", "已开始只读 CSV 回放");
             }
             ("POST", ["replay", "stop"]) => {
                 exact(&b, &[])?;
@@ -938,6 +1038,7 @@ impl Engine {
                     return Err(Error(409, "no_live_telemetry"));
                 }
                 self.trigger.arm(&self.cfg.rules, &self.history);
+                self.log("INFO", "已启用触发监听");
             }
             ("POST", ["trigger", "disarm"]) => {
                 session_body()?;
@@ -945,6 +1046,7 @@ impl Engine {
                     return Err(Error(409, "trigger_not_armed"));
                 }
                 self.trigger.stop(&dir);
+                self.log("INFO", "已停止触发监听");
             }
             ("POST", ["trigger", "save"]) => {
                 exact(&b, &["captureId"])?;
@@ -986,7 +1088,8 @@ impl Engine {
                 if self.sim.is_none() {
                     return Err(REFUSED);
                 }
-                self.apply(Some(p.voltage), Some(p.current), None)?;
+                self.manual_setpoints(p.voltage, p.current)?;
+                self.log("INFO", "本地快捷预设已应用至仿真");
             }
             ("POST", ["settings", "save"]) => {
                 exact(&b, &[])?;
@@ -1083,7 +1186,7 @@ impl Engine {
                 let d = self.device.as_mut().ok_or(REFUSED)?;
                 let result = d.change(&parts[1..], &b);
                 if d.uncertain && self.run.take().is_some() {
-                    self.event("设备事务未确认，自动化已停止，未重试");
+                    self.event("ERROR", "设备事务未确认，自动化已停止，未重试");
                 }
                 extra = result?;
             }
@@ -1127,6 +1230,122 @@ pub(crate) mod tests {
             replay: None,
         })?
         .into_json()
+    }
+    #[test]
+    fn point_events_are_bounded_and_never_evict_system_warnings() {
+        let mut e = Engine::new(std::env::temp_dir().join(id()), true);
+        e.sim = Some(Sim::new(&e.cfg));
+        e.session();
+        e.cfg.programs["sweep"] = json!({"target":"Voltage","start":0.,"stop":12.,"step":0.1,
+            "dwellSeconds":0.,"outputOffAtEnd":false});
+        e.log("WARN", "system marker");
+        e.start_program("sweep").unwrap();
+        for _ in 0..122 {
+            e.step();
+        }
+        assert!(e.run.is_none());
+        assert_eq!(e.status, "已完成");
+        assert_eq!(e.events.len(), 100);
+        assert!(
+            e.events[98]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("扫描 121/121")
+        );
+        assert_eq!(e.events[99]["message"], "已完成");
+        assert_eq!(e.logs.len(), 5);
+        assert_eq!(e.logs[2]["message"], "system marker");
+    }
+    #[test]
+    fn simulation_shutdown_keeps_manual_pair_not_an_automation_step_or_output() {
+        let root = std::env::temp_dir().join(id());
+        let mut e = Engine::new(root.clone(), true);
+        e.cfg.programs["sequence"]["groups"][0]["steps"] = json!([
+            {"name":"hold", "voltage":22., "current":3., "output":true, "dwellSeconds":60.}
+        ]);
+        e.cfg.save(&root).unwrap();
+        e.sim = Some(Sim::new(&e.cfg));
+        e.session();
+        e.manual_setpoints(7.5, 0.6).unwrap();
+        e.start_program("sequence").unwrap();
+        e.step();
+        let state = e.state();
+        assert_eq!(state["voltageSetpoint"], 22.);
+        assert_eq!(state["outputOn"], true);
+        assert_eq!(e.cfg.settings()["voltageSetpoint"], 7.5);
+        e.shutdown();
+        let next = Sim::new(&Config::load(&root, None).unwrap().0);
+        assert_eq!((next.v, next.i, next.on), (7.5, 0.6, false));
+    }
+    #[test]
+    fn failed_load_does_not_replace_corrupt_settings_on_exit() {
+        let root = std::env::temp_dir().join(id());
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("settings.rust.json");
+        std::fs::write(&path, b"{broken").unwrap();
+        let mut e = Engine::new(root.clone(), true);
+        assert_eq!(e.logs.back().unwrap()["level"], "WARN");
+        e.sim = Some(Sim::new(&e.cfg));
+        e.session();
+        e.manual_setpoints(7.5, 0.6).unwrap();
+        e.shutdown();
+        assert_eq!(std::fs::read(path).unwrap(), b"{broken");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+    }
+    #[test]
+    fn desktop_log_tracks_rollover_and_clear_while_http_keeps_its_200_limit() {
+        let mut e = connected();
+        let cursor = e.log_cursor;
+        for i in 0..1023 {
+            e.log("INFO", &format!("事件 {i}"));
+        }
+        let page = |e: &Engine, cursor: u64| e.log_page(&json!({"cursor":cursor})).unwrap();
+        let oldest = cursor + 23;
+        let end = cursor + 1023;
+        let first = page(&e, 0);
+        assert_eq!(first["oldest"], oldest);
+        assert_eq!(first["end"], end);
+        assert_eq!(first["entries"][0]["message"], "事件 23");
+        for i in 0..10 {
+            let batch = page(&e, oldest + i * 100);
+            assert_eq!(batch["entries"].as_array().unwrap().len(), 100);
+            assert_eq!(
+                batch["entries"][99]["message"],
+                format!("事件 {}", 122 + i * 100)
+            );
+        }
+        let http = |e: &mut Engine, n: &str| {
+            e.dispatch(Call {
+                method: "GET".into(),
+                path: "logs".into(),
+                query: HashMap::from([("limit".into(), n.to_owned())]),
+                body: Value::Null,
+                replay: None,
+            })
+            .and_then(Reply::into_json)
+        };
+        assert_eq!(http(&mut e, "201"), Err(INVALID));
+        let rows = http(&mut e, "200").unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 200);
+        assert_eq!(rows[0]["message"], "事件 823");
+        assert_eq!(rows[0].as_object().unwrap().len(), 3);
+        assert_eq!(page(&e, end)["entries"], json!([]));
+        e.dispatch(Call {
+            method: "DESKTOP".into(),
+            path: "clear-host-logs".into(),
+            query: Default::default(),
+            body: json!({}),
+            replay: None,
+        })
+        .unwrap();
+        for _ in 0..100 {
+            e.log("WARN", &"🧪\r\n".repeat(600));
+        }
+        let batch = page(&e, oldest);
+        assert_eq!(batch["oldest"], end);
+        assert_eq!(batch["entries"][0]["message"], "🧪".repeat(512));
+        assert!(batch.to_string().len() < 250 * 1024);
+        assert_eq!(write_count(), 0);
     }
     #[test]
     fn cooperative_presets_recheck_the_session_and_handle_without_running_plan_steps() {

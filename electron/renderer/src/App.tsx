@@ -44,7 +44,6 @@ const initialSnapshot: LiveSnapshot = {
   automation: null,
   devices: [],
   replayFiles: [],
-  logs: [],
   triggerConfig: null,
   triggerStatus: null,
   captures: [],
@@ -350,14 +349,13 @@ export function App() {
         lastBridge = state.connection.hostBridge;
         if (!applyBridgeState(state)) return;
         bridgeReady = true;
-        const [latest, pages, settings, automation, devices, replayFiles, logs, triggerConfig, triggerStatus, captures] = await Promise.all([
+        const [latest, pages, settings, automation, devices, replayFiles, triggerConfig, triggerStatus, captures] = await Promise.all([
           window.pss.getLatest(),
           readTelemetryHistory(() => active),
           window.pss.getSettings(),
           window.pss.getAutomation(),
           window.pss.getDevices(),
           window.pss.getReplayFiles(),
-          window.pss.getLogs(),
           window.pss.getTriggerConfig(),
           window.pss.getTriggerStatus(),
           window.pss.getTriggerCaptures(),
@@ -366,7 +364,7 @@ export function App() {
         lastState = state;
         lastEpoch = pages.at(-1)!.epoch;
         setSnapshot(current => ({ ...current, state, latest, ...mergeHistory(current, pages),
-          settings, automation, devices, replayFiles, logs, triggerConfig, triggerStatus, captures }));
+          settings, automation, devices, replayFiles, triggerConfig, triggerStatus, captures }));
         setError(null);
       } catch (loadError) {
         if (active) {
@@ -395,7 +393,7 @@ export function App() {
           return;
         }
         if (lastBridge !== null && lastBridge !== 'ready') {
-          // Host restarted or recovered: reload settings, devices, logs and the full sample history.
+          // Host restarted or recovered: reload settings, devices and the full sample history.
           bridgeReady = false;
           lastBridge = 'ready';
           setRefreshKey((value) => value + 1);
@@ -518,24 +516,23 @@ export function App() {
   const canManualControl = canControl && snapshot.state?.isAutomationRunning !== true && snapshot.state?.isReplaying !== true;
 
   // Keep slow page updates independent of the live waveform's request queue.
+  const programsLoaded = !!snapshot.automation?.programs;
   useEffect(() => {
     if (!hostAvailable || isPreview || loading || busyAction !== null
-      || !['automation', 'device', 'system'].includes(activePage)) return;
+      || !['automation', 'device'].includes(activePage)) return;
     let active = true;
     let timer: number | undefined;
     const pollPage = async () => {
       try {
         if (activePage === 'automation') {
-          const automation = await window.pss.getAutomation();
+          // Don't clone and transfer the complete sequence on every countdown tick.
+          const automation = await window.pss.getAutomation(programsLoaded);
           if (active) setSnapshot(current => ({ ...current, automation: {
             ...automation, programs: current.automation?.programs ?? automation.programs,
           } })); // Status polling must not replace the editor's draft.
         } else if (activePage === 'device') {
           const devices = await window.pss.getDevices();
           if (active) setSnapshot(current => ({ ...current, devices }));
-        } else {
-          const logs = await window.pss.getLogs();
-          if (active) setSnapshot(current => ({ ...current, logs }));
         }
       } catch {
         // Keep the last snapshot. The session poll reports host outages.
@@ -545,7 +542,7 @@ export function App() {
     };
     void pollPage();
     return () => { active = false; window.clearTimeout(timer); };
-  }, [activePage, hostAvailable, isPreview, loading, busyAction, refreshKey, snapshot.state?.sessionId]);
+  }, [activePage, hostAvailable, isPreview, loading, busyAction, refreshKey, snapshot.state?.sessionId, programsLoaded]);
 
   const setPreviewOutput = useCallback((enabled: boolean) => {
     setPreviewState((current) => ({ ...current, outputEnabled: enabled }));

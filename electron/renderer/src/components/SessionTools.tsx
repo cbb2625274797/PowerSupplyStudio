@@ -20,17 +20,21 @@ function SimulationLoad({ context }: Props) {
   const id = state.sessionId;
   const [profile, setProfile] = useState(state.simulationLoad?.profile ?? 0);
   const [resistance, setResistance] = useState(String(state.simulationLoad?.ohms ?? 10));
-  const ohms = Number(resistance);
-  const busy = !id || !context.hostAvailable || context.isPreview || !!context.busyAction || state.isAutomationRunning || state.isBusy;
+  // Dynamic profiles ignore the draft. The bridge still confirms the stored resistance.
+  const ohms = profile === 0 ? Number(resistance) : state.simulationLoad?.ohms;
+  const busy = !id || !context.hostAvailable || context.isPreview || !!context.busyAction || state.isAutomationRunning
+    || state.isBusy || !!state.recording;
+  const locked = busy || !state.canControl || !!state.fault?.active;
+  const valid = ohms != null && ohms >= 0.2 && ohms <= 100000;
   return <div className="sim-controls">
-    <label>仿真负载<select value={profile} disabled={busy} onChange={e => setProfile(Number(e.target.value))}>
-      <option value={0}>恒阻</option><option value={1}>脉冲</option><option value={2}>阶梯</option>
+    <label>仿真负载<select value={profile} disabled={locked} onChange={e => setProfile(Number(e.target.value))}>
+      <option value={0}>恒阻</option><option value={1}>脉冲 · 10 / 4 Ω，2 Hz</option><option value={2}>阶梯 · 2 → 20 Ω，每 2 秒一级</option>
     </select></label>
-    <label>电阻 Ω<input type="number" min={0.2} max={100000} step="any" value={resistance}
-      disabled={busy || profile !== 0} onChange={e => setResistance(e.target.value)} /></label>
-    <button className="button button-primary" disabled={busy || !(ohms >= 0.2 && ohms <= 100000)}
-      onClick={() => id && context.runAction('应用负载', () => window.pss.setSimulationLoad(id, profile, ohms))}>应用负载</button>
-    <button className="button button-secondary" disabled={busy || !!state.recording}
+    <label>恒阻 Ω（0.2–100000）<input type="number" min={0.2} max={100000} step="any" value={resistance}
+      disabled={locked || profile !== 0} onChange={e => setResistance(e.target.value)} /></label>
+    <button className="button button-primary" disabled={locked || !valid}
+      onClick={() => id && !locked && valid && context.runAction('应用负载', () => window.pss.setSimulationLoad(id, profile, ohms))}>应用负载</button>
+    <button className="button button-secondary" disabled={busy}
       onClick={() => id && context.runAction('结束仿真', () => window.pss.stopSimulation(id))}>结束仿真</button>
   </div>;
 }

@@ -87,13 +87,14 @@ export function AutomationPage({ context }: { context: PageContext }) {
   const replace = (s: SequenceProgram, title = '') => { editSequence(sequenceDraft(s)); setName(title); };
   const blocked = useRef(false);
   blocked.current = running || busy;
-  async function read(file: File) {
+  async function read(file?: File) {
+    if (locked || (!file && (!online || !state?.managedSequence))) return;
     setReading(true);
     try {
-      const next = await readSequence(file);
+      const next = file ? await readSequence(file) : program('sequence', await window.pss.readManagedSequence());
       if (blocked.current) throw new Error('运行或操作中，已取消导入。');
-      replace(next, file.name.replace(/\.json$/i, '').slice(0, 64));
-      setNotice('已导入编辑器，点击运行后生效。');
+      replace(next, file ? file.name.replace(/\.json$/i, '').slice(0, 64) : '旧版序列');
+      setNotice(file ? '已导入编辑器，点击运行后生效。' : '旧版 sequence.json 已读入草稿，未保存或运行。请核对步骤和输出。');
     } catch (e) { setNotice(message(e)); }
     finally { setReading(false); }
   }
@@ -174,6 +175,8 @@ export function AutomationPage({ context }: { context: PageContext }) {
                   const f = e.target.files?.[0]; e.target.value = ''; if (f && !locked) void read(f);
                 }} />
                 <button onClick={() => picker.current?.click()}><Upload />导入 JSON</button>
+                {state?.managedSequence && <button disabled={!online} title="从旧版 PowerSupplyStudio 目录读取 sequence.json，仅替换当前草稿"
+                  onClick={() => void read()}>读取 .NET 序列</button>}
                 <button disabled={!programs} onClick={() => { try { if (programs) download(programs.sequence); } catch { setNotice('无法下载序列文件。'); } }}><Download />导出 JSON</button>
                 <button onClick={() => replace(example)}>载入示例</button><button onClick={() => replace(defaults.sequence)}>新建序列</button>
               </div>

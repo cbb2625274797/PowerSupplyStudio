@@ -1,14 +1,17 @@
 // Test-only main-process side effect. Import BEFORE the packaged Studio main module.
 import { app, ipcMain } from 'electron';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
-import { isAbsolute, join, relative, sep } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { basename, isAbsolute, join, relative, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
 // Fail synchronously before production main can start a host. Never fall back to another SDK.
 assert.ok(app.isPackaged && process.argv.includes('--fake-ble-test'));
 assert.ok(!process.argv.includes('--no-hardware') && !process.env.PSS_BACKEND_EXE && !process.env.ELECTRON_RENDERER_URL);
 const home = realpathSync(process.env.TEMP);
+assert.match(basename(home), /^pss-electron-smoke-[a-zA-Z0-9]{6}$/, 'Expected fresh smoke-test TEMP');
+assert.equal(process.env.LOCALAPPDATA, process.env.TEMP, 'LOCALAPPDATA must be the disposable TEMP');
+assert.equal(realpathSync(process.env.LOCALAPPDATA), home);
 const profile = realpathSync(process.env.APPDATA);
 const backend = realpathSync(join(process.resourcesPath, 'backend'));
 function isolated(path) {
@@ -29,6 +32,32 @@ assert.ok(['PSS_ELECTRON_TOOL_REPLY', 'AtkDpNative.dll', 'atk_dp_monitor_read'].
 const report = join(home, 'result.json');
 assert.ok(!existsSync(report));
 for (const name of ['events.txt', 'slow-presets', 'silent', 'recover', 'down']) assert.ok(!existsSync(join(backend, name)), 'Reused fixture: ' + name);
+// Never reuse an existing profile (including a junction), even inside a test copy.
+assert.ok(!existsSync(join(home, 'PowerSupplyStudio-Rust')));
+const legacy = join(home, 'PowerSupplyStudio');
+mkdirSync(legacy);
+assert.equal(realpathSync(legacy), legacy);
+function fixture(name, data) {
+  const path = join(legacy, name);
+  const bytes = Buffer.from('\uFEFF' + JSON.stringify(data));
+  writeFileSync(path, bytes, { flag: 'wx' });
+  const modified = statSync(path, { bigint: true }).mtimeNs;
+  return () => {
+    assert.equal(realpathSync(path), path);
+    assert.equal(statSync(path, { bigint: true }).mtimeNs, modified, name + ' was rewritten');
+    assert.deepEqual(readFileSync(path), bytes, name + ' changed');
+  };
+}
+const checkSettingsFile = fixture('settings.json', { Presets: [
+  { Name: '  ', Voltage: 12, Current: 2, Enabled: true },
+  { Name: '超压', Voltage: 31, Current: 3, Enabled: true },
+  { Name: '正常', Voltage: 7.5, Current: 0.25, Enabled: true },
+  { Name: '负电流', Voltage: 9, Current: -1, Enabled: true },
+] });
+const checkSequenceFile = fixture('sequence.json', { Loop: true, LoopCount: 3, OutputOffAtEnd: true, Steps: [
+  { Name: '旧版起点', Voltage: 5.5, Current: null, Output: true, DwellSeconds: 0.25 },
+  { Name: null, Current: 0.3, DwellSeconds: 1 },
+] });
 writeFileSync(join(backend, 'slow-presets'), '', { flag: 'wx' });
 app.setPath('userData', profile);
 
@@ -81,12 +110,18 @@ function currentGroup() {
   if (!trace.includes('presets-done')) return trace.findLast(x => x.startsWith('group:'));
 }
 const handle = ipcMain.handle;
-const watched = new Set(['pss:read-dp200-presets', 'pss:get-state', 'pss:get-samples']);
+let imports = 0, actions = 0;
+const watched = new Set(['pss:read-dp200-presets', 'pss:get-state', 'pss:get-samples', 'pss:read-managed-sequence', 'pss:action']);
 ipcMain.handle = function (channel, listener) {
   if (!watched.delete(channel)) return handle.call(this, channel, listener);
   if (!watched.size) ipcMain.handle = handle;
   return handle.call(this, channel, async (event, ...args) => {
     if (event.sender !== windows[0]?.webContents || finished) return listener(event, ...args);
+    if (channel === 'pss:read-managed-sequence' || channel === 'pss:action') {
+      if (channel === 'pss:read-managed-sequence') imports++;
+      else actions++;
+      return listener(event, ...args);
+    }
     const start = performance.now();
     if (channel === 'pss:read-dp200-presets') {
       slowPresets.requests++;
@@ -304,7 +339,51 @@ async function check(main) {
   }, 'fixture handle closed');
   for (const name of ['silent', 'probe-timeout', 'down', 'stop']) assert.ok(trace.includes(name), name);
   checkDeviceReads(trace);
+
+  // Only after the deliberate disconnect: these are local presets, not SDK groups.
+  const { presets } = await run('window.pss.getSettings()');
+  assert.equal(presets.length, 10);
+  assert.deepEqual(presets.slice(0, 4), [
+    { index: 0, name: '预设 1', voltage: 12, current: 2, enabled: true },
+    { index: 1, name: '超压', voltage: 5, current: 3, enabled: false },
+    { index: 2, name: '正常', voltage: 7.5, current: 0.25, enabled: true },
+    { index: 3, name: '负电流', voltage: 9, current: 1, enabled: false },
+  ]);
+  assert.ok(final.some(m => m.includes('已修复旧版快捷预设 [1, 2, 4]')));
+
+  const automation = () => run('window.pss.getAutomation()');
+  const library = () => run('localStorage.getItem("pss.automation.library.v1")');
+  const original = await automation();
+  assert.equal(original.isRunning, false);
+  assert.deepEqual(original.programs.sequence.groups[0].steps, []);
+  assert.equal(await library(), null);
+  const priorActions = actions;
+  await mount(3);
+  const importButton = '[...document.querySelectorAll(".au-library button")].find(b => b.textContent.trim() === "读取 .NET 序列")';
+  await until(() => run(importButton + '?.matches(":enabled")'), 'enabled .NET import button');
+  assert.equal(imports, 0, 'Legacy sequence read without explicit request');
+  assert.equal(await run('document.querySelectorAll(".au-step").length'), 0);
+  await run(importButton + '.click()');
+  await until(() => run('document.querySelector(".au-editor [role=status]")?.textContent.includes("已读入草稿，未保存或运行")'), 'draft-only import');
+  assert.deepEqual(await run(`({
+    summary: document.querySelector('.au-tabs small').textContent,
+    loop: document.querySelector('.au-options input[type=checkbox]').checked,
+    steps: [...document.querySelectorAll('.au-step')].map(row => [...row.querySelectorAll('input, select')].map(el => el.value)),
+    runDisabled: document.querySelector('.au-control .button-primary').disabled,
+  })`), {
+    summary: '1 组 · 展开 6 步', loop: true, runDisabled: true,
+    steps: [['旧版起点', '5.5', '', 'true', '0.25'], ['步骤', '', '0.3', 'null', '1']],
+  });
+  assert.equal(imports, 1);
+  assert.equal(await library(), null, 'Draft saved into local library');
+  assert.deepEqual(await automation(), original, 'Host automation changed during draft import');
+  assert.equal((await state()).connection.mode, 'disconnected');
+  assert.equal(actions, priorActions, 'Unexpected host action during draft import');
+  assert.deepEqual(events(), trace, 'Unexpected SDK activity during draft import');
+  checkSettingsFile();
+  checkSequenceFile();
   return { ok: true, sessionId, epoch: sampleEpoch, silentMs, staleChecks, stale, recovered, downMs,
+    legacy: { repaired: [1, 2, 4], draftImports: imports, originalFilesIntact: true },
     reasons: { timeout, recovery, disconnect }, events: trace };
 }
 

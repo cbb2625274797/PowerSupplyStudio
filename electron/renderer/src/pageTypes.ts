@@ -4,7 +4,6 @@ import type {
   AppState,
   AutomationSnapshot,
   Device,
-  LogEntry,
   OutputSetpoint,
   ReplayFile,
   SystemSettings,
@@ -25,7 +24,6 @@ export interface HostSnapshot {
   automation: AutomationSnapshot | null;
   devices: Device[];
   replayFiles: ReplayFile[];
-  logs: LogEntry[];
   triggerConfig: TriggerConfig | null;
   triggerStatus: TriggerStatus | null;
   captures: TriggerCapture[];

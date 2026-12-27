@@ -76,6 +76,8 @@ export interface AppState {
   sampleRateHz?: number | null;
   desktopTools?: boolean;
   rustTools?: boolean;
+  logHistory?: boolean;
+  managedSequence?: boolean;
   monitorPaused?: boolean;
   simulationLoad?: { profile: number; ohms: number };
 }
@@ -423,10 +425,13 @@ export interface PssApi extends Dp200Api {
   getLatest(): Promise<Telemetry | null>;
   getSamples(query?: SampleQuery): Promise<TelemetryBatch>;
   getSettings(): Promise<SystemSettings | null>;
-  getAutomation(): Promise<AutomationSnapshot>;
+  getAutomation(statusOnly?: boolean): Promise<AutomationSnapshot>;
+  readManagedSequence(): Promise<SequenceProgram>;
   getDevices(): Promise<Device[]>;
   getReplayFiles(): Promise<ReplayFile[]>;
   getLogs(): Promise<LogEntry[]>;
+  // Rust history only. No changes: null; stale or empty cursor: full replacement.
+  getLogs(afterId: string): Promise<{ append: boolean; entries: LogEntry[] } | null>;
   getTriggerConfig(): Promise<TriggerConfig | null>;
   getTriggerStatus(): Promise<TriggerStatus>;
   getTriggerCaptures(): Promise<TriggerCapture[]>;
@@ -476,6 +481,7 @@ export const IPC_CHANNELS = {
   readDp200BluetoothName: 'pss:read-dp200-bluetooth-name',
   saveDp200BluetoothName: 'pss:save-dp200-bluetooth-name',
   getAutomation: 'pss:get-automation',
+  readManagedSequence: 'pss:read-managed-sequence',
   getDevices: 'pss:get-devices',
   getReplayFiles: 'pss:get-replay-files',
   getLogs: 'pss:get-logs',
