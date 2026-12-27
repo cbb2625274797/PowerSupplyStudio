@@ -111,7 +111,7 @@ function currentGroup() {
 }
 const handle = ipcMain.handle;
 let imports = 0, actions = 0;
-const watched = new Set(['pss:read-dp200-presets', 'pss:get-state', 'pss:get-samples', 'pss:read-managed-sequence', 'pss:action']);
+const watched = new Set(['pss:read-dp200-presets', 'pss:get-state', 'pss:get-wave-block', 'pss:read-managed-sequence', 'pss:action']);
 ipcMain.handle = function (channel, listener) {
   if (!watched.delete(channel)) return handle.call(this, channel, listener);
   if (!watched.size) ipcMain.handle = handle;
@@ -153,9 +153,9 @@ ipcMain.handle = function (channel, listener) {
     const batch = await listener(event, ...args);
     if (event.sender === windows[0]?.webContents && !finished) {
       if (epoch && epoch !== batch.epoch) fail(Error('Renderer sample epoch changed'));
-      const last = batch.samples.at(-1);
-      if (last) {
-        wave = { read, epoch: batch.epoch, sequence: last.sequence, workSeconds: last.workSeconds };
+      if (batch.count) {
+        wave = { read, epoch: batch.epoch, sequence: batch.nextCursor - 1,
+          workSeconds: Math.floor(batch.rows[8 * batch.count - 1] / 8) };
         const group = duringSweep && currentGroup();
         const prior = slowPresets.samples.at(-1);
         if (group && group !== prior?.group && (!prior || wave.sequence > prior.sequence))
@@ -177,6 +177,7 @@ async function check(main) {
     return s.connection.hostBridge === 'ready' && s.hasTelemetry && s;
   }, 'automatic fixture connection', 15000);
   assert.equal(first.rustTools, true);
+  assert.equal(first.compactWave, true);
   assert.equal(first.connection.deviceName, 'DP200');
   assert.equal(first.maskedSerial, '****FAKE');
   const { sessionId } = first;

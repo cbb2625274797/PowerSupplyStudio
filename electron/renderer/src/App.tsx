@@ -18,6 +18,7 @@ import { DevicePage, ScopePage, SystemPage } from './pages/InstrumentPages';
 import { AutomationPage } from './pages/AutomationPage';
 import { TriggerPage } from './pages/TriggerPage';
 import { Dashboard } from './pages/Dashboard';
+import { readWavePage } from './wavePage';
 import { latestFromWave } from './latestFromWave';
 import { MAX_RETAINED_SAMPLES, TelemetryHistory } from './telemetryHistory';
 import { useDp200Config } from './useDp200Config';
@@ -107,24 +108,42 @@ function previewSamples(clock: number, preview: PreviewState): TelemetrySample[]
   return list;
 }
 
-const SAMPLE_LIMIT = 2000;
+type WavePosition = { epoch: string | null; cursor: number };
+const startPosition: WavePosition = { epoch: null, cursor: 0 };
 
-// A resume can have more than one page waiting. Keep the bridge cursor serial,
-// and don't flatten the pages into another full-size array before merging.
-async function readTelemetryHistory(keepReading: () => boolean): Promise<TelemetryBatch[]> {
+// Stage the continuation locally. Only the effect that publishes these pages can
+// acknowledge it; a superseded read will be replayed from the last accepted pair.
+async function readTelemetryHistory(position: WavePosition, compact: boolean, keepReading: () => boolean) {
+  const limit = compact ? 8192 : 2000;
   const pages: TelemetryBatch[] = [];
+  let more = false;
   do {
+    const query = { ...position, limit };
     try {
-      const page = await window.pss.getSamples({ limit: SAMPLE_LIMIT });
+      const page = await (compact ? readWavePage(query) : window.pss.getSamples(query));
+      const tail = page.samples.at(-1);
+      const cursor = page.nextCursor ?? (tail ? tail.sequence + 1 : page.epoch === position.epoch ? position.cursor : 0);
+      more = page.samples.length === limit && (page.epoch !== position.epoch || cursor > position.cursor);
+      position = { epoch: page.epoch, cursor };
       pages.push(page);
-      if (page.samples.length < SAMPLE_LIMIT) break;
     } catch (error) {
-      // The bridge has already advanced past every successful page.
       if (!pages.length) throw error;
-      break;
+      // Publish the successful prefix; retry the failed page on a later tick.
+      return { pages, position, more: false, failed: true };
     }
-  } while (pages.length * SAMPLE_LIMIT < MAX_RETAINED_SAMPLES && keepReading());
-  return pages;
+  } while (more && pages.length * limit < MAX_RETAINED_SAMPLES && keepReading());
+  return { pages, position, more, failed: false };
+}
+
+// Promise.all alone releases the poll lock on the first rejection, even if a
+// sibling is still fetching history. Drain the group before yielding the lane.
+async function pollGroup<T extends unknown[]>(requests: [...T]) {
+  try {
+    return await Promise.all(requests);
+  } catch (error) {
+    await Promise.allSettled(requests);
+    throw error;
+  }
 }
 
 function mergeHistory({ samples, sampleEpoch }: LiveSnapshot, pages: TelemetryBatch[]) {
@@ -164,7 +183,13 @@ export function App() {
   const requestInFlight = useRef<symbol | null>(null);
   const fastActive = useRef(false);
   const requestSamples = useRef<((resume: boolean) => void) | null>(null);
-  const setpointRevision = useRef(0);
+  const accepted = useRef(startPosition);
+  const pendingLoad = useRef<(() => void) | null>(null);
+  const revision = useRef(0);
+  const reload = useCallback(() => {
+    // Invalidate immediately, even before React runs the old effect cleanup.
+    setRefreshKey(++revision.current);
+  }, []);
 
   // Keep the moving backdrop out of the live scope's composition path.
   useEffect(() => {
@@ -280,7 +305,7 @@ export function App() {
       && typeof window.pss?.restartHost === 'function') {
       notify('正在重新启动本地宿主…');
       void window.pss.restartHost().then(() => {
-        setRefreshKey((value) => value + 1);
+        reload();
       }).catch((restartError: unknown) => {
         setLoading(false);
         const message = errorMessage(restartError);
@@ -289,26 +314,30 @@ export function App() {
       });
       return;
     }
-    setRefreshKey((value) => value + 1);
-  }, [hostBridge, isPreview, notify]);
+    reload();
+  }, [hostBridge, isPreview, notify, reload]);
 
   useEffect(() => {
     let active = true;
     const requestToken = Symbol('host-poll');
-    // A confirmed setpoint starts a fresh polling cycle. Discard older state still in flight.
-    const revision = setpointRevision.current;
-    let retryTimer: number | null = null;
+    const currentCycle = () => active && revision.current === refreshKey;
     let slowTimer: number | null = null;
     let lastBridge: HostBridgeStatus | null = null;
     let bridgeReady = false;
     let statePollPending = false;
     let samplePollPending = false;
-    let lastEpoch: string | null = null;
+    // A disconnected source has no regular offscreen reads. Retry a failed
+    // final page on the slow cadence, never in a tight releaseRequest loop.
+    let retryWave = false;
     let lastState: AppState | null = null;
 
     const releaseRequest = (justReadSamples = false) => {
-      if (requestInFlight.current === requestToken) requestInFlight.current = null;
-      if (!active) return;
+      if (requestInFlight.current !== requestToken) return;
+      requestInFlight.current = null;
+      const nextLoad = pendingLoad.current;
+      pendingLoad.current = null;
+      if (nextLoad) return nextLoad();
+      if (!currentCycle()) return;
       if (statePollPending) void pollLive(justReadSamples);
       else if (bridgeReady && samplePollPending) void pollSamples();
     };
@@ -319,7 +348,9 @@ export function App() {
         lastBridge = bridge;
         bridgeReady = false;
         lastState = null;
-        lastEpoch = null;
+        retryWave = false;
+        samplePollPending = false;
+        accepted.current = startPosition;
         setSnapshot({ ...initialSnapshot, state });
         setError(null);
         return false;
@@ -330,28 +361,30 @@ export function App() {
     const refreshOfflineState = async () => {
       try {
         const state = await window.pss.getState();
-        if (active) applyBridgeState(state);
+        if (currentCycle()) applyBridgeState(state);
       } catch {
         // Keep the current snapshot when the host is still starting or unavailable.
       }
     };
 
     const loadInitial = async () => {
-      if (!active) return;
+      if (!currentCycle()) return;
       if (requestInFlight.current !== null) {
-        retryTimer = window.setTimeout(() => void loadInitial(), 100);
+        pendingLoad.current = loadInitial;
         return;
       }
       requestInFlight.current = requestToken;
+      let epochChanged = false;
       try {
         const state = await window.pss.getState();
-        if (!active) return;
+        if (!currentCycle()) return;
         lastBridge = state.connection.hostBridge;
         if (!applyBridgeState(state)) return;
         bridgeReady = true;
-        const [latest, pages, settings, automation, devices, replayFiles, triggerConfig, triggerStatus, captures] = await Promise.all([
+        lastState = state;
+        const [latest, wave, settings, automation, devices, replayFiles, triggerConfig, triggerStatus, captures] = await pollGroup([
           window.pss.getLatest(),
-          readTelemetryHistory(() => active),
+          readTelemetryHistory(accepted.current, !!state.compactWave, () => currentCycle() && !statePollPending),
           window.pss.getSettings(),
           window.pss.getAutomation(),
           window.pss.getDevices(),
@@ -360,33 +393,40 @@ export function App() {
           window.pss.getTriggerStatus(),
           window.pss.getTriggerCaptures(),
         ]);
-        if (!active || revision !== setpointRevision.current) return;
-        lastState = state;
-        lastEpoch = pages.at(-1)!.epoch;
+        if (!currentCycle()) return;
+        const { pages, position, more } = wave;
+        // The acquisition can change while the initial meter and pages are
+        // loading in parallel. Reconcile the meter just as on the fast path.
+        epochChanged = position.epoch !== (accepted.current.epoch ?? pages[0].epoch);
+        if (epochChanged) statePollPending = true;
+        retryWave = wave.failed;
+        accepted.current = position;
+        if (statePollPending && more) samplePollPending = true;
         setSnapshot(current => ({ ...current, state, latest, ...mergeHistory(current, pages),
           settings, automation, devices, replayFiles, triggerConfig, triggerStatus, captures }));
         setError(null);
       } catch (loadError) {
-        if (active) {
+        if (currentCycle()) {
+          retryWave = true;
           setError(errorMessage(loadError));
           await refreshOfflineState();
         }
       } finally {
-        if (active) setLoading(false);
-        releaseRequest();
+        if (currentCycle()) setLoading(false);
+        releaseRequest(epochChanged);
       }
     };
 
     // Slow path: keep one pending refresh so sample requests cannot starve state updates.
     const pollLive = async (justReadSamples = false) => {
-      if (!active) return;
+      if (!currentCycle()) return;
       statePollPending = true;
       if (requestInFlight.current !== null) return;
       statePollPending = false;
       requestInFlight.current = requestToken;
       try {
         const state = await window.pss.getState();
-        if (!active) return;
+        if (!currentCycle()) return;
         const bridge = state.connection.hostBridge;
         if (bridge !== 'ready') {
           applyBridgeState(state);
@@ -396,29 +436,29 @@ export function App() {
           // Host restarted or recovered: reload settings, devices and the full sample history.
           bridgeReady = false;
           lastBridge = 'ready';
-          setRefreshKey((value) => value + 1);
+          reload();
           return;
         }
         lastBridge = 'ready';
         bridgeReady = true;
-        const [latest, triggerStatus, captures] = await Promise.all([
+        const [latest, triggerStatus, captures] = await pollGroup([
           window.pss.getLatest(),
           window.pss.getTriggerStatus(),
           window.pss.getTriggerCaptures(),
         ]);
-        if (!active || revision !== setpointRevision.current) return;
+        if (!currentCycle()) return;
         // Keep the cursor warm at the state cadence off-screen, including one
         // final read on disconnect. A session change always warrants a read.
         const sourceChanged = state.sessionId !== lastState?.sessionId || state.sourceKind !== lastState?.sourceKind
-          || state.hasTelemetry !== lastState?.hasTelemetry;
-        if (!justReadSamples && (sourceChanged || (!fastActive.current && (state.hasTelemetry || state.isReplaying)))) {
+          || state.hasTelemetry !== lastState?.hasTelemetry || state.isReplaying !== lastState?.isReplaying;
+        if (!justReadSamples && (sourceChanged || retryWave || (!fastActive.current && (state.hasTelemetry || state.isReplaying)))) {
           samplePollPending = true;
         }
         lastState = state;
         setSnapshot((current) => ({ ...current, state, latest, triggerStatus, captures }));
         setError(null);
       } catch (pollError) {
-        if (active) {
+        if (currentCycle()) {
           setError(errorMessage(pollError));
           await refreshOfflineState();
         }
@@ -428,23 +468,26 @@ export function App() {
     };
 
     const pollSamples = async (resume = false) => {
-      if (!active || !bridgeReady) return;
+      if (!currentCycle() || !bridgeReady) return;
       if (resume) samplePollPending = true;
       if (requestInFlight.current !== null) return;
       samplePollPending = false;
       requestInFlight.current = requestToken;
       let epochChanged = false;
       try {
-        const pages = await readTelemetryHistory(() => active && !statePollPending);
-        if (!active || revision !== setpointRevision.current) return;
+        const { pages, position, more, failed } = await readTelemetryHistory(accepted.current, !!lastState?.compactWave,
+          () => currentCycle() && !statePollPending);
+        if (!currentCycle()) return;
+        retryWave = failed;
         const last = pages.at(-1)!;
-        if (pages.length === 1 && !last.samples.length && !last.lostSamples && last.epoch === lastEpoch) return;
+        const previous = accepted.current;
+        accepted.current = position;
+        if (pages.length === 1 && !last.samples.length && !last.lostSamples && last.epoch === previous.epoch) return;
         // An epoch change may precede the next state tick, and DP200 may
         // already have a meter reading but no waveform. Reconcile both now.
-        epochChanged = lastEpoch !== null && last.epoch !== lastEpoch;
+        epochChanged = previous.epoch !== null && last.epoch !== previous.epoch;
         if (epochChanged) statePollPending = true;
-        lastEpoch = last.epoch;
-        if (statePollPending && last.samples.length === SAMPLE_LIMIT) samplePollPending = true;
+        if (statePollPending && more) samplePollPending = true;
         setSnapshot(current => {
           const merged = mergeHistory(current, pages);
           if (merged.samples === current.samples && merged.sampleEpoch === current.sampleEpoch) return current;
@@ -452,7 +495,7 @@ export function App() {
           return { ...current, ...merged, latest };
         });
       } catch {
-        // Transient fast-path failure; the slow poll reports connectivity and payload errors.
+        retryWave = true;
       } finally {
         releaseRequest(epochChanged);
       }
@@ -464,10 +507,10 @@ export function App() {
     return () => {
       active = false;
       requestSamples.current = null;
-      if (retryTimer !== null) window.clearTimeout(retryTimer);
+      if (pendingLoad.current === loadInitial) pendingLoad.current = null;
       if (slowTimer !== null) window.clearInterval(slowTimer);
     };
-  }, [refreshKey]);
+  }, [refreshKey, reload]);
 
   // Automation reads live V/I/mode and Device reads the meter. Do not infer
   // the next sample time from a measured rate or from an empty response.
@@ -572,21 +615,20 @@ export function App() {
       }
       const readback = result.confirmedSetpoint;
       if (result.ok && readback) {
-        setpointRevision.current += 1;
         setSnapshot((current) => current.state?.sessionId === readback.sessionId
           ? { ...current, state: { ...current.state, setpoint: readback.setpoint } }
           : current);
       }
       notify(result.ok ? `${label}已完成。` : result.message);
-      if (result.ok) setRefreshKey((value) => value + 1);
+      if (result.ok) reload();
     }).catch((actionError: unknown) => {
       setBusyAction(null);
       const message = errorMessage(actionError);
       setError(message);
       notify(message);
-      setRefreshKey((value) => value + 1);
+      reload();
     });
-  }, [isPreview, notify]);
+  }, [isPreview, notify, reload]);
 
   const togglePreview = useCallback(() => {
     if (!isPreview) {
@@ -618,7 +660,7 @@ export function App() {
     } finally {
       stopping.current = false;
       setEmergencyPending(false);
-      setRefreshKey(value => value + 1);
+      reload();
     }
   };
   const dp200 = useDp200Config(snapshot.state, isPreview, busyAction !== null || emergencyPending);

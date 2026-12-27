@@ -14,19 +14,19 @@ assert.equal(realpathSync(process.env.LOCALAPPDATA), home);
 app.setPath('userData', process.env.APPDATA);
 app.setPath('downloads', home);
 const windows = [];
-// Observe the renderer's own reads. A second getSamples consumer would advance
-// the shared bridge cursor and could mask a stopped renderer poll loop.
+// Observe the actual renderer polls without creating a second consumer.
+const compatibility = process.env.PSS_COMPAT_TEST;
 let reads = 0;
 let wave;
 const handle = ipcMain.handle;
 ipcMain.handle = function (channel, listener) {
-  if (channel !== 'pss:get-samples') return handle.call(this, channel, listener);
+  if (channel !== (compatibility ? 'pss:get-samples' : 'pss:get-wave-block')) return handle.call(this, channel, listener);
   ipcMain.handle = handle;
   return handle.call(this, channel, async (event, ...args) => {
     const read = ++reads;
     const batch = await listener(event, ...args);
-    if (event.sender === windows[0]?.webContents && batch.samples.length) {
-      wave = { read, epoch: batch.epoch, sequence: batch.samples.at(-1).sequence };
+    if (event.sender === windows[0]?.webContents && (compatibility ? batch.samples.length : batch.count)) {
+      wave = { read, epoch: batch.epoch, sequence: batch.nextCursor - 1 };
     }
     return batch;
   });
@@ -179,8 +179,22 @@ async function check(main) {
     const s = await run('window.pss.getState()');
     return s.connection.hostBridge === 'ready' && s;
   }, 'Rust bootstrap');
+  if (compatibility) {
+    assert.equal(!!initial.rustTools, compatibility === 'legacy-rust');
+    assert.ok(!initial.compactWave && !initial.isScanning && initial.sourceKind === 'none');
+    assert.ok((await run('window.pss.startSimulation()')).ok);
+    const sim = await run('window.pss.getState()');
+    assert.equal(sim.sourceKind, 'simulation');
+    const navigation = await checkNavigation(run, sim.sessionId);
+    const query = 'window.pss.getSamples({ epoch:null, cursor:0, limit:3 })';
+    const a = await run(query), b = await run(query);
+    assert.equal(a.nextCursor, 3);
+    assert.deepEqual(a, b);
+    return { compatibility, navigation };
+  }
   assert.equal(initial.rustTools, true);
   assert.equal(initial.logHistory, true);
+  assert.equal(initial.compactWave, true);
   assert.ok(!initial.managedSequence);
   assert.equal(initial.sourceKind, 'none');
   assert.equal(initial.isScanning, false);
@@ -194,6 +208,13 @@ async function check(main) {
   assert.equal((await run('window.pss.getSettings()')).presets.length, 10);
   assert.ok((await run('window.pss.getTriggerConfig()')).conditions.length > 0);
   const navigation = await checkNavigation(run, sim.sessionId);
+  // Cross the real contextBridge. A plain object in place of a typed array
+  // would break the decoder even if the main process saw valid samples.
+  const compact = await run("(async () => { const key = { epoch: null, cursor: 0, limit: 1 }; " +
+    "const a = await window.pss.getWaveBlock(key), b = await window.pss.getSamples(key); " +
+    "const s = b.samples[0]; return a.rows instanceof Float64Array && a.epoch === b.epoch && a.count === 1 " +
+    "&& a.nextCursor === b.nextCursor && a.rows[0] === s.sampledAt && a.rows[1] === s.voltageV && a.rows[2] === s.currentA; })()");
+  assert.equal(compact, true);
   const migration = await checkMigration(main, run, sid);
   assert.equal((await run('window.pss.openDiagnostics()')).ok, true);
   const diag = await until(() => windows.find(w => w !== main && !w.webContents.isLoading() && w.webContents.getURL() === 'pss://app/diagnostics.html'), 'diagnostic window');
@@ -209,7 +230,7 @@ async function check(main) {
   assert.equal((await run('window.pss.stopSimulation(' + sid + ')')).ok, true);
   assert.equal((await run('window.pss.getState()')).sourceKind, 'none');
   assert.equal((await run('window.pss.clearHostLogs()')).ok, true);
-  return { diagnostics: true, tools: true, navigation, migration };
+  return { diagnostics: true, tools: true, navigation, migration, compact };
 }
 app.on('browser-window-created', (_event, window) => {
   // The production code calls show() once ready; keep only this disposable copy hidden.

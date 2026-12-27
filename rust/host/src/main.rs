@@ -7,6 +7,7 @@ mod engine;
 mod http;
 mod sdk;
 mod trigger;
+mod wave;
 use chrono::Utc;
 use data::{History, Sample};
 use serde::{Deserialize, Serialize};
@@ -179,10 +180,8 @@ async fn start(offline: bool) -> Result<()> {
             if line.trim().is_empty() || line.len() > 4096 {
                 break;
             }
-            if let Some(reply) = desktop.handle(line.trim_end()) {
-                if writeln!(io::stdout(), "PSS_ELECTRON_TOOL_REPLY {reply}").is_err() {
-                    break;
-                }
+            if desktop.handle(line.trim_end(), &mut io::stdout()).is_err() {
+                break;
             }
             line.clear();
         }
@@ -191,7 +190,7 @@ async fn start(offline: bool) -> Result<()> {
     println!(
         "PSS_ELECTRON_BOOTSTRAP {}",
         json!({"endpoint":format!("http://{authority}"),"token":token,"desktopTools":false,"rustTools":true,
-            "logHistory":true,"managedSequence":!offline,"instanceId":reg.as_ref().map(|r|&r.id)})
+            "logHistory":true,"compactWave":1,"managedSequence":!offline,"instanceId":reg.as_ref().map(|r|&r.id)})
     );
     io::stdout().flush()?;
     let app = axum::serve(server, app);

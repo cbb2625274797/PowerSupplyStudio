@@ -199,3 +199,231 @@ test('partial catch-up failure keeps advanced pages; session reset and host reco
   assert.equal(h.snapshot.samples.length, 2);
   assert.equal(h.snapshot.latest.sequence, 1);
 });
+
+const pageAt = (start, length, epoch = 'a', lost = 0) => ({
+  ...batch(start, length, epoch, lost), nextCursor: start + length,
+});
+const query = (epoch = null, cursor = 0, limit = 2000) => ({ epoch, cursor, limit });
+function delayed() {
+  let release;
+  const promise = new Promise(resolve => { release = resolve; });
+  return { promise, release };
+}
+
+for (const compactWave of [false, true]) {
+  const size = compactWave ? 8192 : 2000;
+  const route = compactWave ? 'readWavePage' : 'getSamples';
+  const state = { compactWave, connection: { hostBridge: 'ready', mode: 'connected' },
+    sessionId: 'one', sourceKind: 'simulation', hasTelemetry: true };
+
+  test(route + ': full retention catch-up starts at the host oldest cursor, then resumes without overlap', async t => {
+    const calls = [];
+    const end = 51_000 + limit;
+    const h = await mount({ getState: async () => state, [route]: async q => {
+      calls.push(q);
+      const start = q.epoch === null ? 51_000 : q.cursor;
+      return pageAt(start, Math.min(size, end - start));
+    } });
+    t.after(h.dispose);
+    const expected = [query(null, 0, size)];
+    for (let i = size; i < limit; i += size) expected.push(query('a', 51_000 + i, size));
+    assert.deepEqual(calls, expected);
+    assert.equal(h.snapshot.samples.length, limit);
+    assert.equal(h.snapshot.samples.at(0).sequence, 51_000);
+    assert.equal(h.snapshot.samples.at(-1).sequence, end - 1);
+    const frozen = h.snapshot.samples;
+    await h.tick(33);
+    assert.deepEqual(calls.at(-1), query('a', end, size));
+    assert.equal(h.snapshot.samples, frozen);
+  });
+
+  for (const action of ['refresh', 'confirm']) {
+    test(route + ': ' + action + ' invalidates an in-flight long read, replays only from the accepted pair', async t => {
+      const calls = [], blocked = delayed();
+      const current = { ...state };
+      const replies = [pageAt(80, 3), pageAt(83, size), blocked.promise, pageAt(83, size), pageAt(83 + size, 2)];
+      const h = await mount({ getState: async () => ({ ...current }), [route]: async q => {
+        calls.push(q); return replies.shift();
+      } });
+      t.after(h.dispose);
+      const accepted = h.snapshot.samples;
+      await h.tick(33);
+      await h.page('trigger'); await h.hide(true);
+      if (action === 'confirm') {
+        current.setpoint = { voltageV: 5, currentLimitA: 1 };
+        await h.confirm(current.setpoint);
+        assert.deepEqual(h.snapshot.state.setpoint, current.setpoint);
+      } else {
+        await h.refresh(); await h.refresh();
+      }
+      await h.page('scope'); await h.hide(false); await h.tick(33);
+      const prefix = [query(null, 0, size), query('a', 83, size), query('a', 83 + size, size)];
+      assert.deepEqual(calls, prefix, 'new effect must wait for the old read');
+      assert.equal(h.snapshot.samples, accepted);
+      blocked.release(pageAt(0, size, 'stale'));
+      await h.flush();
+      assert.deepEqual(calls, [...prefix, ...prefix.slice(1)]);
+      assert.equal(h.snapshot.sampleEpoch, 'a');
+      assert.equal(h.snapshot.samples.length, size + 5);
+      assert.equal(h.snapshot.samples.at(0), accepted.at(0));
+      assert.equal(h.snapshot.samples.at(-1).sequence, 84 + size);
+    });
+  }
+
+  test(route + ': initial partial failure, subsequent failure and page changes preserve the successful prefix', async t => {
+    const calls = [];
+    const replies = [pageAt(5, size), null, null, pageAt(5 + size, 2), pageAt(7 + size, 1)];
+    const h = await mount({ getState: async () => state, [route]: async q => {
+      calls.push(q);
+      const page = replies.shift();
+      if (!page) throw Error('temporary page failure');
+      return page;
+    } });
+    t.after(h.dispose);
+    assert.equal(h.snapshot.samples.length, size);
+    await h.page('system'); await h.tick(1000);
+    assert.equal(h.snapshot.samples.length, size);
+    await h.page('device'); await h.page('automation'); await h.tick(33);
+    assert.deepEqual(calls, [query(null, 0, size), ...Array(3).fill(query('a', 5 + size, size)), query('a', 7 + size, size)]);
+    assert.equal(h.snapshot.samples.length, size + 3);
+    assert.equal(h.snapshot.latest.sequence, 7 + size);
+  });
+}
+
+test('refresh during initial load with failed metadata drains the pending wave and does not acknowledge discarded results', async t => {
+  const blocked = delayed(), calls = [];
+  const h = await mount({ getSettings: async () => { throw Error('settings unavailable'); },
+    getSamples: async q => { calls.push(q); return calls.length === 1 ? blocked.promise : pageAt(700, 3); } });
+  t.after(h.dispose);
+  h.pss.getSettings = async () => null;
+  await h.tick(33); await h.tick(1000); await h.refresh(); await h.refresh();
+  assert.deepEqual(calls, [query()]);
+  blocked.release(pageAt(0, 2000, 'discarded'));
+  await h.flush();
+  assert.deepEqual(calls, [query(), query()]);
+  assert.equal(h.snapshot.samples.length, 3);
+  assert.equal(h.snapshot.samples.at(0).sequence, 700);
+});
+
+test('pending state preempts a long compact load; hide and resume coalesce without advancing the cursor twice', async t => {
+  const blocked = delayed(), calls = [];
+  const replies = [blocked.promise, pageAt(8192, 8192), pageAt(16384, 3)];
+  const h = await mount({ getState: async () => {
+    calls.push('state');
+    return { compactWave: true, hasTelemetry: true, connection: { hostBridge: 'ready' } };
+  }, readWavePage: async q => { calls.push(q); return replies.shift(); } });
+  t.after(h.dispose);
+  await h.tick(1000); await h.tick(1000);
+  await h.page('system'); await h.hide(true); await h.page('scope'); await h.hide(false);
+  await h.tick(33);
+  assert.deepEqual(calls, ['state', query(null, 0, 8192)]);
+  blocked.release(pageAt(0, 8192));
+  await h.flush();
+  assert.deepEqual(calls, ['state', query(null, 0, 8192), 'state', query('a', 8192, 8192), query('a', 16384, 8192)]);
+  assert.equal(h.snapshot.samples.length, 16387);
+  assert.equal(h.snapshot.latest.sequence, 16386);
+});
+
+test('epoch swap inside a long read, empty/lost responses, legacy batches and bridge restart use paired positions', async t => {
+  const calls = [];
+  const replies = [batch(80, 3), pageAt(83, 2000), pageAt(420, 2000, 'b'), pageAt(2420, 1, 'b'),
+    pageAt(3000, 0, 'b', 579), batch(3000, 0, 'b'), batch(3000, 1, 'b'), pageAt(97, 0, 'c'), pageAt(97, 1, 'c')];
+  const h = await mount({ getSamples: async q => { calls.push(q); return replies.shift(); } });
+  t.after(h.dispose);
+  await h.tick(33);
+  assert.equal(h.snapshot.sampleEpoch, 'b');
+  assert.equal(h.snapshot.samples.length, 2001);
+  assert.equal(h.snapshot.samples.at(0).sequence, 420);
+  await h.tick(33);
+  assert.equal(h.snapshot.samples.length, 0);
+  await h.tick(33); await h.tick(33);
+  assert.equal(h.snapshot.samples.at(-1).sequence, 3000);
+  await h.tick(33); await h.tick(33);
+  assert.deepEqual(calls, [query(), query('a', 83), query('a', 2083), query('b', 2420), query('b', 2421),
+    query('b', 3000), query('b', 3000), query('b', 3001), query('c', 97)]);
+  h.state.connection = { hostBridge: 'offline', mode: 'disconnected' };
+  await h.tick(1000); await h.tick(33);
+  assert.equal(h.snapshot.samples.length, 0);
+  h.state.compactWave = true;
+  h.state.connection = { hostBridge: 'ready', mode: 'connected' };
+  h.pss.readWavePage = async q => { calls.push(q); return pageAt(1, 2, 'c'); };
+  await h.tick(1000);
+  assert.equal(calls.length, 10);
+  assert.deepEqual(calls.at(-1), query(null, 0, 8192));
+  assert.equal(h.snapshot.samples.at(0).sequence, 1);
+});
+
+test('offscreen disconnect retries the failed final page once per state tick, then goes idle until reconnect', async t => {
+  const calls = [];
+  const replies = [pageAt(0, 4), pageAt(4, 2000), null, null, pageAt(0, 0, 'none'), pageAt(720, 1, 'next')];
+  const h = await mount({ getSamples: async q => {
+    calls.push(q);
+    const page = replies.shift();
+    if (!page) throw Error('transient error');
+    return page;
+  } });
+  t.after(h.dispose);
+  await h.hide(true);
+  Object.assign(h.state, { sessionId: null, sourceKind: 'none', hasTelemetry: false });
+  await h.tick(1000);
+  assert.equal(h.snapshot.samples.length, 2004);
+  assert.equal(calls.length, 3);
+  await h.tick(1000);
+  assert.equal(calls.length, 4);
+  await h.tick(1000); await h.tick(1000);
+  assert.equal(h.snapshot.samples.length, 0);
+  assert.deepEqual(calls, [query(), query('a', 4), ...Array(3).fill(query('a', 2004))]);
+  Object.assign(h.state, { sessionId: 'two', sourceKind: 'hardware', hasTelemetry: true });
+  await h.tick(1000);
+  assert.deepEqual(calls.at(-1), query('none', 0));
+  assert.equal(h.snapshot.samples.at(0).sequence, 720);
+});
+
+test('a stale slow state cannot undo confirmed settings or reset the accepted position while changing pages', async t => {
+  const calls = [], blocked = delayed();
+  const h = await mount({ getSamples: async q => { calls.push(q); return pageAt(q.cursor, 2); } });
+  t.after(h.dispose);
+  h.pss.getState = () => blocked.promise;
+  await h.tick(1000);
+  await h.page('trigger');
+  h.state.setpoint = { voltageV: 3.3, currentLimitA: 0.1 };
+  h.pss.getState = async () => ({ ...h.state });
+  await h.confirm(h.state.setpoint);
+  await h.page('dashboard');
+  assert.deepEqual(calls, [query()]);
+  assert.equal(h.snapshot.state.setpoint, h.state.setpoint);
+  blocked.release({ connection: { hostBridge: 'offline' } });
+  await h.flush();
+  assert.deepEqual(calls, [query(), query('a', 2)]);
+  assert.equal(h.snapshot.state.setpoint, h.state.setpoint);
+  assert.equal(h.snapshot.samples.length, 4);
+});
+
+test('compact hardware history cannot reanimate a missing meter or overwrite counters after a clear', async t => {
+  const state = { compactWave: true, rustTools: true, sourceKind: 'hardware', controlSurface: 'dp200-dedicated-edit',
+    hasTelemetry: false, connection: { hostBridge: 'ready', mode: 'connected' } };
+  const meter = { ...sample(0), energyWh: 0, capacityAh: 0, workSeconds: 0 };
+  const h = await mount({ getState: async () => ({ ...state }), getLatest: async () => state.hasTelemetry ? meter : null,
+    readWavePage: async q => pageAt(q.cursor, 300) });
+  t.after(h.dispose);
+  await h.tick(33);
+  assert.equal(h.snapshot.samples.length, 600);
+  assert.equal(h.snapshot.latest, null);
+  state.hasTelemetry = true;
+  await h.tick(1000); await h.tick(33);
+  assert.equal(h.snapshot.latest.sequence, 1199);
+  assert.equal(h.snapshot.latest.workSeconds, 0);
+  assert.equal(h.snapshot.latest.capacityAh, 0);
+  assert.equal(h.snapshot.latest.energyWh, 0);
+});
+
+test('a new epoch during the first long read reconciles the meter even before the first timer tick', async t => {
+  const replies = [pageAt(0, 2000), pageAt(20, 2, 'new')];
+  let meters = 0;
+  const h = await mount({ getLatest: async () => sample(++meters === 1 ? 1999 : 21), getSamples: async () => replies.shift() });
+  t.after(h.dispose);
+  assert.equal(meters, 2);
+  assert.equal(h.snapshot.latest.sequence, 21);
+  assert.equal(h.snapshot.sampleEpoch, 'new');
+  assert.equal(h.snapshot.samples.length, 2);
+});

@@ -101,7 +101,8 @@ export function SystemPage({ context }: PageProps) {
   const settings = context.snapshot.settings;
   const rust = !!context.snapshot.state?.rustTools;
   const ble = rust && context.snapshot.state?.transport === 'BLE';
-  const version = context.snapshot.state?.logHistory ? 'Rust 候选版 · 迁移 3' : rust ? 'Rust 候选版 · BLE 2' : '桌面版';
+  const version = context.snapshot.state?.compactWave ? 'Rust 候选版 · 迁移 4'
+    : context.snapshot.state?.logHistory ? 'Rust 候选版 · 迁移 3' : rust ? 'Rust 候选版 · BLE 2' : '桌面版';
   const [meterIndex, setMeterIndex] = useState('0');
   const [waveIndex, setWaveIndex] = useState('0');
   useEffect(() => { setMeterIndex(settings ? String(settings.meterIndex) : '0'); setWaveIndex(settings ? String(settings.waveIndex) : '0'); }, [settings?.meterIndex, settings?.waveIndex]);

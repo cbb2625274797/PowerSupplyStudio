@@ -1,6 +1,7 @@
 // Offline only: compile actual main/preload code in memory; never start Electron or a host.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { EventEmitter } from 'node:events';
 import test from 'node:test';
 import ts from 'typescript';
 
@@ -73,6 +74,7 @@ function fixture(t, ...replies) {
   };
   const imports = {
     electron, './src/shared/pss': shared, './src/agentAccess': {},
+    './src/wavePipe': compile('src/wavePipe.ts')({}),
     './src/hostLogs': hostLogs,
     // Dedicated DP200 transactions are outside these migration tests.
     './src/dp200Bridge': { createDp200Bridge: () => ({}) },
@@ -115,7 +117,7 @@ function fixture(t, ...replies) {
     assert.equal(new Set(keys).size, keys.length, 'Writes must have distinct idempotency keys');
   });
   return {
-    api, controller, bridge, event, requests, writes,
+    api, controller, bridge, event, requests, writes, electron,
     routes: () => requests.map(request => request.route),
     bodies: () => requests.filter(request => request.method !== 'GET').map(request => JSON.parse(request.body)),
     dispatch: action => electron.ipcRenderer.invoke(shared.IPC_CHANNELS.action, action),
@@ -827,4 +829,170 @@ test('旧版 Rust 与 .NET 继续使用 HTTP 200 条日志，不调用新工具'
     assert.deepEqual(f.routes(), ['GET /api/v1/logs?limit=200']);
     assert.deepEqual(f.writes, []);
   }
+});
+
+
+const waveMeta = (epoch, requestedCursor, oldestCursor, count) => ({ epoch, requestedCursor, oldestCursor,
+  nextCursor: Math.max(requestedCursor, oldestCursor) + count, lostSamples: Math.max(0, oldestCursor - requestedCursor) });
+
+test('显式 JSON 游标与旧版调用隔离：丢掉回复后仍可重读，不跳页', async t => {
+  const start = { ...waveMeta(captureId, 100, 100, 1), samples: [sample(100)] };
+  const page = { ...waveMeta(captureId, 101, 100, 1), samples: [sample(101)] };
+  const f = fixture(t, start, start, page, page, page);
+  const implicit = await f.api.getSamples();
+  assert.equal(implicit.samples[0].sequence, 100);
+  assert.equal('nextCursor' in implicit, false);
+  const first = await f.api.getSamples({ epoch: null, cursor: 0, limit: 2 });
+  const query = { epoch: first.epoch, cursor: first.nextCursor, limit: 2 };
+  const discarded = await f.api.getSamples(query);
+  const accepted = await f.api.getSamples(query);
+  assert.deepEqual(accepted, discarded);
+  assert.equal(accepted.nextCursor, 102);
+  assert.equal((await f.api.getSamples()).samples[0].sequence, 101);
+  assert.deepEqual(f.routes().map(path => path.split('?')[1]), ['cursor=0&limit=200', 'cursor=0&limit=2',
+    'cursor=101&limit=2&epoch=' + captureId, 'cursor=101&limit=2&epoch=' + captureId, 'cursor=101&limit=200&epoch=' + captureId]);
+});
+
+test('显式波形分页：非法 IPC 参数、页长不符、响应串线或切换宿主均拒绝', async t => {
+  const good = { epoch: captureId, cursor: 1, limit: 2 };
+  const f = fixture(t);
+  for (const q of [{ cursor: 0 }, { epoch: null }, { ...good, epoch: null }, { ...good, epoch: 'x' },
+    { ...good, cursor: Number.MAX_SAFE_INTEGER + 1 }, { ...good, cursor: -1 }, { ...good, limit: 2001 },
+    { ...good, cursor: 0.5 }, { ...good, since: 2 }, { ...good, key: null }]) await assert.rejects(f.api.getSamples(q));
+  assert.deepEqual(f.routes(), []);
+  const page = { ...waveMeta(captureId, 1, 0, 1), samples: [sample(1)] };
+  for (const patch of [{ samples: [] }, { requestedCursor: 2 }, { oldestCursor: -1 }, { lostSamples: 1 },
+    { epoch: otherCapture }, { nextCursor: null }, { nextCursor: '2' }, { nextCursor: 4 }, { samples: [null] }]) {
+    const bad = fixture(t, { ...page, ...patch });
+    await assert.rejects(bad.api.getSamples(good));
+    assert.equal(bad.routes().length, 1);
+  }
+  const swap = fixture(t, () => { swap.controller.bridge = {}; return page; });
+  await assert.rejects(swap.api.getSamples(good), /宿主已切换/);
+});
+
+function compactFixture(t, ...responses) {
+  const f = rustFixture(t, ...responses);
+  f.controller.consumeBootstrapLine('PSS_ELECTRON_BOOTSTRAP ' + JSON.stringify({ endpoint, token: fakeToken, rustTools: true, compactWave: 1 }));
+  // Inject frames at the same reply boundary as WavePipe. Byte-level
+  // fragmentation and data validation have separate wave-pipe coverage.
+  f.block = (key, result) => f.controller.toolReplies.get(key)?.({ ok: true, result });
+  return f;
+}
+
+test('迁移 4 标志严格协商，旧宿主或非法请求不接收二进制命令', async t => {
+  const start = { cursor: 0, epoch: null, limit: 8192 };
+  for (const [rustTools, compactWave] of [[false, 1], [true, true], [true, 2], [true, '1'], [true, undefined]]) {
+    const old = rustFixture(t, state);
+    old.controller.consumeBootstrapLine('PSS_ELECTRON_BOOTSTRAP ' + JSON.stringify({ endpoint, token: fakeToken, rustTools, compactWave }));
+    assert.equal((await old.api.getState()).compactWave, undefined);
+    await assert.rejects(old.api.getWaveBlock(start));
+    await assert.rejects(old.api.getCaptureBlock(captureId, 0, 16384));
+    assert.deepEqual(old.writes, []);
+  }
+  const f = compactFixture(t, state);
+  assert.equal((await f.api.getState()).compactWave, true);
+  for (const bad of [null, {}, { ...start, limit: 8193 }, { ...start, since: 0 }, { ...start, cursor: 1 },
+    { ...start, epoch: 'fake' }, { ...start, cursor: -1 }]) await assert.rejects(f.api.getWaveBlock(bad));
+  for (const bad of [[captureId, 1, 0], ['fake', 0, 10], [captureId, 0, 16385], [captureId, 500001, 1]])
+    await assert.rejects(f.api.getCaptureBlock(...bad));
+  assert.deepEqual(f.writes, []);
+});
+
+test('波形及档案并发、乱序回复及重复读取：不改 HTTP 游标、不跨宿主复用', async t => {
+  const f = compactFixture(t);
+  const wave = f.api.getWaveBlock({ cursor: 0, epoch: null, limit: 8192 });
+  const capture = f.api.getCaptureBlock(captureId, 3, 16384);
+  const a = await f.next(0), b = await f.next(1);
+  assert.equal(a.command, 'wave-block');
+  assert.deepEqual(a.body, { cursor: 0, limit: 8192 });
+  assert.equal(b.command, 'capture-block');
+  assert.deepEqual(b.body, { captureId, cursor: 3, limit: 16384 });
+  const rows = new Float64Array(8);
+  const block = { captureId, total: 4, nextCursor: 4, rows };
+  f.block(b.id, block);
+  assert.deepEqual(await capture, block);
+  f.block(a.id, { ...waveMeta(captureId, 127, 127, 1), rows: new Float64Array(68) });
+  assert.equal((await wave).count, 1);
+  const query = { epoch: captureId, cursor: 128, limit: 1 };
+  const pending = f.api.getWaveBlock(query);
+  const c = await f.next(2);
+  assert.deepEqual(c.body, query);
+  f.block(c.id, { ...waveMeta(captureId, 128, 170, 1), rows });
+  assert.deepEqual(await pending, { epoch: captureId, lostSamples: 42, nextCursor: 171, count: 1, rows });
+  const stale = f.api.getCaptureBlock(captureId, 3, 1);
+  const d = await f.next(3);
+  f.controller.child = null;
+  f.block(d.id, block);
+  await assert.rejects(stale, /宿主工具未确认/);
+  assert.deepEqual(f.routes(), []);
+});
+
+test('波形和档案数据块：长度、总数、ID、序号和统计尾巴必须一致', async t => {
+  const f = compactFixture(t);
+  const rows = new Float64Array(8);
+  for (const patch of [{ total: 500001 }, { captureId: otherCapture }, { nextCursor: 2 }, { rows: [] }, { rows: new Float64Array(9) }]) {
+    const index = f.writes.length;
+    const call = f.api.getCaptureBlock(captureId, 0, 1);
+    f.block((await f.next(index)).id, { rows, captureId, nextCursor: 1, total: 1, ...patch });
+    await assert.rejects(call);
+  }
+  for (const patch of [{}, { oldestCursor: 5 }, { nextCursor: 120 }, { requestedCursor: 129 }, { rows: new Uint8Array(68) }]) {
+    const index = f.writes.length;
+    const call = f.api.getWaveBlock({ epoch: captureId, cursor: 127, limit: 1 });
+    f.block((await f.next(index)).id, { ...waveMeta(captureId, 127, 0, 1), rows, ...patch });
+    await assert.rejects(call);
+  }
+  assert.deepEqual(f.routes(), []);
+});
+
+
+test('shutdown drains split capture markers, extends disk time only once and reports failures without raw stderr', async t => {
+  const f = fixture(t);
+  const notices = [];
+  f.electron.Notification = class {
+    static isSupported() { return true; }
+    constructor(info) { this.info = info; }
+    show() { notices.push(this.info.body); }
+  };
+  const warnings = t.mock.method(console, 'warn', () => {});
+  const timeout = t.mock.method(globalThis, 'setTimeout', (fn, ms) => ({ fn, ms }));
+  t.mock.method(globalThis, 'clearTimeout', timer => { timer.cleared = true; });
+  const latest = () => timeout.mock.calls.at(-1).result;
+  for (const action of ['normal', 'saved', 'error', 'timeout']) {
+    const child = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.exitCode = null;
+    let kills = 0;
+    child.kill = () => { kills++; };
+    const closing = f.controller.stopChild(child, 8000);
+    const base = latest();
+    assert.equal(base.ms, 8000);
+    const send = text => child.stderr.emit('data', Buffer.from(text));
+    send('not a log to forward\n');
+    if (action !== 'normal') {
+      send('PSS_ELECTRON_FL');
+      send('USH captures\n');
+      assert.equal(base.cleared, true);
+      const extended = latest();
+      assert.equal(extended.ms, 60000);
+      send('PSS_ELECTRON_FLUSH captures\n');
+      assert.equal(latest(), extended);
+    } else assert.equal(latest(), base);
+    if (action === 'error') {
+      child.emit('exit', 0);
+      send('PSS_ELECTRON_ERROR capt');
+      send('ure-save 2\nignored detail');
+    }
+    if (action === 'timeout') latest().fn();
+    child.emit('close', 0);
+    await closing;
+    assert.equal(kills, action === 'timeout' ? 1 : 0);
+    assert.equal(latest().cleared, true);
+    assert.equal(child.stderr.listenerCount('data'), 0);
+  }
+  assert.equal(notices.length, 2);
+  assert.equal(warnings.mock.calls.length, 2);
+  assert.deepEqual(notices, warnings.mock.calls.map(entry => entry.arguments[0]));
+  assert.ok(notices.every(text => text.includes('触发档案') && !text.includes('ignored')));
 });

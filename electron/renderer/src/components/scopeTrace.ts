@@ -1,11 +1,15 @@
 import type { TelemetrySeries } from '../telemetryHistory';
 import type { TelemetrySample } from '@shared/pss';
-import type { ScopeChannelDef, ScopeStatisticKey } from './scopeModel';
+import { SCOPE_CHANNEL_BY_KEY, type ScopeChannelDef, type ScopeStatisticKey } from './scopeModel';
 
 // Blocks live on a fixed time grid. The viewport moves over the grid, rather
 // than assigning every historical sample to another pixel on every append.
 const BLOCK_COLUMNS = 128;
 const STAT_SAMPLES = 128;
+// Rust wire order is independent of selection and display order.
+const STAT_OFFSET: Record<ScopeChannelDef['key'], number> = {
+  voltageV: 0, currentA: 10, powerW: 20, temperatureC: 30, energyWh: 40, capacityAh: 50,
+};
 
 interface Summary {
   count: number;
@@ -115,6 +119,41 @@ function merge(total: Summary, part: Summary, calc: Calculations): void {
   if (calc.rms) total.sumSq += part.sumSq;
 }
 
+// A bounded run keeps each channel's accumulators local without regrouping
+// additions. Carry the running totals across runs, never merge run subtotals.
+const RUN_LIMIT = 64;
+function mergeRun(totals: Summary[], channels: ScopeChannelDef[], calc: Calculations,
+  run: Readonly<Float64Array>[], size: number): void {
+  for (let i = 0; i < totals.length; i++) {
+    const p = STAT_OFFSET[channels[i].key];
+    const total = totals[i];
+    if (!total.count) total.first = run[0][p];
+    let { count, min, max, sum, sumSq, mean, m2 } = total;
+    for (let j = 0; j < size; j++) {
+      const data = run[j];
+      const next = count + STAT_SAMPLES;
+      if (calc.moments) {
+        const delta = data[p + 6] - mean;
+        m2 += data[p + 7] + delta * delta * count * STAT_SAMPLES / next;
+        mean += delta * STAT_SAMPLES / next;
+      }
+      count = next;
+      min = Math.min(min, data[p + 2]);
+      max = Math.max(max, data[p + 3]);
+      if (calc.average) sum += data[p + 4];
+      if (calc.rms) sumSq += data[p + 5];
+    }
+    total.count = count;
+    total.last = run[size - 1][p + 1];
+    total.min = min;
+    total.max = max;
+    total.sum = sum;
+    total.sumSq = sumSq;
+    total.mean = mean;
+    total.m2 = m2;
+  }
+}
+
 // Statistics follow acquisition sequence boundaries, never display pixels. A
 // resize must not change floating-point grouping or cause a new publication.
 function summarize(view: ScopeTraceView, previous: Map<TelemetrySample, StatBlock> | undefined) {
@@ -124,10 +163,25 @@ function summarize(view: ScopeTraceView, previous: Map<TelemetrySample, StatBloc
     rms: statistics.includes('rms') || statistics.includes('crestFactor'),
     moments: statistics.includes('stddev') || statistics.includes('coefficientOfVariation'),
   };
+  const native = !Array.isArray(samples) && samples.ordered && samples.hasScopeBlocks
+    && channels.every(def => def.selector === SCOPE_CHANNEL_BY_KEY[def.key]?.selector) ? samples : undefined;
   const blocks = new Map<TelemetrySample, StatBlock>();
   const totals = channels.map(emptySummary);
+  const run: Readonly<Float64Array>[] = [];
   let index = first;
   while (index < end) {
+    if (native) {
+      let size = 0;
+      while (size < RUN_LIMIT && index + STAT_SAMPLES <= end) {
+        const packed = native.scopeBlockAt(index);
+        if (!packed) break; // Clip or missing summary: resume raw grouping here.
+        run[size++] = packed;
+        index += STAT_SAMPLES;
+      }
+      if (size) mergeRun(totals, channels, calc, run, size);
+      if (size === RUN_LIMIT) continue;
+      if (index === end) break;
+    }
     const start = index;
     const sample = samples.at(start)!;
     const id = Math.floor(sample.sequence / STAT_SAMPLES);
@@ -227,7 +281,8 @@ export class ScopeHistory {
     const { samples, first, end, columns, spanMs, channels, statistics } = next;
     const signature = `${channels.map((def) => def.key)}/${statistics}`;
     const previous = this.view;
-    const sameFields = signature === this.signature;
+    const sameFields = signature === this.signature
+      && channels.every((def, i) => def.selector === previous?.channels[i]?.selector);
     const sameGrid = previous && previous.columns === columns && previous.spanMs === spanMs
       && previous.rolling === next.rolling;
     const unchanged = sameFields && previous?.samples === samples && previous.first === first && previous.end === end;

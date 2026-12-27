@@ -8,6 +8,7 @@ const LOG_PAGE: usize = 100;
 pub enum Reply {
     Json(Value),
     Page(data::Page),
+    Block(wave::Block),
     Pending(Value, trigger::Confirmation),
 }
 impl Reply {
@@ -77,8 +78,10 @@ impl Engine {
             local: root.join("recordings"),
             legacy: legacy.as_ref().map(|p| p.join("recordings")),
         };
-        let trigger = trigger::Trigger::restore(
-            &root.join("captures"),
+        // Archive validation can read half a million rows. Never delay
+        // discovery or the first state request on that work.
+        let trigger = trigger::Trigger::restoring(
+            root.join("captures"),
             legacy.as_ref().map(|p| p.join("captures")),
         );
         let failed = loaded.is_err();
@@ -251,10 +254,11 @@ impl Engine {
             self.log("INFO", "会话已启动");
         }
     }
-    fn close(&mut self) {
+    fn close(&mut self, reason: &str) {
         self.interlock.session(None);
         self.run = None;
-        self.trigger.stop(&self.root.join("captures"));
+        self.trigger
+            .stop_with_reason(&self.root.join("captures"), reason);
         self.device = None;
         self.sim = None;
         self.replay = None;
@@ -268,7 +272,18 @@ impl Engine {
         if self.run.is_some() && self.device.as_ref().is_none_or(|d| !d.uncertain) {
             let _ = self.stop_output(false);
         }
-        self.detach();
+        self.detach("应用关闭");
+        // Only shutdown waits for disk. A lost link must not block the next
+        // state request or the UI while pending captures are being committed.
+        if self.trigger.saving() {
+            // Only after the device handle is released. Let Electron extend
+            // its bounded close timeout specifically for outstanding disk I/O.
+            eprintln!("PSS_ELECTRON_FLUSH captures");
+        }
+        let failed = self.trigger.flush();
+        if failed > 0 {
+            eprintln!("PSS_ELECTRON_ERROR capture-save {failed}");
+        }
         // Release any hardware first. This preference is only ever changed
         // by a manual simulation setpoint or a confirmed local preset.
         let legacy = (!self.offline).then(|| self.root.with_file_name("PowerSupplyStudio"));
@@ -280,14 +295,13 @@ impl Engine {
             eprintln!("PSS_ELECTRON_ERROR simulation-settings");
         }
     }
-    fn detach(&mut self) {
+    fn detach(&mut self, reason: &str) {
         if let Some(rec) = self.recorder.take() {
             if rec.stop().is_err() {
                 self.log("ERROR", "录制收尾失败，请检查文件完整性");
             }
         }
-        self.close();
-        self.trigger.flush();
+        self.close(reason);
     }
     fn connection_lost(&mut self, reason: &str) {
         if let Some(d) = &self.device
@@ -301,7 +315,7 @@ impl Engine {
             "ERROR",
             &format!("设备失联：{reason}。未重试写入，请检查设备面板"),
         );
-        self.detach();
+        self.detach("连接中断");
     }
     // A settings transaction or a manual resume may report a dead handle even
     // when the monitor queue is silent. Never let another job use that handle.
@@ -652,7 +666,9 @@ impl Engine {
             self.last_poll = Instant::now();
             let d = self.device.as_mut().unwrap();
             let was_expired = d.expired();
+            let before = d.meter;
             let result = d.poll();
+            let rebased = d.meter.clock_rebased_since(before);
             let protected = d.poll_fault || d.meter.sample().protection != 0;
             let expired = was_expired || d.expired() || d.uncertain;
             for (level, message) in d.take_notices() {
@@ -666,16 +682,32 @@ impl Engine {
                     } else if expired {
                         self.abort_stale_plan();
                     }
-                    for s in rows {
-                        self.push(s);
-                    }
-                    if self.trigger.armed {
-                        for s in status {
-                            self.observe(s, trigger::Event::Status);
-                        }
-                    }
+                    self.accept_batch(rows, status, rebased);
                 }
                 Err(reason) => self.connection_lost(&reason),
+            }
+        }
+    }
+    fn accept_batch(&mut self, rows: Vec<Sample>, status: Vec<Sample>, rebased: bool) {
+        if rebased {
+            // The probe has confirmed a new clock base. Never combine it
+            // with a pending capture or a pre-trigger window from the future.
+            self.trigger.rebase(&self.root.join("captures"));
+            self.history = History::default();
+        }
+        // Both streams are ordered. A status threshold may fall between two
+        // points in this very batch. Feed real points at equal times first;
+        // a status event must never fabricate a waveform or update the meter.
+        let mut events = status.into_iter().peekable();
+        for row in rows {
+            while self.trigger.armed && events.peek().is_some_and(|e| e.timestamp < row.timestamp) {
+                self.observe(events.next().unwrap(), trigger::Event::Status);
+            }
+            self.push(row);
+        }
+        if self.trigger.armed {
+            for event in events {
+                self.observe(event, trigger::Event::Status);
             }
         }
     }
@@ -714,12 +746,26 @@ impl Engine {
     fn poll_trigger(&mut self) {
         if self.trigger.armed && Instant::now() >= self.next_silence {
             self.next_silence = Instant::now() + Duration::from_millis(50);
+            let now = Utc::now();
             if let Some(mut s) = self.history.samples.back().copied() {
-                s.timestamp = Utc::now();
+                s.timestamp = now;
                 self.observe(s, trigger::Event::Silence);
             }
+            self.trigger.poll_deadline(now, &self.root.join("captures"));
         }
         self.trigger.poll_saves();
+        if let Some(report) = self.trigger.poll_restore() {
+            if report.loaded > 0 {
+                self.log("INFO", &format!("已恢复 {} 条历史捕获档案", report.loaded));
+            }
+            if report.incomplete() {
+                self.log("WARN", &format!("部分历史捕获无法恢复：读取失败 {}，元数据无效 {}，样本无效 {}。原文件已保留",
+                    report.unreadable, report.invalid_metadata, report.invalid_rows));
+            }
+        }
+        if let Some(warning) = self.trigger.take_warning() {
+            self.log("WARN", warning);
+        }
     }
     fn save(&mut self, mut cfg: Config) -> Result<()> {
         cfg.save(&self.root)?;
@@ -870,7 +916,7 @@ impl Engine {
                 let d = self.device.as_mut().ok_or(REFUSED)?;
                 if path == "stop-measure" {
                     d.pause()?;
-                    self.trigger.stop(&dir);
+                    self.trigger.stop_with_reason(&dir, "暂停采集");
                 } else {
                     d.resume(self.cfg.rate(), self.cfg.ms())?;
                 }
@@ -916,7 +962,13 @@ impl Engine {
                     return Err(BUSY);
                 }
                 self.interlock.try_session(None)?;
-                self.close();
+                self.close("结束仿真");
+            }
+            ("DESKTOP", ["wave-block"]) => {
+                return wave::Block::live(&self.history, &b).map(Reply::Block);
+            }
+            ("DESKTOP", ["capture-block"]) => {
+                return wave::Block::capture(&self.trigger, &b).map(Reply::Block);
             }
             ("DESKTOP", ["log-page"]) => return self.log_page(&b).map(Reply::Json),
             ("DESKTOP", ["clear-host-logs"]) => {
@@ -1005,7 +1057,7 @@ impl Engine {
                 ensure(r.name == string(&b, "fileName")?)?;
                 r.start = Instant::now();
                 let first = r.due().ok_or(INVALID)?;
-                self.trigger.stop(&dir);
+                self.trigger.stop_with_reason(&dir, "切换回放");
                 self.history = History::default();
                 self.history.push_at(first, Utc::now());
                 if r.skipped != 0 {
@@ -1174,7 +1226,7 @@ impl Engine {
                     return Err(Error(409, "recording_active"));
                 }
                 self.interlock.try_session(None)?;
-                self.close();
+                self.close("手动断开设备");
             }
             ("PUT", ["dp200", "settings" | "presets" | "bluetooth-name"])
             | ("POST", ["dp200", "presets", _, "select"])
@@ -1230,6 +1282,63 @@ pub(crate) mod tests {
             replay: None,
         })?
         .into_json()
+    }
+    #[test]
+    fn status_in_middle_of_batch_retains_real_post_window_without_meter_copies() {
+        let mut e = connected();
+        let mut rules = json!(e.cfg.rules);
+        rules["autoSave"] = json!(false);
+        rules["preTriggerSeconds"] = json!(0.02);
+        rules["postTriggerSeconds"] = json!(0.03);
+        rules["conditions"][0]["signal"] = json!("Temperature");
+        rules["conditions"][0]["durationMilliseconds"] = json!(0);
+        e.cfg.rules = parse(&rules).unwrap();
+        e.trigger.arm(&e.cfg.rules, &e.history);
+        let base = Utc::now();
+        let row = |i| Sample {
+            timestamp: base + chrono::TimeDelta::milliseconds(i),
+            voltage: i as f64,
+            ..Sample::blank()
+        };
+        e.accept_batch(
+            (0..=50).step_by(10).map(row).collect(),
+            vec![row(15)],
+            false,
+        );
+        let item = &e.trigger.list()[0];
+        assert_eq!(item["sampleCount"], 5);
+        assert_eq!(item["triggerIndex"], 1);
+        let id = guid(item["id"].as_str().unwrap()).unwrap();
+        let samples = e.trigger.rows(id).unwrap();
+        assert_eq!(
+            samples.iter().map(|s| s.voltage).collect::<Vec<_>>(),
+            vec![0., 10., 20., 30., 40.]
+        );
+        assert_eq!(e.history.samples.len(), 6);
+        assert_eq!(write_count(), 0);
+    }
+    #[test]
+    fn confirmed_clock_recovery_rotates_history_not_device_session() {
+        let mut e = connected();
+        let sid = e.session.clone();
+        let now = Sample::blank();
+        let future = Sample {
+            timestamp: now.timestamp + chrono::TimeDelta::minutes(10),
+            ..now
+        };
+        let epoch = |e: &Engine| json!(e.history.page("hardware", 0, 1, None))["epoch"].clone();
+        e.push(future);
+        let old = epoch(&e);
+        e.trigger.arm(&e.cfg.rules, &e.history);
+        e.accept_batch(vec![now], vec![], false);
+        assert_eq!(epoch(&e), old); // a single bad packet is not a clock reset
+        assert!(e.history.has_reversed_time());
+        e.accept_batch(vec![now], vec![], true);
+        assert_ne!(epoch(&e), old);
+        assert!(e.trigger.armed && !e.history.has_reversed_time());
+        assert_eq!(e.history.samples.len(), 1);
+        assert_eq!(e.session, sid);
+        assert_eq!(write_count(), 0);
     }
     #[test]
     fn point_events_are_bounded_and_never_evict_system_warnings() {

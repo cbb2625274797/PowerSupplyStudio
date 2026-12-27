@@ -246,7 +246,10 @@ test('condition count, last enabled condition and replay guard the actual action
 test('offline and preview never request archived telemetry or issue CSV writes', () => {
   for (const preview of [false, true]) {
     const calls = [];
-    const { context, button, actions, render } = mount([], { getTriggerSamples: () => calls.push('read') });
+    const { context, button, actions, render } = mount([], {
+      getTriggerSamples: () => calls.push('read'), getCaptureBlock: () => calls.push('block'),
+    });
+    context.snapshot.state.compactWave = true;
     context.isPreview = preview;
     context.hostAvailable = preview;
     context.snapshot.captures = [{ id: 'a', sampleCount: 1, triggeredAt: 1234, sourceKind: 'hardware' }];
@@ -286,4 +289,179 @@ test('selection, stale completion, hover, archive eviction and manual CSV use th
   render();
   assert.equal(button('电压触发')['aria-pressed'], true);
   assert.deepEqual(calls, ['a', 'b', 'a']);
+});
+
+const row = (ms, v = 5) => [ms, v, 1.25, 6.25, 27, 8, 9, 123];
+const block = (captureId, total, nextCursor, ...records) => ({
+  captureId, total, nextCursor, rows: new Float64Array(records.flat()),
+});
+
+test('400k compact preview: 25 bounded reads, f64 raw hover, interior extrema and a cross-block gap', async () => {
+  const count = 400000, origin = 1770000000000, spike = 16383, gapAt = 163840;
+  const calls = [], progress = [];
+  const columns = await trace.readCaptureBlocks('big', count, async (id, cursor, limit) => {
+    calls.push([cursor, limit]);
+    const rows = new Float64Array(limit * 8);
+    for (let i = 0; i < limit; i++) {
+      const n = cursor + i;
+      rows[i * 8] = origin + n + (n >= gapAt ? 1000 : 0);
+      rows[i * 8 + 1] = n === spike ? 30 : n === spike + 1 ? 0 : 5;
+      rows[i * 8 + 2] = n === spike ? -1 : n === spike + 1 ? 10 : 1.234567890123;
+      rows[i * 8 + 3] = n === spike ? 300 : n === spike + 1 ? -2 : 7;
+    }
+    return { captureId: id, total: count, nextCursor: cursor + limit, rows };
+  }, new AbortController().signal, n => progress.push(n));
+  assert.equal(calls.length, 25);
+  assert.deepEqual(calls[0], [0, 16384]);
+  assert.deepEqual(calls.at(-1), [393216, 6784]);
+  assert.deepEqual(progress, calls.map(([cursor, limit]) => cursor + limit));
+  assert.equal(Object.values(columns).length, 4);
+  for (const col of Object.values(columns)) assert.ok(col instanceof Float64Array && col.length === count);
+  const plot = trace.buildTrace(columns, origin + 300000, 300, 101);
+  for (const lane of plot.lanes) {
+    assert.equal(lane.path.match(/M/g).length, 2);
+    assert.ok(lane.path.match(/L/g).length < 4000);
+  }
+  assert.match(plot.lanes[0].path, / 10\.00L[\d.]+ 90\.00/);
+  assert.match(plot.lanes[1].path, / 90\.00L[\d.]+ 10\.00/);
+  assert.match(plot.lanes[2].path, / 10\.00L[\d.]+ 90\.00/);
+  assert.equal(plot.nearest((gapAt + 500) / 401000), null);
+  const hovered = plot.nearest((spike + 2) / 401000);
+  assert.equal(hovered, spike + 2);
+  assert.equal(plot.lanes[1].values[hovered], 1.234567890123);
+  assert.equal(plot.lanes[1].values, columns.currentA);
+  assert.equal(plot.nearest(300000 / 401000), 299000);
+  assert.equal(plot.times[299000], 0);
+});
+
+test('compact short blocks, duplicate times and window edges match legacy traces', async () => {
+  const stamps = [-1001, -1000, -1000, -990, -980, 10.5, 2000, 2001];
+  const legacy = stamps.map((t, i) => point(t, i));
+  const reads = [];
+  const columns = await trace.readCaptureBlocks('c', stamps.length, async (id, cursor, limit) => {
+    reads.push([cursor, limit]);
+    return block(id, stamps.length, cursor + 2, row(stamps[cursor], cursor), row(stamps[cursor + 1], cursor + 1));
+  }, new AbortController().signal, () => {});
+  assert.deepEqual(reads, [[0, 8], [2, 6], [4, 4], [6, 2]]);
+  for (const [pre, post] of [[1, 2], [0, 0]]) {
+    const a = trace.buildTrace(columns, 0, pre, post), b = trace.buildTrace(legacy, 0, pre, post);
+    assert.deepEqual(a.times, b.times);
+    assert.deepEqual(a.lanes.map(l => l.path), b.lanes.map(l => l.path));
+    for (let i = 0; i <= 100; i++) assert.equal(a.nearest(i / 100), b.nearest(i / 100));
+    if (pre) {
+      assert.equal(a.nearest(0), 1);
+      assert.equal(a.nearest(1), 6);
+      assert.equal(a.lanes[0].y(7), null);
+      assert.equal(a.lanes[0].y(1), 90);
+    }
+  }
+});
+
+test('compact validation rejects malformed, stale, oversized, nonfinite and regressing blocks', async () => {
+  const signal = new AbortController().signal;
+  const read = (count, fn, progress = assert.fail) => trace.readCaptureBlocks('a', count, fn, signal, progress);
+  for (const count of [-1, 500001, 2.5, NaN]) await assert.rejects(read(count, assert.fail), /范围/);
+  assert.equal((await read(0, assert.fail)).sampledAt.length, 0);
+  const ok = block('a', 1, 1, row(10));
+  for (const page of [null, { ...ok, captureId: 'b' }, { ...ok, total: 2 }, { ...ok, nextCursor: 0 },
+    { ...ok, nextCursor: 2 }, ...[[], new Float32Array(8), new Float64Array(0), new Float64Array(9),
+      new Float64Array(16)].map(rows => ({ ...ok, rows }))]) {
+    await assert.rejects(read(1, async () => page), /数据块/);
+  }
+  for (let i = 0; i < 8; i++) {
+    const bad = row(10);
+    bad[i] = i % 2 ? Infinity : NaN;
+    await assert.rejects(read(1, async () => block('a', 1, 1, bad)), /样本数据/);
+  }
+  const progress = [];
+  await assert.rejects(read(2, async (id, cursor) => block(id, 2, cursor + 1, row(10 - cursor)), n => progress.push(n)), /时间倒退/);
+  assert.deepEqual(progress, [1]);
+});
+
+test('compact abort before, during and between blocks prevents progress and follow-up reads', async () => {
+  for (const phase of ['before', 'during', 'between']) {
+    const controller = new AbortController(), events = [];
+    if (phase === 'before') controller.abort();
+    await assert.rejects(trace.readCaptureBlocks('a', 2, async id => {
+      events.push('read');
+      if (phase === 'during') controller.abort();
+      return block(id, 2, 1, row(10));
+    }, controller.signal, n => { events.push(n); controller.abort(); }), { name: 'AbortError' });
+    assert.deepEqual(events, phase === 'before' ? [] : phase === 'during' ? ['read'] : ['read', 1]);
+  }
+});
+
+const compactCapture = { id: 'a', reason: '模拟触发', triggeredAt: 100, triggerIndex: 1, sampleCount: 2,
+  sourceKind: 'simulation', configuration: config, isComplete: true };
+
+test('compact selection cancels late blocks, keeps trigger separate from event and inspects raw simulation values', async () => {
+  const delayed = Promise.withResolvers(), calls = [];
+  const { context, render, button, all } = mount([], {
+    getTriggerSamples: assert.fail,
+    getCaptureBlock: async (id, cursor) => {
+      calls.push([id, cursor]);
+      return id === 'a' ? delayed.promise : block(id, 2, 2, row(70, 6), row(90, 7));
+    },
+  });
+  context.snapshot.state = { compactWave: true, sourceKind: 'simulation' };
+  context.snapshot.triggerStatus.status = '未布防 · 历史档案无法恢复，请查看系统日志';
+  assert.match(render(), /原文件已保留/);
+  context.snapshot.triggerStatus.status = '正在恢复历史档案';
+  assert.match(render(), /后台校验中/);
+  context.snapshot.captures = [compactCapture, { ...compactCapture, id: 'b', reason: '另一条' }];
+  render();
+  button('另一条').onClick();
+  render();
+  delayed.resolve(block('a', 2, 1, row(80, 29)));
+  await setImmediate();
+  assert.match(render(), /触发样本 #2.*-0\.01 s.*7\.000 V/);
+  assert.deepEqual(calls, [['a', 0], ['b', 0]]);
+  const markers = all('i').filter(n => n.style?.left);
+  assert.deepEqual(markers.map(n => n.style.left), ['33%', '33%', '33%']);
+  const plot = all('div').find(n => n.className === 'tr-plot');
+  plot.onPointerMove({ clientX: 97, currentTarget: { getBoundingClientRect: () => ({ left: 0, width: 300 }) } });
+  assert.match(render(), /样本 #1.*6\.000 V/);
+  plot.onPointerLeave();
+  assert.match(render(), /触发样本 #2/);
+});
+
+test('compact capability gates transport; bad block requires explicit retry, not silent JSON fallback', async () => {
+  const calls = [];
+  const { context, render, button } = mount([compactCapture], {
+    getTriggerSamples: async id => {
+      calls.push('json');
+      return { captureId: id, total: 2, nextCursor: 2, samples: [point(70), point(90)] };
+    },
+    getCaptureBlock: async id => {
+      calls.push('compact');
+      return block(calls.length === 2 ? 'wrong' : id, 2, 2, row(70), row(90, 8));
+    },
+  });
+  await setImmediate();
+  assert.match(render(), /5\.000 V/);
+  context.snapshot.state.compactWave = true;
+  assert.doesNotMatch(render(), /5\.000 V/);
+  await setImmediate();
+  assert.match(render(), /数据块/);
+  button('重新读取').onClick();
+  render();
+  await setImmediate();
+  assert.match(render(), /8\.000 V/);
+  assert.deepEqual(calls, ['json', 'compact', 'compact']);
+});
+
+test('newer snapshot on an older bridge still reads through getTriggerSamples', async () => {
+  const calls = [];
+  const { context, render } = mount([], {
+    getTriggerSamples: async (id, cursor, limit) => {
+      calls.push([id, cursor, limit]);
+      return { captureId: id, total: 2, nextCursor: 2, samples: [point(70), point(90)] };
+    },
+  });
+  context.snapshot.state.compactWave = true;
+  context.snapshot.captures = [compactCapture];
+  render();
+  await setImmediate();
+  assert.match(render(), /触发样本 #2.*5\.000 V/);
+  assert.deepEqual(calls, [['a', 0, 2]]);
 });

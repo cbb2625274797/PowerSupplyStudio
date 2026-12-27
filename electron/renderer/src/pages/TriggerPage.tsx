@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
 import { AlertCircle, FileClock, Layers3, LockKeyhole, Plus, Save, ScanLine, Settings2, X } from 'lucide-react';
-import type { TelemetrySample, TriggerCapture, TriggerComparison, TriggerCondition, TriggerConfig, TriggerSignal } from '@shared/pss';
+import type { TriggerCapture, TriggerComparison, TriggerCondition, TriggerConfig, TriggerSignal } from '@shared/pss';
 import { Dropdown } from '../components/Dropdown';
 import type { PageContext } from '../pageTypes';
 import { allowsDuration, clamp, comparisonOptions, editCondition, isRange, ruleError, sameRules, signalOptions, signals } from './triggerRules';
-import { buildTrace, channels, readCapture } from './triggerTrace';
+import { buildTrace, channels, readCapture, readCaptureBlocks, type ReadCaptureBlock, type TraceSamples } from './triggerTrace';
 import '../styles/trigger.css';
 
 const statusLabels: Record<string, string> = {
@@ -17,7 +17,7 @@ const dateFormat = new Intl.DateTimeFormat('zh-CN', {
 const formatTime = (time: number) => Number.isFinite(time) ? dateFormat.format(time) : '—';
 const seconds = (ms: number) => `${Number((ms / 1000).toFixed(3))} s`;
 
-function Waveform({ capture, samples }: { capture: TriggerCapture; samples: TelemetrySample[] }) {
+function Waveform({ capture, samples }: { capture: TriggerCapture; samples: TraceSamples }) {
   const { configuration, triggeredAt, triggerIndex } = capture;
   const pre = configuration?.preTriggerSeconds ?? 0;
   const post = configuration?.postTriggerSeconds ?? 0;
@@ -55,16 +55,19 @@ function Waveform({ capture, samples }: { capture: TriggerCapture; samples: Tele
     <div className="tr-readout">
       {index == null ? <span>{hover === null ? '此处无采样' : '悬停检查样本'}</span> : <>
         <span>{hover === undefined ? '触发样本' : '样本'} #{index + 1} · {seconds(trace.times[index])}</span>
-        {channels.map(({ key, color, unit }) => <span key={key} style={{ color }}>{samples[index][key]?.toFixed(3) ?? '—'} {unit}</span>)}
+        {channels.map(({ key, color, unit }, i) => {
+          const value = trace.lanes[i].values[index];
+          return <span key={key} style={{ color }}>{Number.isFinite(value) ? value.toFixed(3) : '—'} {unit}</span>;
+        })}
       </>}
     </div>
   </div>;
 }
 
-// Keyed by capture ID and sample count: a new selection cannot display a late page from its predecessor.
-function SamplePreview({ capture }: { capture: TriggerCapture }) {
+// Keyed by capture ID, sample count and transport: a new selection cannot display a late page from its predecessor.
+function SamplePreview({ capture, readBlock }: { capture: TriggerCapture; readBlock?: ReadCaptureBlock }) {
   const { id, sampleCount } = capture;
-  const [samples, setSamples] = useState<TelemetrySample[] | null>(null);
+  const [samples, setSamples] = useState<TraceSamples | null>(null);
   const [loaded, setLoaded] = useState(0);
   const [error, setError] = useState('');
   const [attempt, setAttempt] = useState(0);
@@ -73,11 +76,13 @@ function SamplePreview({ capture }: { capture: TriggerCapture }) {
     const { signal } = controller;
     setError('');
     setLoaded(0);
-    void readCapture(id, sampleCount, (key, cursor, limit) => window.pss.getTriggerSamples(key, cursor, limit), signal, setLoaded)
-      .then(points => { if (!signal.aborted) setSamples(points); })
+    const request = readBlock
+      ? readCaptureBlocks(id, sampleCount, readBlock, signal, setLoaded)
+      : readCapture(id, sampleCount, (key, cursor, limit) => window.pss.getTriggerSamples(key, cursor, limit), signal, setLoaded);
+    void request.then(points => { if (!signal.aborted) setSamples(points); })
       .catch(reason => { if (!signal.aborted) setError(reason instanceof Error && reason.message || '无法读取捕获样本。'); });
     return () => controller.abort();
-  }, [id, sampleCount, attempt]);
+  }, [id, sampleCount, readBlock, attempt]);
   if (error) return <div role="alert" className="tr-warning">{error} <button className="text-button" onClick={() => setAttempt(v => v + 1)}>重新读取</button></div>;
   if (!sampleCount) return <p className="tr-note">此捕获没有样本。</p>;
   if (!samples) return <div className="tr-note" role="status">正在读取样本 · {loaded} / {sampleCount}
@@ -86,7 +91,13 @@ function SamplePreview({ capture }: { capture: TriggerCapture }) {
 }
 
 function Archive({ context, writable }: { context: PageContext; writable: boolean }) {
-  const { captures } = context.snapshot;
+  const { captures, state } = context.snapshot;
+  // Older bridges may not expose the block method even when replaying newer state.
+  const readBlock = state?.compactWave === true && typeof window.pss.getCaptureBlock === 'function'
+    ? window.pss.getCaptureBlock : undefined;
+  const status = context.snapshot.triggerStatus?.status;
+  const restoring = status?.includes('正在恢复历史档案');
+  const failed = status?.includes('历史档案无法恢复');
   const [selectedId, select] = useState<string | null>(null);
   const selected = captures.find(c => c.id === selectedId) ?? captures[0];
   useEffect(() => {
@@ -99,7 +110,8 @@ function Archive({ context, writable }: { context: PageContext; writable: boolea
         <div><h2>捕获档案</h2><span>选择记录，悬停检查波形</span></div></div>
       <span className="capture-count">{String(captures.length).padStart(2, '0')}</span>
     </div>
-    {!selected ? <div className="empty-state"><strong>暂无采集记录</strong><span>完整或部分保全的捕获将显示在这里。</span></div> : <>
+    {!selected ? <div className="empty-state"><strong>{restoring ? '正在恢复历史档案' : failed ? '历史档案无法恢复' : '暂无采集记录'}</strong>
+      <span>{restoring ? '后台校验中，实时采集不受影响。' : failed ? '原文件已保留，请查看系统日志。' : '完整或部分保全的捕获将显示在这里。'}</span></div> : <>
       <div className="tr-preview">
         <strong>{selected.reason} · {selected.isComplete ? '完整' : '部分保全'}</strong>
         <div>{source(selected)} · {formatTime(selected.triggeredAt)}</div>
@@ -107,7 +119,7 @@ function Archive({ context, writable }: { context: PageContext; writable: boolea
           {selected.configuration && ` · 窗口 ${selected.configuration.preTriggerSeconds} / ${selected.configuration.postTriggerSeconds} s`}</div>
         {(!selected.isComplete || selected.incompleteReason) && <div className="tr-warning">未完整原因：{selected.incompleteReason || '宿主未提供详细原因'}</div>}
         {context.hostAvailable && !context.isPreview
-          ? <SamplePreview key={`${selected.id}:${selected.sampleCount}`} capture={selected} />
+          ? <SamplePreview key={`${selected.id}:${selected.sampleCount}:${!!readBlock}`} capture={selected} readBlock={readBlock} />
           : <p>需连接宿主并退出本地预览后读取样本。</p>}
         <div className="tr-save-row">
           <span>{selected.sampleCount.toLocaleString()} 个采样点</span>

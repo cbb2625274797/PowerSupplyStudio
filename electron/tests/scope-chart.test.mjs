@@ -413,7 +413,7 @@ function mountChart(t, overrides = {}, environment = {}) {
     react,
     'react/jsx-runtime': { jsx, jsxs: jsx },
     './scopeModel': model,
-    './scopeTrace': load(traceModule, {}),
+    './scopeTrace': load(traceModule, { './scopeModel': model }),
     './scopeWebGL': load(webglModule, {}),
   });
   const statsEvents = [];

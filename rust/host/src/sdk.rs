@@ -324,6 +324,11 @@ impl Meter {
             on: self.on(),
         }
     }
+    // Only the monitor's successful clock-recovery probe can accept an
+    // earlier, positive meter timestamp. Zero means the SDK omitted it.
+    pub(super) fn clock_rebased_since(self, previous: Self) -> bool {
+        self.stamp > 0 && self.stamp < previous.stamp
+    }
     pub fn sample(self) -> Sample {
         let v = self.v as f64 / 1000.;
         let i = self.i as f64 / 1000.;

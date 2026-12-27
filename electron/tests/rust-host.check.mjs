@@ -16,8 +16,14 @@ const env = { ...process.env, TEMP: home, TMP: home, LOCALAPPDATA: home, PSS_OFF
 delete env.DP200_API_TOKEN;
 const boot = performance.now();
 const child = spawn(exe, ['--electron-host', '--no-hardware'], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env });
-const exit = once(child, 'exit');
-child.stderr.resume();
+const exit = once(child, 'close');
+let flushing = false, saveFailed = false, tail = '', partialId;
+child.stderr.on('data', chunk => {
+  const text = tail + chunk.toString('ascii');
+  flushing ||= text.includes('PSS_ELECTRON_FLUSH captures');
+  saveFailed ||= text.includes('PSS_ELECTRON_ERROR capture-save ');
+  tail = text.slice(-48);
+});
 const lines = createInterface({ input: child.stdout });
 let count = 0;
 const seen = new Set();
@@ -27,12 +33,13 @@ try {
   const first = await Promise.race([once(lines, 'line', { signal: AbortSignal.timeout(8000) }), exit.then(() => { throw Error('Host exited before bootstrap'); })]);
   const prefix = 'PSS_ELECTRON_BOOTSTRAP ';
   assert.ok(first[0].startsWith(prefix));
-  const { endpoint, token, instanceId, rustTools, logHistory, managedSequence } = JSON.parse(first[0].slice(prefix.length));
+  const { endpoint, token, instanceId, rustTools, logHistory, managedSequence, compactWave } = JSON.parse(first[0].slice(prefix.length));
   assert.match(endpoint, /^http:\/\/127\.0\.0\.1:\d+\/?$/);
   assert.ok(/^[0-9a-f]{64}$/i.test(token));
   assert.match(instanceId, /^[0-9a-f]{32}$/);
   assert.equal(rustTools, true);
   assert.equal(logHistory, true);
+  assert.equal(compactWave, 1);
   assert.equal(managedSequence, false);
   async function desktop(command, body = {}, ok = true) {
     const id = randomUUID().replaceAll('-', '');
@@ -319,12 +326,22 @@ try {
   assert.equal((await get('logs')).length, 0);
   assert.deepEqual(await desktop('log-page', { cursor: 0 }), { oldest: beforeClear.end, end: beforeClear.end, entries: [] });
   assert.equal((await get('state')).sourceKind, 'none');
+  // Exit in a long trigger window: the child must retain the partial record
+  // after releasing the session and acknowledge its background disk drain.
+  await put('trigger/config', { ...rule, autoSave: true, preTriggerSeconds: 0, postTriggerSeconds: 120,
+    conditions: [{ ...rule.conditions[0], signal: 'Temperature', threshold: 0, durationMilliseconds: 0 }] });
   const manual = (await post('simulation/start')).state;
   assert.equal(manual.outputOn, false);
   const pair = { expectedSessionId: manual.sessionId, voltage: 7.125, current: 0.65 };
   await put('control/setpoints', pair);
   assert.equal((await get('settings')).voltageSetpoint, pair.voltage);
   assert.equal((await desktop('simulation-stop', { expectedSessionId: manual.sessionId })).state.sourceKind, 'none');
+  const last = (await post('simulation/start')).state;
+  await until(async () => (await get('state')).hasTelemetry, 'last simulation telemetry');
+  await post('trigger/arm', { expectedSessionId: last.sessionId });
+  const partial = await until(async () => { const s = await get('trigger/status'); return s.isCapturing && s; }, 'exit partial');
+  partialId = partial.activeCaptureId;
+  assert.match(partialId, /^[0-9a-f-]{36}$/);
   assert.deepEqual([...paths].filter(r => !seen.has(r)), []);
   console.log('PASS: ' + count + ' HTTP requests, ' + paths.size + ' contract routes covered including offline rejections.');
 } finally {
@@ -342,3 +359,14 @@ const savedPreferences = JSON.parse(readFileSync(join(home, stores[0], 'settings
 assert.deepEqual([savedPreferences.voltageSetpoint, savedPreferences.currentSetpoint], [7.125, 0.65]);
 assert.ok(!Object.hasOwn(savedPreferences, 'outputOn') && !Object.hasOwn(savedPreferences, 'checkpoint'));
 console.log('Shutdown preferences: confirmed manual simulation pair persisted, no output switch.');
+assert.equal(flushing, true);
+assert.equal(saveFailed, false);
+const captures = join(home, stores[0], 'captures');
+const metadata = readdirSync(captures).find(n => n.endsWith(partialId.replaceAll('-', '') + '.json'));
+assert.ok(metadata);
+const final = JSON.parse(readFileSync(join(captures, metadata), 'utf8'));
+assert.equal(final.postTriggerComplete, false);
+assert.match(final.incompleteReason, /应用关闭/);
+assert.ok(final.sampleCount >= 1 && final.csvFileName === metadata.replace(/json$/, 'csv'));
+assert.equal(readFileSync(join(captures, final.csvFileName), 'utf8').trim().split('\n').length, final.sampleCount + 1);
+console.log('Shutdown capture: partial window, CSV and metadata committed before exit.');

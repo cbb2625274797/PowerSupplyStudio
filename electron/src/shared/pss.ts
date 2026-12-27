@@ -29,6 +29,24 @@ export interface TelemetryBatch {
   epoch: string;
   lostSamples: number;
   samples: TelemetrySample[];
+  nextCursor?: number;
+  scopeBlocks?: Float64Array;
+}
+
+// compactWave v1: 8 Float64 words per row. Live pages also carry 60-word
+// summaries for the absolute 128-point blocks ending in this page.
+export interface WaveBlock {
+  epoch: string;
+  lostSamples: number;
+  nextCursor: number;
+  count: number;
+  rows: Float64Array;
+}
+export interface CaptureBlock {
+  captureId: string;
+  nextCursor: number;
+  total: number;
+  rows: Float64Array;
 }
 
 export interface OutputSetpoint {
@@ -77,6 +95,7 @@ export interface AppState {
   desktopTools?: boolean;
   rustTools?: boolean;
   logHistory?: boolean;
+  compactWave?: boolean;
   managedSequence?: boolean;
   monitorPaused?: boolean;
   simulationLoad?: { profile: number; ohms: number };
@@ -329,6 +348,9 @@ export interface ActionResult {
 }
 
 export interface SampleQuery {
+  // Always pass both to acknowledge only pages the renderer has accepted.
+  epoch?: string | null;
+  cursor?: number;
   limit?: number;
   since?: number;
 }
@@ -424,6 +446,8 @@ export interface PssApi extends Dp200Api {
   getState(): Promise<AppState>;
   getLatest(): Promise<Telemetry | null>;
   getSamples(query?: SampleQuery): Promise<TelemetryBatch>;
+  getWaveBlock(query: SampleQuery): Promise<WaveBlock>;
+  getCaptureBlock(id: string, cursor: number, limit: number): Promise<CaptureBlock>;
   getSettings(): Promise<SystemSettings | null>;
   getAutomation(statusOnly?: boolean): Promise<AutomationSnapshot>;
   readManagedSequence(): Promise<SequenceProgram>;
@@ -470,6 +494,8 @@ export const IPC_CHANNELS = {
   getState: 'pss:get-state',
   getLatest: 'pss:get-latest',
   getSamples: 'pss:get-samples',
+  getWaveBlock: 'pss:get-wave-block',
+  getCaptureBlock: 'pss:get-capture-block',
   getSettings: 'pss:get-settings',
   readDp200Settings: 'pss:read-dp200-settings',
   readDp200Presets: 'pss:read-dp200-presets',

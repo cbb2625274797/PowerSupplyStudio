@@ -4,7 +4,10 @@ use std::{
     fs::{self, File},
     io::{BufRead, BufReader, BufWriter, Read, Write},
     path::Path,
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
 };
 
@@ -90,7 +93,7 @@ fn legacy_roundtrip(n: f64) -> String {
         n.to_string()
     }
 }
-const HEADER: &str =
+pub(super) const HEADER: &str =
     "timestamp_utc,voltage_V,current_A,power_W,temperature_C,energy_Wh,capacity_Ah,output_on,mode";
 #[derive(Clone, Copy, Serialize, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -110,12 +113,15 @@ pub struct Sample {
     pub protection: u32,
 }
 fn mode_id<S: serde::Serializer>(mode: &&str, s: S) -> std::result::Result<S::Ok, S::Error> {
-    s.serialize_u8(match *mode {
+    s.serialize_u8(mode_code(mode))
+}
+pub fn mode_code(mode: &str) -> u8 {
+    match mode {
         "Cv" => 1,
         "Cc" => 2,
         "Fault" => 3,
         _ => 0,
-    })
+    }
 }
 impl Sample {
     pub fn blank() -> Self {
@@ -133,7 +139,7 @@ impl Sample {
             protection: 0,
         }
     }
-    fn row(&self, w: &mut impl Write) -> std::io::Result<()> {
+    pub(super) fn row(&self, w: &mut impl Write) -> std::io::Result<()> {
         self.write_row(w, roundtrip)
     }
     fn write_row(&self, w: &mut impl Write, number: fn(f64) -> String) -> std::io::Result<()> {
@@ -177,6 +183,7 @@ pub struct History {
     pub samples: VecDeque<Sample>,
     epoch: Uuid,
     next: u64,
+    last_reversal: u64,
     arrivals: VecDeque<DateTime<Utc>>,
 }
 impl Default for History {
@@ -185,6 +192,7 @@ impl Default for History {
             samples: VecDeque::new(),
             epoch: Uuid::new_v4(),
             next: 0,
+            last_reversal: 0,
             arrivals: VecDeque::new(),
         }
     }
@@ -210,8 +218,18 @@ impl History {
         if self.samples.len() == CAPACITY {
             self.samples.pop_front();
         }
+        if self
+            .samples
+            .back()
+            .is_some_and(|last| last.timestamp > s.timestamp)
+        {
+            self.last_reversal = self.next;
+        }
         self.samples.push_back(s);
         self.next += 1;
+    }
+    pub fn has_reversed_time(&self) -> bool {
+        self.last_reversal > self.next - self.samples.len() as u64
     }
     pub fn rate(&self, now: DateTime<Utc>) -> f64 {
         // Match the managed five-second window, including when samples stop arriving.
@@ -231,6 +249,40 @@ impl History {
             0.
         }
     }
+    fn window(&self, cursor: u64, epoch: Option<Uuid>) -> (u64, u64) {
+        let oldest = self.next - self.samples.len() as u64;
+        let requested = if epoch == Some(self.epoch) {
+            cursor.min(self.next)
+        } else {
+            oldest
+        };
+        (oldest, requested)
+    }
+    // The device owner only copies the requested ring slice. If the page
+    // closes a 128-point statistic block, also take its retained prefix;
+    // the pipe writer, not the device owner, computes all six summaries.
+    pub fn wave_block(&self, cursor: u64, limit: usize, epoch: Option<Uuid>) -> wave::Block {
+        let (oldest, requested) = self.window(cursor, epoch);
+        let start = requested.max(oldest);
+        let end = self.next.min(start + limit as u64);
+        let first = if end / wave::GROUP > start / wave::GROUP {
+            (start - start % wave::GROUP).max(oldest)
+        } else {
+            start
+        };
+        let rows = self
+            .samples
+            .range((first - oldest) as usize..(end - oldest) as usize)
+            .copied()
+            .collect();
+        wave::Block::Live {
+            epoch: self.epoch,
+            oldest,
+            requested,
+            prefix: (start - first) as usize,
+            rows,
+        }
+    }
     pub fn page(
         &self,
         source: &'static str,
@@ -238,12 +290,7 @@ impl History {
         limit: usize,
         epoch: Option<Uuid>,
     ) -> Page {
-        let oldest = self.next - self.samples.len() as u64;
-        let requested = if epoch == Some(self.epoch) {
-            cursor.min(self.next)
-        } else {
-            oldest
-        };
+        let (oldest, requested) = self.window(cursor, epoch);
         let start = requested.max(oldest);
         let items: Vec<_> = self
             .samples
@@ -413,13 +460,15 @@ fn fields<'a>(cell: impl Fn(usize) -> Option<&'a str>) -> Option<Sample> {
 }
 // Studio's fixed UTC format can be decoded without a general RFC3339 scan.
 // Keep the same parser for nonstandard formats, including offset timestamps.
+fn fixed_utc(b: &[u8]) -> bool {
+    b.len() == 33
+        && b.ends_with(b"+00:00")
+        && [b[4], b[7], b[10], b[13], b[16], b[19]] == *b"--T::."
+        && &b[17..19] != b"60"
+}
 fn parse_time(text: &str) -> Option<DateTime<Utc>> {
     let b = text.as_bytes();
-    if b.len() != 33
-        || !b.ends_with(b"+00:00")
-        || [b[4], b[7], b[10], b[13], b[16], b[19]] != *b"--T::."
-        || &b[17..19] == b"60"
-    {
+    if !fixed_utc(b) {
         return text.parse().ok();
     }
     let digits = |part: &[u8]| {
@@ -455,16 +504,63 @@ fn standard_row(line: &str) -> Option<Sample> {
     let cells: [&str; 9] = std::array::from_fn(|_| parts.next().unwrap_or_default());
     fields(|i| Some(cells[i]))
 }
+// The common case has a fixed-width UTC stamp and six short numeric cells.
+// Check the spelling instead of rebuilding the whole CSV row (especially the
+// date). Non-integers still require a shortest roundtrip, including exact ties.
+fn archive_row(content: &str, legacy: &mut Vec<u8>) -> Result<Sample> {
+    let mut parts = content.split(',');
+    let cells: [&str; 9] = std::array::from_fn(|_| parts.next().unwrap_or_default());
+    ensure(parts.next().is_none())?;
+    let s = fields(|i| Some(cells[i])).ok_or(INVALID)?;
+    ensure(fixed_utc(cells[0].as_bytes()) || cells[0] == timestamp(s.timestamp))?;
+    ensure(cells[7] == if s.output_on { "true" } else { "false" } && cells[8] == s.mode)?;
+    let numbers = [
+        s.voltage,
+        s.current,
+        s.power,
+        s.temperature,
+        s.energy_wh,
+        s.capacity_ah,
+    ];
+    for (text, number) in cells[1..7].iter().zip(numbers) {
+        // Every integer up to 15 decimal digits is exactly representable.
+        let digits = text.strip_prefix('-').unwrap_or(text);
+        if digits.len() <= 15
+            && (digits == "0" || !digits.starts_with('0'))
+            && digits.bytes().all(|b| b.is_ascii_digit())
+        {
+            continue;
+        }
+        if *text != roundtrip(number) {
+            // An older Rust row must use its old spelling for the *entire*
+            // line. Never accept a mixture of independently rounded cells.
+            legacy.clear();
+            s.write_row(legacy, legacy_roundtrip)?;
+            ensure(legacy.strip_suffix(b"\n") == Some(content.as_bytes()))?;
+            break;
+        }
+    }
+    Ok(s)
+}
+#[cfg(test)]
+pub fn archived_rows(path: &Path, count: usize) -> Result<Vec<Sample>> {
+    archived_rows_until(path, count, &AtomicBool::new(false))
+}
 // Unlike ordinary replay, archives must match their metadata exactly. Never skip a
 // malformed row, silently change indices, or load an unbounded line from a corrupt file.
-pub fn archived_rows(path: &Path, count: usize) -> Result<Vec<Sample>> {
+pub fn archived_rows_until(path: &Path, count: usize, cancel: &AtomicBool) -> Result<Vec<Sample>> {
     ensure(count > 0 && count <= 500000)?;
-    let mut r = BufReader::new(ordinary(path, MAX_BYTES)?);
+    if cancel.load(Ordering::Relaxed) {
+        return Err(UNAVAILABLE);
+    }
+    let mut r = BufReader::with_capacity(64 * 1024, ordinary(path, MAX_BYTES)?);
     let mut line = String::new();
-    let mut rows = Vec::with_capacity(count);
-    let mut canonical = Vec::with_capacity(256);
-    let mut cells = csv::StringRecord::with_capacity(256, 9);
+    let mut rows: Vec<Sample> = Vec::with_capacity(count);
+    let mut legacy = Vec::new();
     for i in 0..=count {
+        if i % 512 == 0 && cancel.load(Ordering::Relaxed) {
+            return Err(UNAVAILABLE);
+        }
         line.clear();
         let n = (&mut r).take(1026).read_line(&mut line)?;
         ensure((1..=1025).contains(&n))?;
@@ -474,17 +570,11 @@ pub fn archived_rows(path: &Path, count: usize) -> Result<Vec<Sample>> {
             ensure(content == HEADER)?;
             continue;
         }
-        cells.clear();
-        cells.extend(content.split(','));
-        ensure(cells.len() == 9)?;
-        let row = parse_row(&cells, &[0, 1, 2, 3, 4, 5, 6, 7, 8]).ok_or(INVALID)?;
-        canonical.clear();
-        row.row(&mut canonical)?;
-        if canonical.strip_suffix(b"\n") != Some(content.as_bytes()) {
-            canonical.clear();
-            row.write_row(&mut canonical, legacy_roundtrip)?;
-            ensure(canonical.strip_suffix(b"\n") == Some(content.as_bytes()))?;
-        }
+        let row = archive_row(content, &mut legacy)?;
+        ensure(
+            rows.last()
+                .is_none_or(|last| last.timestamp <= row.timestamp),
+        )?;
         rows.push(row);
     }
     ensure(r.fill_buf()?.is_empty())?;
@@ -880,6 +970,56 @@ mod tests {
         let noncanonical = row.replace("5312,", "53120,");
         fs::write(&file, format!("{HEADER}\n{noncanonical}\n")).unwrap();
         assert!(archived_rows(&file, 1).is_err());
+    }
+    #[test]
+    fn archive_fast_check_matches_canonical_output_and_rejects_mixed_formats() {
+        let mut buf = vec![];
+        let mut legacy = vec![];
+        let mut seed = 2718281828459045u64;
+        for i in 0..5000 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let n = f64::from_bits(seed);
+            if !n.is_finite() {
+                continue;
+            }
+            let s = Sample {
+                timestamp: DateTime::from_timestamp_nanos(100 * i),
+                current: n,
+                output_on: i % 2 == 0,
+                mode: "Cv",
+                voltage: -0.,
+                energy_wh: 1. + 1. / 131072.,
+                ..Sample::blank()
+            };
+            for write in [roundtrip, legacy_roundtrip] {
+                buf.clear();
+                s.write_row(&mut buf, write).unwrap();
+                let line = std::str::from_utf8(&buf).unwrap().trim_end();
+                let row = archive_row(line, &mut legacy).unwrap();
+                assert_eq!(row.current.to_bits(), n.to_bits());
+                assert_eq!(row.timestamp, s.timestamp);
+                assert!(row.voltage.is_sign_negative());
+            }
+        }
+        let good = "1970-01-01T00:00:00.0000001+00:00,-0,1,2,3,4,5,true,Cv";
+        for (old, bad) in [
+            ("true", "True"),
+            ("Cv", "1"),
+            ("Cv", "cv"),
+            ("Cv", "Cv,"),
+            ("-0,", "-00,"),
+            ("-0,", " 0,"),
+            ("-0,", "+0,"),
+            ("-0,", "0.0,"),
+            ("-0,", "9007199254740993,"),
+            (".0000001+00:00", ".0000001Z"),
+            ("1,2,", "1.0000076293945312,1.0000076293945313,"),
+        ] {
+            assert!(
+                archive_row(&good.replace(old, bad), &mut legacy).is_err(),
+                "{bad}"
+            );
+        }
     }
     #[test]
     fn invalid_paths() {

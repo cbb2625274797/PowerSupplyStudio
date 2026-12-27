@@ -406,6 +406,7 @@ async fn handle(s: Arc<Server>, r: Request) -> Result<Response> {
     Ok(match rx.await.map_err(|_| UNKNOWN)?? {
         engine::Reply::Json(v) => Json(v).into_response(),
         engine::Reply::Page(page) => Json(page).into_response(),
+        engine::Reply::Block(_) => return Err(INVALID), // child-only transport
         engine::Reply::Pending(v, completion) => {
             completion.await.map_err(|_| UNKNOWN)??;
             Json(v).into_response()
@@ -434,7 +435,10 @@ fn cached_read(call: &Call) -> bool {
                 | "trigger/captures"
                 | "trigger/samples"
         ),
-        "DESKTOP" => matches!(call.path.as_str(), "snapshot" | "log-page"),
+        "DESKTOP" => matches!(
+            call.path.as_str(),
+            "snapshot" | "log-page" | "wave-block" | "capture-block"
+        ),
         _ => false,
     }
 }
@@ -490,19 +494,32 @@ pub struct Desktop {
     managed_sequence: Option<PathBuf>,
 }
 impl Desktop {
-    pub fn handle(&self, line: &str) -> Option<Value> {
-        let raw = line.strip_prefix("PSS_ELECTRON_TOOL ")?;
-        let request = serde_json::from_str::<Unique>(raw).ok()?.0;
-        let id = string(&request, "id").ok()?;
+    pub fn handle(&self, line: &str, out: &mut impl Write) -> io::Result<()> {
+        let Some(raw) = line.strip_prefix("PSS_ELECTRON_TOOL ") else {
+            return Ok(());
+        };
+        let Ok(Unique(request)) = serde_json::from_str(raw) else {
+            return Ok(());
+        };
+        let Ok(id) = string(&request, "id") else {
+            return Ok(());
+        };
         if id.len() != 32 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
-            return None;
+            return Ok(());
         }
-        Some(match self.submit(request.clone()) {
+        let id = id.to_owned();
+        let result = match self.submit(request) {
+            Ok(engine::Reply::Block(block)) => return block.write(&id, out),
+            other => other.and_then(engine::Reply::into_json),
+        };
+        let reply = match result {
             Ok(value) => json!({"id":id,"ok":true,"result":value}),
             Err(e) => json!({"id":id,"ok":false,"code":e.1}),
-        })
+        };
+        writeln!(out, "PSS_ELECTRON_TOOL_REPLY {reply}")?;
+        out.flush()
     }
-    fn submit(&self, mut request: Value) -> Result<Value> {
+    fn submit(&self, mut request: Value) -> Result<engine::Reply> {
         exact(&request, &["id", "command", "body"])?;
         let command = string(&request, "command")?;
         // Read the one managed default file only on explicit import. Keep
@@ -515,7 +532,7 @@ impl Desktop {
             if serde_json::to_vec(&draft).map_err(|_| INVALID)?.len() > MAX_BODY {
                 return Err(TOO_BIG);
             }
-            return Ok(draft);
+            return Ok(engine::Reply::Json(draft));
         }
         ensure(matches!(
             command,
@@ -524,6 +541,8 @@ impl Desktop {
                 | "resume-measure"
                 | "simulation-stop"
                 | "simulation-load"
+                | "wave-block"
+                | "capture-block"
                 | "log-page"
                 | "clear-host-logs"
         ))?;
@@ -544,7 +563,7 @@ impl Desktop {
                 reply,
             })
             .map_err(|_| BUSY)?;
-        rx.blocking_recv().map_err(|_| UNKNOWN)??.into_json()
+        rx.blocking_recv().map_err(|_| UNKNOWN)?
     }
 }
 pub fn router(
@@ -662,12 +681,24 @@ mod tests {
         let (diagnostics, diag_reply) = queued("DESKTOP", "snapshot", &sid);
         let (mut logs, logs_reply) = queued("DESKTOP", "log-page", &sid);
         logs.call.body = json!({"cursor":0});
+        let (mut wave, wave_reply) = queued("DESKTOP", "wave-block", &sid);
+        wave.call.body = json!({"cursor":0,"limit":8192});
+        let (mut preview, preview_reply) = queued("DESKTOP", "capture-block", &sid);
+        preview.call.body = json!({"captureId":Uuid::new_v4(),"cursor":0,"limit":16384});
         let (edit, edit_reply) = queued("PUT", "control/output", &sid);
         let deadline = edit.deadline;
-        for job in [state, diagnostics, logs, edit] {
+        for job in [state, diagnostics, logs, wave, preview, edit] {
             tx.send(job).unwrap();
         }
         let next = execute_queued(presets, &mut e, Some(&rx)).unwrap();
+        assert!(matches!(
+            wave_reply.blocking_recv().unwrap(),
+            Ok(engine::Reply::Block(_))
+        ));
+        assert!(matches!(
+            preview_reply.blocking_recv().unwrap(),
+            Err(Error(409, "capture_not_found"))
+        ));
         assert_eq!(next.deadline, deadline);
         assert_eq!(next.call.path, "control/output");
         let history = logs_reply
@@ -801,21 +832,22 @@ mod tests {
             managed_sequence: Some(path.clone()),
         };
         let request = || json!({"id":id(),"command":"managed-sequence","body":{}});
-        assert!(desktop.submit(request()).is_err());
+        let submit = |request| desktop.submit(request).and_then(engine::Reply::into_json);
+        assert!(submit(request()).is_err());
         let mut file = json!({"Loop":false,"LoopCount":1,"OutputOffAtEnd":true,
             "Steps":[{"Output":true,"Voltage":3.3,"Name":"导入测试","DwellSeconds":1}]});
         let raw = serde_json::to_vec(&file).unwrap();
         std::fs::write(&path, &raw).unwrap();
-        let result = desktop.submit(request()).unwrap();
+        let result = submit(request()).unwrap();
         assert_eq!(result["groups"][0]["steps"][0]["name"], "导入测试");
         assert_eq!(std::fs::read(&path).unwrap(), raw);
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
         let mut invalid = request();
         invalid["body"]["fileName"] = json!("other.json");
-        assert_eq!(desktop.submit(invalid), Err(INVALID));
+        assert_eq!(submit(invalid), Err(INVALID));
         file["Steps"] = json!(vec![file["Steps"][0].clone(); 900]);
         std::fs::write(&path, file.to_string()).unwrap();
-        assert_eq!(desktop.submit(request()), Err(Error(413, "body_too_large")));
+        assert_eq!(submit(request()), Err(Error(413, "body_too_large")));
         assert!(rx.try_recv().is_err());
     }
     #[test]

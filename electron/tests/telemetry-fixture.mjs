@@ -73,6 +73,7 @@ export function createApp(read = current, historyModule = history) {
     const { App } = load({ react, 'react/jsx-runtime': { jsx, jsxs: jsx }, 'react-dom': {}, 'lucide-react': {},
       './useDp200Config': { useDp200Config: () => ({}) }, './pages/Dashboard': {}, './pages/InstrumentPages': {},
       './pages/AutomationPage': {}, './pages/TriggerPage': {}, './styles/global.css': {},
+      './wavePage': { readWavePage: query => pss.readWavePage(query) },
       './latestFromWave': wave, './telemetryHistory': historyModule }, window, document);
     async function flush() {
       for (let turn = 0; ; turn++) {
@@ -89,6 +90,12 @@ export function createApp(read = current, historyModule = history) {
     await flush();
     return {
       state, pss, flush, get snapshot() { return context.snapshot; },
+      refresh() { context.refresh(); return flush(); },
+      confirm(setpoint) {
+        context.runAction('setpoint', async () => ({ ok: true,
+          confirmedSetpoint: { sessionId: context.snapshot.state.sessionId, setpoint } }));
+        return flush();
+      },
       page(name) { context.openPage(name); return flush(); },
       preview() { context.togglePreview(); return flush(); },
       hide(hidden) { document.hidden = hidden; for (const fn of listeners) fn(); return flush(); },

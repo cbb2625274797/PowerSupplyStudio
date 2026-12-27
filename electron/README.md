@@ -21,7 +21,7 @@ Brightness, screen timeout and key volume can be saved with output on. System pr
 - Edit a sequence, voltage/current sweep or timer. Sequence groups repeat before advancing; the outer loop repeats the group list. Fold, duplicate, delete or reorder groups and steps. Drag a step onto another group header to append it. Blank voltage/current fields retain their values; output can hold, turn on or turn off. A timer does not turn output on.
 - **Local storage:** `renderer/src/automation/library.ts` keeps a recovery copy per program type and up to 32 named sequences in `localStorage`. Save under a new name, overwrite, load or delete a library entry. Deleting an entry keeps the current draft. Restoring a program does not send or run it.
 - **JSON files:** Only sequences support import/export. Import accepts UTF-8 JSON up to 8 MiB, either PascalCase `Version: 2` with `Groups` or unversioned `Steps` converted to one group. It validates the file and replaces the editor draft only. Export downloads the current grouped, version 2 sequence as `sequence.json`. The file picker and export stay in the renderer.
-- **Rust 迁移 3:** Clicking **读取 .NET 序列** asks the host to read only the legacy default `sequence.json` via private IPC (1 MiB source, 64 KiB normalized). It replaces the draft without saving, sending or running it. This option is unavailable with `--no-hardware`.
+- **Rust 迁移 3+:** Clicking **读取 .NET 序列** asks the host to read only the legacy default `sequence.json` via private IPC (1 MiB source, 64 KiB normalized). It replaces the draft without saving, sending or running it. This option is unavailable with `--no-hardware`.
 - **Host and run:** Clicking Run applies the current editor draft directly: if the host in-memory program differs, it writes that program, verifies the readback, and then starts once. There is no separate save-before-run step. Load host snapshot brings the host version back into the editor. The host request limit is 64 KiB, independent of the import limit. Run requires a controllable, fault-free live session with telemetry. Editing locks while running; the page shows progress, readings and events. Normal completion attempts to restore the starting setpoints and output state. Manual stop or failure attempts shutdown instead. Emergency shutdown is a separate action.
 
 ## Trigger, simulation and logs
@@ -34,13 +34,21 @@ Dashboard preview synthesizes data locally, even without a host. It does not run
 
 Both hosts support an Electron diagnostic window and stopping/resuming monitoring without turning off output. Neither exposes arbitrary GATT writes or raw frame sending.
 
-| Entry | Rust candidate · 迁移 3 | .NET 10 |
+| Entry | Rust candidate · 迁移 4 | .NET 10 |
 | --- | --- | --- |
 | 设备 → 设备诊断 | SDK status, data age and recovery counters over child stdio | Read-only GATT list and recent TX/RX frames via `DiagnosticPipe.cs` |
 | 设备 → 宿主仿真 | Inline constant-resistance, pulse and staircase controls; load changes blocked during recording, automation or a latched fault | WPF simulation tool (`simulation`) |
 | 系统 → 事件日志 | Search and filter 1,000 entries, export all matching sanitized rows as UTF-8 TXT, or clear | 200 entries inline; WPF tool (`log`) for 1,000 entries and clearing |
 
 `RuntimeLog.tsx` polls only on the System page and displays 50 rows per page. With `logHistory`, `src/hostLogs.ts` caches incremental `log-page` replies (up to 100 per request) per host process. Older hosts use HTTP `GET /api/v1/logs` (maximum 200). Only .NET uses `window.pss.openDesktopTool` to dispatch WPF commands via `ElectronToolPipe.cs`.
+
+## Wave and capture transport (Rust 迁移 4)
+
+The renderer owns its accepted acquisition epoch and next cursor. A refreshed or superseded read cannot consume a later page on its behalf. The HTTP adapter retains the implicit cursor only for legacy callers; .NET 10 and pre-v4 Rust continue to serve JSON pages of 2,000 points. This does not change the public API.
+
+When the child advertises `compactWave: 1`, `src/wavePipe.ts` reads length-delimited binary bodies mixed with the original control lines. Do not set stdout to a text encoding. If framing is lost, the bridge disables the pipe rather than guessing where the next line starts; state polling and JSON reads can continue without closing the device. `renderer/src/wavePage.ts` reconstructs samples after IPC. Live batches contain up to 8,192 points and exact six-channel summaries for each 128-point acquisition block. `telemetryHistory.ts` binds summaries to immutable history, not a process-wide sequence key. Partial blocks, invalid summaries, local preview and out-of-order data keep the raw calculation path. No requests are made by the chart per animation frame.
+
+`triggerTrace.ts` reads up to 16,384 points per block, keeps four full-resolution columns and preserves raw hover and peak positions. Changing selection cancels further pages and discards late results. See [the Rust host guide](../rust/host/README.md) for offline tests, benchmarks, shutdown handling and archive limits.
 
 ## Development and packaging
 
@@ -79,7 +87,7 @@ The host atomically registers a non-secret record in `%LOCALAPPDATA%\PowerSupply
 - `window.pss` is a typed, allow-listed IPC surface declared in `src/shared/pss.ts` and exposed by `preload.ts`. Renderer code receives neither Node APIs nor endpoint/token values.
 - In development, the default start is disconnected and does not spawn a backend. Missing telemetry, settings, logs, trigger data and workflows remain empty or `--`; action IPC replies explicitly that no device command was sent. Packaged builds automatically start their bundled backend host.
 - In development `PSS_BACKEND_EXE` selects the backend. Packaged builds only launch `resources/backend/PowerSupplyStudio.exe`. The child is started with `--electron-host`, piped stdio and `windowsHide: true`. `--no-hardware` is passed through when explicitly supplied to Electron; the backend also rejects BLE scan/connect/disconnect requests with `hardware_disabled` while this mode is active.
-- Main parses only the `PSS_ELECTRON_BOOTSTRAP ` stdout line (`{ endpoint, token, desktopTools, instanceId }`). Only a separate user click on **复制本机 API 令牌** copies the token from main-process memory to the clipboard. It is never sent back through IPC, logged, or embedded in the prompt. The main process then uses a strict loopback HTTP adapter with a fresh `Idempotency-Key` for every mutation and requires `outcome: confirmed`; it never retries an uncertain write. On shutdown, main writes a newline to child stdin and closes it, then waits for host cleanup (with a bounded fallback). If the host exits unexpectedly, main restarts it automatically with bounded backoff and the renderer resumes polling and reloads full state; `window.pss.restartHost()` (also triggered by refresh while offline) requests an immediate restart.
+- Main reads startup credentials only from the `PSS_ELECTRON_BOOTSTRAP ` stdout line (`{ endpoint, token, desktopTools, instanceId }`). Only a separate user click on **复制本机 API 令牌** copies the token from main-process memory to the clipboard. It is never sent back through IPC, logged, or embedded in the prompt. The main process then uses a strict loopback HTTP adapter with a fresh `Idempotency-Key` for every mutation and requires `outcome: confirmed`; it never retries an uncertain write. On shutdown, main writes a newline to child stdin and closes it, then waits for host cleanup (with a bounded fallback). If the host exits unexpectedly, main restarts it automatically with bounded backoff and the renderer resumes polling and reloads full state; `window.pss.restartHost()` (also triggered by refresh while offline) requests an immediate restart.
 - Packaged renderer content loads through the local `pss://app/` protocol with a restrictive CSP (no inline scripts or external connections). Development serves Vite only on loopback and adds a development-only inline React HMR preamble plus the local WebSocket origin; production does not relax those CSP directives. `contextIsolation`, `sandbox`, `webSecurity` are enabled; `nodeIntegration` and remote windows are disabled.
 
 ## Main files

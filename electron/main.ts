@@ -1,6 +1,7 @@
-import { app, BrowserWindow, clipboard, ipcMain, Menu, protocol } from 'electron';
+import { app, BrowserWindow, clipboard, ipcMain, Menu, Notification, protocol } from 'electron';
 import { copyText, makeAgentPrompt } from './src/agentAccess';
 import { RustLogHistory } from './src/hostLogs';
+import { WavePipe } from './src/wavePipe';
 import { createDp200Bridge, Dp200Error, dp200HostError } from './src/dp200Bridge';
 import type { AgentCopyStatus, Dp200Api, Dp200Reply } from './src/shared/pss';
 import { spawn } from 'node:child_process';
@@ -14,6 +15,8 @@ import type {
   HostBridgeStatus,
   LogEntry,
   SampleQuery,
+  WaveBlock,
+  CaptureBlock,
   SystemSettings,
   Telemetry,
   TelemetrySample,
@@ -79,6 +82,8 @@ interface HostBootstrapCredentials {
   rustTools: boolean;
   logHistory?: RustLogHistory;
   managedSequence?: boolean;
+  compactWave?: boolean;
+  pipeBroken?: boolean;
 }
 
 interface ApiState {
@@ -206,6 +211,26 @@ function sameProgram(a: unknown, b: unknown): boolean {
     Object.hasOwn(b, key) && sameProgram(value, (b as Record<string, unknown>)[key]));
 }
 
+function validCursor(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+// Validate the same ring semantics for both HTTP and compact pages, including
+// a new epoch, an overwritten prefix, and a cursor clamped at the tail.
+function waveRange(data: Record<string, unknown>, prior: string | null, cursor: number, limit: number) {
+  const { epoch, requestedCursor, oldestCursor, nextCursor, lostSamples } = data;
+  checkCaptureId(epoch);
+  if (!validCursor(requestedCursor) || !validCursor(oldestCursor) || !validCursor(nextCursor) || !validCursor(lostSamples))
+    throw new Error('宿主返回了无效的波形游标。');
+  const start = Math.max(requestedCursor, oldestCursor);
+  const count = nextCursor - start;
+  const validRequest = epoch === prior ? requestedCursor === cursor || (requestedCursor < cursor && requestedCursor === nextCursor)
+    : requestedCursor === oldestCursor;
+  if (!validRequest || count < 0 || count > limit || lostSamples !== start - requestedCursor)
+    throw new Error('波形分页游标不一致。');
+  return { epoch, lostSamples, nextCursor, count };
+}
+
 class HttpHostBridge implements HostBridge {
   private state: AppState | null = null;
   private cursor = 0;
@@ -281,17 +306,20 @@ class HttpHostBridge implements HostBridge {
 
   async getSamples(query?: SampleQuery): Promise<import('./src/shared/pss').TelemetryBatch> {
     const limit = Math.max(1, Math.min(2000, query?.limit ?? 200));
-    const result = record(await this.request(`/api/v1/telemetry/samples?cursor=${this.cursor}&limit=${limit}${this.epoch ? `&epoch=${encodeURIComponent(this.epoch)}` : ''}`));
-    const epoch = String(result.epoch);
-    const requested = Number(result.requestedCursor);
-    const lostSamples = Number(result.lostSamples) || 0;
-    const reset = this.epoch !== epoch || lostSamples > 0 || requested !== this.cursor;
-    if (reset) this.cursor = Number(result.oldestCursor);
+    const explicit = query?.cursor !== undefined;
+    const cursor = query?.cursor ?? this.cursor;
+    const prior = explicit ? query.epoch ?? null : this.epoch;
+    const url = '/api/v1/telemetry/samples?cursor=' + cursor + '&limit=' + limit + (prior ? '&epoch=' + encodeURIComponent(prior) : '');
+    const result = record(await this.request(url));
+    const { epoch, lostSamples, nextCursor, count } = waveRange(result, prior, cursor, limit);
+    if (!Array.isArray(result.samples) || result.samples.length !== count) throw new Error('波形分页数据不完整。');
+    const samples = result.samples.map((item, index) => mapSample(record(item), nextCursor - count + index));
+    // Legacy callers keep their own implicit cursor. A renderer read never
+    // consumes it, even if its response is discarded during a refresh.
+    if (explicit) return { epoch, lostSamples, samples, nextCursor };
+    this.cursor = nextCursor;
     this.epoch = epoch;
-    const rows = Array.isArray(result.samples) ? result.samples : [];
-    const mapped = rows.map((item, index) => mapSample(item, this.cursor + index));
-    this.cursor = Number(result.nextCursor);
-    return { epoch, lostSamples, samples: mapped };
+    return { epoch, lostSamples, samples };
   }
 
   async getSettings(): Promise<SystemSettings> {
@@ -542,17 +570,25 @@ class HostController {
     child.stdin?.on('error', () => undefined); // A host exiting during a write closes its pipe.
     this.statusDetail = '宿主进程正在启动，等待初始化信息。';
 
-    let stdoutBuffer = '';
-    child.stdout?.setEncoding('utf8');
-    child.stdout?.on('data', (chunk: string) => {
-      if (this.child !== child) return;
-      stdoutBuffer += chunk;
-      if (stdoutBuffer.length > 256 * 1024) { stdoutBuffer = ''; return; }
-      const lines = stdoutBuffer.split(/\r?\n/);
-      stdoutBuffer = lines.pop() ?? '';
-      for (const line of lines) this.consumeBootstrapLine(line);
-    });
-    // Drain stderr without forwarding it to renderer or logs.
+    const reader = new WavePipe(
+      line => this.consumeBootstrapLine(line),
+      (id, result) => {
+        if (this.bootstrap?.compactWave) this.toolReplies.get(id)?.({ ok: true, result });
+      },
+      () => {
+        // Do not restart a live device on a framing error. The next state
+        // tick switches the renderer to JSON at its last acknowledged cursor.
+        if (this.bootstrap) {
+          this.bootstrap.pipeBroken = true;
+          this.bootstrap.compactWave = false;
+          this.bootstrap.logHistory = undefined;
+          this.bootstrap.managedSequence = false;
+        }
+        this.cancelTools();
+      },
+    );
+    child.stdout?.on('data', (chunk: Buffer) => { if (this.child === child) reader.push(chunk); });
+    // Never forward raw stderr. Only stopChild recognises two fixed shutdown markers.
     child.stderr?.on('data', () => undefined);
     child.once('spawn', () => {
       if (this.child !== child) return;
@@ -564,7 +600,6 @@ class HostController {
     });
     child.once('exit', () => {
       if (this.child !== child) return;
-      if (stdoutBuffer) this.consumeBootstrapLine(stdoutBuffer);
       this.handleUnexpectedExit(child, '宿主进程已退出，正在自动重启…');
     });
   }
@@ -623,7 +658,7 @@ class HostController {
     const child = this.child;
     const pipe = child?.stdin;
     const bootstrap = this.bootstrap;
-    if (!bootstrap?.rustTools || !this.bridge || this.shuttingDown || !pipe?.writable || pipe.destroyed)
+    if (!bootstrap?.rustTools || bootstrap.pipeBroken || !this.bridge || this.shuttingDown || !pipe?.writable || pipe.destroyed)
       throw new Error('Rust 宿主工具未就绪。');
     if (this.toolReplies.size >= 6) throw new Error('工具正忙，请稍后检查状态。');
     const id = crypto.randomUUID().replaceAll('-', '');
@@ -669,6 +704,7 @@ class HostController {
       const diagPipe = typeof record.diagPipeName === 'string' && /^PowerSupplyStudio\.Diag\.\d+$/.test(record.diagPipeName)
         ? record.diagPipeName : null;
       this.bootstrap = { endpoint: endpoint.toString(), token: record.token, desktopTools: record.desktopTools === true, instanceId, diagPipe, rustTools: record.rustTools === true };
+      if (this.bootstrap.rustTools && record.compactWave === 1) this.bootstrap.compactWave = true;
       if (this.bootstrap.rustTools && record.logHistory === true) this.bootstrap.logHistory = new RustLogHistory();
       if (this.bootstrap.rustTools && record.managedSequence === true) this.bootstrap.managedSequence = true;
       this.bridge = new HttpHostBridge(this.bootstrap);
@@ -685,25 +721,52 @@ class HostController {
     if (!child || child.exitCode !== null) return;
     await new Promise<void>((resolve) => {
       let settled = false;
+      let saving = false;
+      let saveFailed = false;
+      let tail = '';
       const finish = () => {
         if (settled) return;
         settled = true;
         globalThis.clearTimeout(forceCloseTimer);
+        child.stderr?.off('data', onShutdown);
+        if (saveFailed) {
+          const body = '部分触发档案未能确认保存，请检查磁盘空间和捕获目录。';
+          console.warn(body);
+          try {
+            if (Notification.isSupported()) new Notification({ title: 'Power Supply Studio', body }).show();
+          } catch { /* No desktop notification service; never block exit. */ }
+        }
         resolve();
       };
-      const forceCloseTimer = globalThis.setTimeout(() => {
+      const force = () => {
+        if (settled) return;
+        if (saving) saveFailed = true;
         try { child.kill(); } catch { /* already gone */ }
         finish();
-      }, timeoutMs);
-      child.once('exit', finish);
-      child.once('error', finish);
+      };
+      let forceCloseTimer = globalThis.setTimeout(force, timeoutMs);
+      const onShutdown = (chunk: Buffer) => {
+        // Keep only enough for a split marker, not arbitrary child output.
+        const text = tail + chunk.toString('ascii');
+        tail = text.slice(-48);
+        if (!saving && text.includes('PSS_ELECTRON_FLUSH captures')) {
+          saving = true;
+          globalThis.clearTimeout(forceCloseTimer);
+          forceCloseTimer = globalThis.setTimeout(force, 60_000);
+        }
+        if (text.includes('PSS_ELECTRON_ERROR capture-save ')) saveFailed = true;
+      };
+      child.stderr?.on('data', onShutdown);
+      // 'close', unlike 'exit', waits for the final stderr marker to drain.
+      child.once('close', (code) => {
+        if (saving && code !== 0) saveFailed = true;
+        finish();
+      });
+      child.once('error', force);
       try {
         child.stdin?.write('\n');
         child.stdin?.end();
-      } catch {
-        try { child.kill(); } catch { /* already gone */ }
-        finish();
-      }
+      } catch { force(); }
     });
   }
 
@@ -768,10 +831,15 @@ class HostController {
   }
 
   getState(): Promise<AppState> {
-    if (this.bridge) return this.bridge.getState().then(state => ({ ...state, desktopTools: !!this.bootstrap?.desktopTools,
-      ...(this.bootstrap?.logHistory && { logHistory: true }),
-      ...(this.bootstrap?.managedSequence && { managedSequence: true }),
-    }));
+    const bridge = this.bridge;
+    if (bridge) return bridge.getState().then(state => {
+      if (bridge !== this.bridge) throw new Error('宿主已切换，请刷新状态。');
+      return { ...state, desktopTools: !!this.bootstrap?.desktopTools,
+        ...(this.bootstrap?.logHistory && { logHistory: true }),
+        ...(this.bootstrap?.compactWave && { compactWave: true }),
+        ...(this.bootstrap?.managedSequence && { managedSequence: true }),
+      };
+    });
     const receivedBootstrap = this.bootstrap !== null;
     return Promise.resolve({
       connection: { mode: 'disconnected', hostBridge: this.bridgeStatus, deviceName: null, detail: receivedBootstrap ? '正在等待宿主状态。' : this.statusDetail },
@@ -785,8 +853,38 @@ class HostController {
     return this.bridge?.getLatest() ?? Promise.resolve(null);
   }
 
-  getSamples(query?: SampleQuery): Promise<import('./src/shared/pss').TelemetryBatch> {
-    return this.bridge?.getSamples(query) ?? Promise.resolve({ epoch: '', lostSamples: 0, samples: [] });
+  async getSamples(query?: SampleQuery) {
+    const bridge = this.bridge;
+    if (!bridge && query?.cursor === undefined) return { epoch: '', lostSamples: 0, samples: [] };
+    if (!bridge) throw new Error('宿主未连接。');
+    const page = await bridge.getSamples(query);
+    if (bridge !== this.bridge) throw new Error('宿主已切换，请重新读取波形。');
+    return page;
+  }
+
+  async getWaveBlock(input: unknown): Promise<WaveBlock> {
+    const query = validateSampleQuery(input, true);
+    if (!this.bootstrap?.compactWave || query?.cursor === undefined || !query.limit)
+      throw new Error('当前宿主不支持此波形请求。');
+    const { epoch, cursor, limit } = query;
+    const data = await this.rustTool('wave-block', epoch ? { epoch, cursor, limit } : { cursor, limit });
+    const range = waveRange(data, epoch ?? null, cursor, limit);
+    const groups = Math.floor(range.nextCursor / 128) - Math.floor((range.nextCursor - range.count) / 128);
+    if (!(data.rows instanceof Float64Array) || data.rows.length !== range.count * 8 + groups * 60)
+      throw new Error('波形数据块不完整。');
+    return { ...range, rows: data.rows };
+  }
+
+  async getCaptureBlock(captureId: string, cursor: number, limit: number): Promise<CaptureBlock> {
+    checkCaptureId(captureId);
+    if (!this.bootstrap?.compactWave || !validCursor(cursor) || cursor > 500000 || !Number.isInteger(limit) || limit < 1 || limit > 16384)
+      throw new Error('无效的捕获批量读取请求。');
+    const data = await this.rustTool('capture-block', { captureId, cursor, limit });
+    const { rows, nextCursor, total } = data;
+    if (data.captureId !== captureId || !validCursor(total) || total < cursor || total > 500000
+      || nextCursor !== Math.min(cursor + limit, total) || !(rows instanceof Float64Array) || rows.length !== (nextCursor - cursor) * 8)
+      throw new Error('捕获数据不完整，请重新选择记录。');
+    return { captureId, nextCursor, total, rows };
   }
 
   get dp200(): Dp200Api {
@@ -1053,15 +1151,20 @@ function validateHostAction(input: unknown): HostAction {
   return value as unknown as HostAction;
 }
 
-function validateSampleQuery(input: unknown): SampleQuery | undefined {
+function validateSampleQuery(input: unknown, compact = false): SampleQuery | undefined {
   if (input === undefined) return undefined;
   const query = record(input);
-  if (Object.keys(query).some((key) => key !== 'limit' && key !== 'since'))
+  if (Object.keys(query).some(key => key !== 'limit' && key !== 'epoch' && key !== 'cursor' && (compact || key !== 'since')))
     throw new Error('已拒绝包含非预期字段的 IPC 采样查询。');
-  if (query.limit !== undefined && (typeof query.limit !== 'number' || !Number.isInteger(query.limit) || query.limit < 1 || query.limit > 2000))
+  if (query.limit !== undefined && (typeof query.limit !== 'number' || !Number.isInteger(query.limit) || query.limit < 1 || query.limit > (compact ? 8192 : 2000)))
     throw new Error('已拒绝无效的 IPC 采样数量限制。');
   if (query.since !== undefined && (typeof query.since !== 'number' || !Number.isFinite(query.since)))
     throw new Error('已拒绝无效的 IPC 采样游标。');
+  if ('cursor' in query || 'epoch' in query) {
+    if (!validCursor(query.cursor) || query.epoch === undefined || (query.epoch === null && query.cursor !== 0) || 'since' in query)
+      throw new Error('请提供一致的波形采集标识和游标。');
+    if (query.epoch !== null) checkCaptureId(query.epoch);
+  }
   return query as SampleQuery;
 }
 
@@ -1125,6 +1228,8 @@ function registerIpcHandlers(): void {
   on(IPC_CHANNELS.getState, () => hostController.getState());
   on(IPC_CHANNELS.getLatest, () => hostController.getLatest());
   on(IPC_CHANNELS.getSamples, (query: unknown) => hostController.getSamples(validateSampleQuery(query)));
+  on(IPC_CHANNELS.getWaveBlock, (query: unknown) => hostController.getWaveBlock(query));
+  on(IPC_CHANNELS.getCaptureBlock, (id: string, cursor: number, limit: number) => hostController.getCaptureBlock(id, cursor, limit));
   on(IPC_CHANNELS.getSettings, () => hostController.getSettings());
   on(IPC_CHANNELS.getAutomation, (statusOnly?: unknown) => hostController.getAutomation(statusOnly === true));
   on(IPC_CHANNELS.readManagedSequence, () => hostController.readManagedSequence());
@@ -1365,6 +1470,8 @@ app.on('will-quit', () => {
   ipcMain.removeHandler(IPC_CHANNELS.getState);
   ipcMain.removeHandler(IPC_CHANNELS.getLatest);
   ipcMain.removeHandler(IPC_CHANNELS.getSamples);
+  ipcMain.removeHandler(IPC_CHANNELS.getWaveBlock);
+  ipcMain.removeHandler(IPC_CHANNELS.getCaptureBlock);
   ipcMain.removeHandler(IPC_CHANNELS.getSettings);
   ipcMain.removeHandler(IPC_CHANNELS.readDp200Settings);
   ipcMain.removeHandler(IPC_CHANNELS.readDp200Presets);
