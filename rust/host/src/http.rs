@@ -14,6 +14,7 @@ const CONTRACT: &str = include_str!("../../../Api/openapi.json");
 const MAX_BODY: usize = 65536;
 const TOO_BIG: Error = Error(413, "body_too_large");
 pub struct Call {
+    pub expires: Instant,
     pub method: String,
     pub path: String,
     pub query: HashMap<String, String>,
@@ -134,65 +135,11 @@ impl Error {
             .into_response()
     }
 }
-// Preserve duplicate-key rejection at every depth, not just the top level of a command.
-struct Unique(Value);
-impl<'de> Deserialize<'de> for Unique {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        use serde::de::*;
-        struct Strict;
-        impl<'de> Visitor<'de> for Strict {
-            type Value = Unique;
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("unambiguous JSON")
-            }
-            fn visit_map<A: MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> std::result::Result<Unique, A::Error> {
-                let mut obj = serde_json::Map::new();
-                while let Some((key, v)) = map.next_entry::<String, Unique>()? {
-                    if obj.insert(key, v.0).is_some() {
-                        return Err(serde::de::Error::custom("duplicate key"));
-                    }
-                }
-                Ok(Unique(Value::Object(obj)))
-            }
-            fn visit_seq<A: SeqAccess<'de>>(
-                self,
-                mut a: A,
-            ) -> std::result::Result<Unique, A::Error> {
-                let mut items = vec![];
-                while let Some(item) = a.next_element::<Unique>()? {
-                    items.push(item.0)
-                }
-                Ok(Unique(Value::Array(items)))
-            }
-            fn visit_bool<E>(self, v: bool) -> std::result::Result<Unique, E> {
-                Ok(Unique(v.into()))
-            }
-            fn visit_str<E>(self, v: &str) -> std::result::Result<Unique, E> {
-                Ok(Unique(v.into()))
-            }
-            fn visit_u64<E>(self, v: u64) -> std::result::Result<Unique, E> {
-                Ok(Unique(v.into()))
-            }
-            fn visit_i64<E>(self, v: i64) -> std::result::Result<Unique, E> {
-                Ok(Unique(v.into()))
-            }
-            fn visit_f64<E>(self, v: f64) -> std::result::Result<Unique, E> {
-                Ok(Unique(v.into()))
-            }
-            fn visit_unit<E>(self) -> std::result::Result<Unique, E> {
-                Ok(Unique(Value::Null))
-            }
-        }
-        d.deserialize_any(Strict)
-    }
-}
+#[path = "../../common/strict_json.rs"]
+mod strict;
+
 pub(super) fn unique_json(bytes: &[u8]) -> Result<Value> {
-    serde_json::from_slice::<Unique>(bytes)
-        .map(|v| v.0)
-        .map_err(|_| INVALID)
+    strict::parse(bytes).map_err(|_| INVALID)
 }
 fn header<'a>(h: &'a HeaderMap, k: &str) -> Result<&'a str> {
     let mut vs = h.get_all(k).iter();
@@ -206,7 +153,8 @@ fn header<'a>(h: &'a HeaderMap, k: &str) -> Result<&'a str> {
 }
 async fn route(State(s): State<Arc<Server>>, r: Request) -> Response {
     let rid = id();
-    let mut response = match tokio::time::timeout(Duration::from_secs(18), handle(s, r))
+    let expires = Instant::now() + Duration::from_secs(18);
+    let mut response = match tokio::time::timeout_at(expires.into(), handle(s, r, expires))
         .await
         .unwrap_or(Err(UNKNOWN))
     {
@@ -246,7 +194,7 @@ async fn read_body(mut body: Body) -> Result<Bytes> {
         Err(_) => Err(INVALID),
     }
 }
-async fn handle(s: Arc<Server>, r: Request) -> Result<Response> {
+async fn handle(s: Arc<Server>, r: Request, expires: Instant) -> Result<Response> {
     use std::hash::BuildHasher;
     let (p, mut body) = r.into_parts();
     let h = &p.headers;
@@ -393,6 +341,7 @@ async fn handle(s: Arc<Server>, r: Request) -> Result<Response> {
         generation,
         urgent,
         call: Call {
+            expires,
             method,
             path,
             query,
@@ -407,6 +356,7 @@ async fn handle(s: Arc<Server>, r: Request) -> Result<Response> {
         engine::Reply::Json(v) => Json(v).into_response(),
         engine::Reply::Page(page) => Json(page).into_response(),
         engine::Reply::Block(_) => return Err(INVALID), // child-only transport
+        engine::Reply::Discovery(rx) => Json(rx.await.map_err(|_| UNKNOWN)??).into_response(),
         engine::Reply::Pending(v, completion) => {
             completion.await.map_err(|_| UNKNOWN)??;
             Json(v).into_response()
@@ -437,7 +387,7 @@ fn cached_read(call: &Call) -> bool {
         ),
         "DESKTOP" => matches!(
             call.path.as_str(),
-            "snapshot" | "log-page" | "wave-block" | "capture-block"
+            "snapshot" | "log-page" | "wave-block" | "capture-block" | "capture-plot"
         ),
         _ => false,
     }
@@ -498,7 +448,7 @@ impl Desktop {
         let Some(raw) = line.strip_prefix("PSS_ELECTRON_TOOL ") else {
             return Ok(());
         };
-        let Ok(Unique(request)) = serde_json::from_str(raw) else {
+        let Ok(request) = unique_json(raw.as_bytes()) else {
             return Ok(());
         };
         let Ok(id) = string(&request, "id") else {
@@ -543,6 +493,7 @@ impl Desktop {
                 | "simulation-load"
                 | "wave-block"
                 | "capture-block"
+                | "capture-plot"
                 | "log-page"
                 | "clear-host-logs"
         ))?;
@@ -553,6 +504,7 @@ impl Desktop {
                 generation: self.gate.generation(),
                 urgent: None,
                 call: Call {
+                    expires: Instant::now() + Duration::from_secs(18),
                     method: "DESKTOP".into(),
                     path,
                     body: request["body"].take(),
@@ -643,6 +595,7 @@ mod tests {
             query.insert("expectedSessionId".to_owned(), sid.to_owned());
         }
         let call = Call {
+            expires: Instant::now() + Duration::from_secs(18),
             method: method.into(),
             path: path.into(),
             query,
@@ -774,6 +727,7 @@ mod tests {
         let root = std::env::temp_dir().join(id());
         let mut e = engine::Engine::new(root, true);
         let call = |method: &str, path: &str, body: Value| Call {
+            expires: Instant::now() + Duration::from_secs(18),
             method: method.into(),
             path: path.into(),
             body,
@@ -852,9 +806,6 @@ mod tests {
     }
     #[test]
     fn reject_duplicates() {
-        assert!(
-            serde_json::from_str::<Unique>(r#"{"patch":{"enabled":true,"enabled":false}}"#)
-                .is_err()
-        );
+        assert!(unique_json(br#"{"patch":{"enabled":true,"enabled":false}}"#).is_err());
     }
 }

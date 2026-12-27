@@ -43,7 +43,9 @@ export function createApp(read = current, historyModule = history) {
     let index, id = 0, dirty = true, context;
     const window = { pss, matchMedia: () => ({ matches: true }), localStorage: { getItem: () => null },
       setInterval(fn, ms) { intervals.set(++id, { fn, ms }); return id; },
-      clearInterval: key => intervals.delete(key), setTimeout: () => ++id, clearTimeout() {} };
+      clearInterval: key => intervals.delete(key),
+      setTimeout(fn, ms) { intervals.set(++id, { fn, ms, once: true }); return id; },
+      clearTimeout: key => intervals.delete(key) };
     const document = { hidden: false,
       addEventListener(type, fn) { assert.equal(type, 'visibilitychange'); listeners.add(fn); },
       removeEventListener(type, fn) { assert.equal(type, 'visibilitychange'); listeners.delete(fn); } };
@@ -89,7 +91,7 @@ export function createApp(read = current, historyModule = history) {
     }
     await flush();
     return {
-      state, pss, flush, get snapshot() { return context.snapshot; },
+      state, pss, flush, get context() { return context; }, get snapshot() { return context.snapshot; },
       refresh() { context.refresh(); return flush(); },
       confirm(setpoint) {
         context.runAction('setpoint', async () => ({ ok: true,
@@ -99,7 +101,14 @@ export function createApp(read = current, historyModule = history) {
       page(name) { context.openPage(name); return flush(); },
       preview() { context.togglePreview(); return flush(); },
       hide(hidden) { document.hidden = hidden; for (const fn of listeners) fn(); return flush(); },
-      tick(ms) { for (const timer of intervals.values()) if (timer.ms === ms) timer.fn(); return flush(); },
+      tick(ms) {
+        for (const [key, timer] of [...intervals]) {
+          if (timer.ms !== ms || !intervals.has(key)) continue;
+          if (timer.once) intervals.delete(key);
+          timer.fn();
+        }
+        return flush();
+      },
       dispose() {
         for (const slot of slots) slot.cleanup?.();
         assert.equal(intervals.size, 0);

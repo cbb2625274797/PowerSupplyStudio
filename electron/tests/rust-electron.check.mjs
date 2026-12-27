@@ -13,7 +13,9 @@ assert.equal(process.platform, 'win32');
 assert.ok(process.argv[2], 'Pass win-unpacked directory');
 const source = resolve(process.argv[2]);
 const ble = process.argv[3] === '--fake-ble-test';
-const wave = process.argv[3] === '--wave-test';
+const wrap = process.argv[3] === '--scope-wrap-test';
+const scope = process.argv[3] === '--scope-test' || wrap;
+const wave = process.argv[3] === '--wave-test' || scope;
 const compatibility = process.argv[3] === '--compat-test';
 assert.ok(!process.argv[3] || ble || wave || compatibility);
 const home = mkdtempSync(join(tmpdir(), 'pss-electron-smoke-'));
@@ -22,7 +24,7 @@ const resources = join(copy, 'resources');
 const entry = join(resources, 'app');
 const profile = join(home, 'profile');
 const env = { ...process.env, TEMP: home, TMP: home, LOCALAPPDATA: home, APPDATA: profile,
-  USERPROFILE: home, HOME: home, PSS_COMPAT_TEST: '', PSS_OFFLINE_RUNTIME_DIR: join(home, 'runtime') };
+  USERPROFILE: home, HOME: home, PSS_COMPAT_TEST: '', PSS_SCOPE_ONLY: '', PSS_OFFLINE_RUNTIME_DIR: join(home, 'runtime') };
 for (const k of ['ELECTRON_RUN_AS_NODE', 'ELECTRON_RENDERER_URL', 'PSS_BACKEND_EXE', 'DP200_API_TOKEN', 'NODE_OPTIONS']) delete env[k];
 const exe = 'Power Supply Studio.exe';
 console.log('Disposable hidden Electron smoke:', home);
@@ -42,7 +44,7 @@ if (compatibility && existsSync(join(backend, 'PowerSupplyStudio.runtimeconfig.j
       cpSync(join(backend, file), join(resources, 'backend', file), { recursive: true, force: false });
   }
 } else {
-  if (compatibility) env.PSS_COMPAT_TEST = 'legacy-rust';
+  if (compatibility) env.PSS_COMPAT_TEST = process.argv[5] === '--m4' ? 'compact-rust' : 'legacy-rust';
   copyFileSync(join(backend, 'PowerSupplyStudio.exe'), join(resources, 'backend/PowerSupplyStudio.exe'));
 }
 assert.ok(!existsSync(join(resources, 'backend/AtkDpNative.dll')));
@@ -53,7 +55,9 @@ if (ble) {
 writeFileSync(join(entry, 'package.json'), JSON.stringify({ name: 'offline-pss-smoke', version: '1.0.5', type: 'module', main: 'entry.mjs' }));
 writeFileSync(join(entry, 'entry.mjs'), "import './harness.mjs';\nimport '../studio.asar/out/main/index.js';\n");
 const harness = ble ? './rust-ble-ui.harness.mjs' : wave ? './rust-wave.harness.mjs' : './rust-electron.harness.mjs';
-if (wave) {
+if (scope) {
+  env.PSS_SCOPE_ONLY = wrap ? 'wrap' : '1';
+} else if (wave) {
   const rounds = Number(process.argv[4] ?? 5);
   assert.ok(Number.isInteger(rounds) && rounds > 0 && rounds <= 11 && rounds % 2);
   env.PSS_WAVE_ROUNDS = String(rounds);
@@ -64,7 +68,8 @@ if (wave) {
     outfile: join(entry, 'wave-bench.js'), format: 'iife', globalName: 'waveBench', platform: 'browser' });
 }
 copyFileSync(fileURLToPath(new URL(harness, import.meta.url)), join(entry, 'harness.mjs'));
-const result = spawnSync(join(copy, exe), [ble ? '--fake-ble-test' : '--no-hardware', '--user-data-dir=' + profile, '--disable-gpu'], {
+const result = spawnSync(join(copy, exe), [ble ? '--fake-ble-test' : '--no-hardware', '--user-data-dir=' + profile,
+  ...(scope && process.argv[4] === '--allow-gpu' ? [] : ['--disable-gpu'])], {
   cwd: ble ? join(resources, 'backend') : copy, windowsHide: true, encoding: 'utf8', timeout: wave ? 200000 : 75000, env,
 });
 const report = join(home, 'result.json');
@@ -82,6 +87,16 @@ if (ble) {
 } else if (compatibility) {
   assert.equal(summary.compatibility, env.PSS_COMPAT_TEST);
   assert.equal(summary.navigation.length, 7);
+} else if (scope) {
+  assert.equal(summary.points, 400000);
+  assert.equal(summary.channels, 6);
+  assert.ok(summary.paused && summary.cursors && summary.resumed);
+  if (wrap) {
+    assert.equal(summary.lost, 599999);
+    assert.equal(summary.compared, 400000);
+    assert.equal(summary.pages, 200);
+    assert.ok(summary.pausedChecks > summary.pages);
+  }
 } else if (wave) {
   assert.equal(summary.count, 400000);
   assert.equal(summary.groups, 3125);

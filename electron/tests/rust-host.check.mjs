@@ -33,13 +33,14 @@ try {
   const first = await Promise.race([once(lines, 'line', { signal: AbortSignal.timeout(8000) }), exit.then(() => { throw Error('Host exited before bootstrap'); })]);
   const prefix = 'PSS_ELECTRON_BOOTSTRAP ';
   assert.ok(first[0].startsWith(prefix));
-  const { endpoint, token, instanceId, rustTools, logHistory, managedSequence, compactWave } = JSON.parse(first[0].slice(prefix.length));
+  const { endpoint, token, instanceId, rustTools, logHistory, managedSequence, compactWave, capturePlot } = JSON.parse(first[0].slice(prefix.length));
   assert.match(endpoint, /^http:\/\/127\.0\.0\.1:\d+\/?$/);
   assert.ok(/^[0-9a-f]{64}$/i.test(token));
   assert.match(instanceId, /^[0-9a-f]{32}$/);
   assert.equal(rustTools, true);
   assert.equal(logHistory, true);
   assert.equal(compactWave, 1);
+  assert.equal(capturePlot, 1);
   assert.equal(managedSequence, false);
   async function desktop(command, body = {}, ok = true) {
     const id = randomUUID().replaceAll('-', '');
@@ -53,6 +54,11 @@ try {
     assert.equal(reply.id, id);
     assert.equal(reply.ok, ok, command + ': ' + reply.code);
     return reply.result ?? reply.code;
+  }
+  for (const command of ['capture-plot', 'capture-block']) {
+    for (const body of [{}, { captureId: randomUUID(), cursor: 0, limit: 16385 },
+      { captureId: randomUUID(), cursor: 0, limit: 1, path: 'unused' }])
+      assert.equal(await desktop(command, body, false), 'invalid_request');
   }
   const regPath = join(home, 'runtime', instanceId + '.json');
   const reg = JSON.parse(readFileSync(regPath, 'utf8'));

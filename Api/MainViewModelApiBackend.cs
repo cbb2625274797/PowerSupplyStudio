@@ -880,11 +880,17 @@ public sealed class MainViewModelApiBackend(MainViewModel viewModel, bool hardwa
         var dedicated = session is IDp200Session { IsConnected: true, IsMeasuring: true };
         var masked = MaskSerial(session?.Info.Serial);
         var live = session is IDp200Session { HasTelemetry: true } ble ? ble.LiveReading : null;
+        // The 50 ms display tick may still replay a pre-command simulation sample.
+        // Read the simulator's synchronized switch just like its setpoints. Keep
+        // measurement/replay and hardware confirmation semantics unchanged.
+        bool? output = null;
+        if (session?.IsConnected == true && _vm.HasTelemetry)
+            output = session is SimulatedSession && !_vm.IsReplaying ? session.OutputEnabled : _vm.OutputOn;
         return new ApiStateResponse(sessionId, sourceKind, _vm.IsReplaying ? "none" : dedicated ? "dp200-dedicated-edit" : _vm.CanControl ? "simulation-generic" : "none",
             _vm.IsConnected, _vm.IsSimulated, _vm.IsReplaying, _vm.CanControl && !_vm.IsReplaying, _vm.HasTelemetry,
             _vm.IsScanning, _vm.IsBusy, _vm.IsRecording, _vm.Automation.IsRunning,
             session?.IsConnected == true ? session.Info.Model : null, session?.IsConnected == true ? session.Info.Transport : null,
-            masked, _vm.FaultText, session?.IsConnected == true && _vm.HasTelemetry ? _vm.OutputOn : null,
+            masked, _vm.FaultText, output,
             session is SimulatedSession ? session.VoltageSetpoint : live?.SetMillivolts / 1000d,
             session is SimulatedSession ? session.CurrentSetpoint : live?.SetMilliamps / 1000d,
             !_vm.IsReplaying && session is SimulatedSession { IsConnected: true }

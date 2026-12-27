@@ -89,6 +89,22 @@ function buildScopeLimits(context: PageContext): ScopeLimitLine[] {
   return lines;
 }
 
+// Only a confirmed list may clear a missing file. Keep '' distinct from first discovery.
+export function useReplaySelection(context: PageContext) {
+  const { state, replayFiles } = context.snapshot;
+  const [fileName, setReplayFile] = useState<string | null>(null);
+  const filesReady = context.pageReady?.replayFiles;
+  const replayFile = fileName ?? replayFiles[0]?.fileName ?? '';
+  const listed = !!replayFile && replayFiles.some(file => file.fileName === replayFile);
+  useEffect(() => {
+    if (filesReady && replayFile) setReplayFile(listed ? replayFile : '');
+  }, [filesReady, replayFile, listed]);
+  const canReplay = !!state && filesReady && listed && context.hostAvailable && !context.isPreview
+    && !context.loading && context.busyAction === null && !state.isBusy && !state.isScanning
+    && state.connection.mode !== 'connecting' && !state.recording && !state.isAutomationRunning && !state.isReplaying;
+  return { replayFile, setReplayFile, filesReady, canReplay };
+}
+
 export function ScopeWorkbench({ context }: ScopeWorkbenchProps) {
   const chartRef = useRef<ScopeChartHandle>(null);
   const [visibleChannels, setVisibleChannels] = useState<ScopeChannelKey[]>(DEFAULT_VISIBLE_CHANNELS);
@@ -104,7 +120,7 @@ export function ScopeWorkbench({ context }: ScopeWorkbenchProps) {
   const [stats, setStats] = useState<ScopeStatsMap>(createEmptyStatsMap);
   const [viewInfo, setViewInfo] = useState(`${formatDuration(30)} / 屏`);
   const [manualYChannels, setManualYChannels] = useState<ScopeChannelKey[]>([]);
-  const [replayFile, setReplayFile] = useState('');
+  const { replayFile, setReplayFile, filesReady, canReplay } = useReplaySelection(context);
 
   const state = context.snapshot.state;
   const busy = context.busyAction !== null;
@@ -136,12 +152,6 @@ export function ScopeWorkbench({ context }: ScopeWorkbenchProps) {
     });
     return bestIndex;
   }, [windowSeconds]);
-
-  useEffect(() => {
-    if (!replayFiles.some((file) => file.fileName === replayFile)) {
-      setReplayFile(replayFiles[0]?.fileName ?? '');
-    }
-  }, [replayFiles, replayFile]);
 
   useEffect(() => {
     if (visibleDefs.length > 0 && !visibleDefs.some((channel) => channel.key === cursorChannel)) {
@@ -556,7 +566,7 @@ export function ScopeWorkbench({ context }: ScopeWorkbenchProps) {
                 detail: `${(file.sizeBytes / 1024).toFixed(1)} KB`,
               }))}
               onChange={setReplayFile}
-              disabled={context.isPreview || replayFiles.length === 0 || busy}
+              disabled={!filesReady || context.isPreview || replayFiles.length === 0 || busy}
               placeholder={replayFiles.length ? '选择录制文件' : '暂无录制文件'}
             />
             {isReplaying ? (
@@ -570,8 +580,8 @@ export function ScopeWorkbench({ context }: ScopeWorkbenchProps) {
             ) : (
               <button
                 className="button button-small button-secondary"
-                disabled={context.isPreview || !context.hostAvailable || !replayFile || busy}
-                onClick={() => context.runAction('开始回放', () => window.pss.startReplay(replayFile))}
+                disabled={!canReplay}
+                onClick={() => canReplay && context.runAction('开始回放', () => window.pss.startReplay(replayFile))}
               >
                 <CirclePlay size={13} />回放
               </button>

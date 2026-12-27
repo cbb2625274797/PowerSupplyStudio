@@ -34,9 +34,34 @@ const navigation: { id: PageId; label: string; icon: typeof LayoutDashboard; num
   { id: 'system', label: '系统', icon: Settings2, number: '06' },
 ];
 
-type LiveSnapshot = HostSnapshot & { samples: TelemetryHistory };
+type LiveSnapshot = HostSnapshot & {
+  samples: TelemetryHistory;
+  readyKey: number;
+  // State and waveform travel on different IPC calls. Whichever observes
+  // a transition first must wait for its counterpart before showing history.
+  waitingFor: 'state' | 'wave' | null;
+};
+
+function sameSource(a: AppState | null, b: AppState) {
+  return a?.sessionId === b.sessionId && a?.sourceKind === b.sourceKind && a?.connection.mode === b.connection.mode
+    && a?.isReplaying === b.isReplaying && a?.replayFileName === b.replayFileName;
+}
+
+function observeSource(current: LiveSnapshot, state: AppState): LiveSnapshot {
+  if (!current.state || sameSource(current.state, state)) return current;
+  // Keep the accepted epoch/cursor pair: both hosts restart at their oldest
+  // point on a different epoch. Never show a previous session's points while
+  // waiting, including when the new page fails or a refresh replaces the poll.
+  const waveFirst = current.waitingFor === 'state';
+  const discard = !waveFirst && (state.isReplaying || current.state.isReplaying
+    || (state.sourceKind !== 'none' && current.state.sessionId !== state.sessionId));
+  return { ...current, state, latest: null, readyKey: -1, waitingFor: waveFirst ? 'state' : 'wave',
+    ...(discard && { samples: TelemetryHistory.empty, sampleEpoch: null }) };
+}
 
 const initialSnapshot: LiveSnapshot = {
+  waitingFor: null,
+  readyKey: -1,
   state: null,
   latest: null,
   samples: TelemetryHistory.empty,
@@ -359,11 +384,17 @@ export function App() {
     };
 
     const refreshOfflineState = async () => {
+      // Invalidate ordinary controls before awaiting a second read. A repair
+      // can update session identity, but only state + meter can grant access.
+      setSnapshot(current => ({ ...current, readyKey: -1 }));
       try {
         const state = await window.pss.getState();
-        if (currentCycle()) applyBridgeState(state);
+        if (!currentCycle() || !applyBridgeState(state)) return;
+        if (!sameSource(lastState, state)) retryWave = true;
+        lastState = state;
+        setSnapshot(current => ({ ...observeSource(current, state), state, readyKey: -1 }));
       } catch {
-        // Keep the current snapshot when the host is still starting or unavailable.
+        // Retain the previous display and known emergency session, not permission.
       }
     };
 
@@ -382,16 +413,10 @@ export function App() {
         if (!applyBridgeState(state)) return;
         bridgeReady = true;
         lastState = state;
-        const [latest, wave, settings, automation, devices, replayFiles, triggerConfig, triggerStatus, captures] = await pollGroup([
+        setSnapshot(current => observeSource(current, state));
+        const [latest, wave] = await pollGroup([
           window.pss.getLatest(),
           readTelemetryHistory(accepted.current, !!state.compactWave, () => currentCycle() && !statePollPending),
-          window.pss.getSettings(),
-          window.pss.getAutomation(),
-          window.pss.getDevices(),
-          window.pss.getReplayFiles(),
-          window.pss.getTriggerConfig(),
-          window.pss.getTriggerStatus(),
-          window.pss.getTriggerCaptures(),
         ]);
         if (!currentCycle()) return;
         const { pages, position, more } = wave;
@@ -402,8 +427,8 @@ export function App() {
         retryWave = wave.failed;
         accepted.current = position;
         if (statePollPending && more) samplePollPending = true;
-        setSnapshot(current => ({ ...current, state, latest, ...mergeHistory(current, pages),
-          settings, automation, devices, replayFiles, triggerConfig, triggerStatus, captures }));
+        setSnapshot(current => ({ ...current, state, latest: epochChanged ? null : latest, ...mergeHistory(current, pages),
+          waitingFor: epochChanged ? 'state' : null, readyKey: epochChanged ? -1 : refreshKey }));
         setError(null);
       } catch (loadError) {
         if (currentCycle()) {
@@ -441,21 +466,27 @@ export function App() {
         }
         lastBridge = 'ready';
         bridgeReady = true;
-        const [latest, triggerStatus, captures] = await pollGroup([
-          window.pss.getLatest(),
-          window.pss.getTriggerStatus(),
-          window.pss.getTriggerCaptures(),
-        ]);
+        // Retire permissions as soon as the state read reports a different
+        // source, even if its independent meter read is slow or fails.
+        const switched = !sameSource(lastState, state);
+        const restricted = lastState && ((lastState.hasTelemetry && !state.hasTelemetry)
+          || (lastState.canControl && !state.canControl)
+          || (lastState.controlSurface === 'dp200-dedicated-edit' && lastState.controlSurface !== state.controlSurface)
+          || (!lastState.fault?.active && state.fault?.active) || (!lastState.isBusy && state.isBusy)
+          || (!lastState.isAutomationRunning && state.isAutomationRunning));
+        if (switched || restricted) setSnapshot(current => ({ ...observeSource(current, state), state,
+          readyKey: -1, latest: switched || !state.hasTelemetry ? null : current.latest }));
+        const latest = await window.pss.getLatest();
         if (!currentCycle()) return;
         // Keep the cursor warm at the state cadence off-screen, including one
         // final read on disconnect. A session change always warrants a read.
-        const sourceChanged = state.sessionId !== lastState?.sessionId || state.sourceKind !== lastState?.sourceKind
-          || state.hasTelemetry !== lastState?.hasTelemetry || state.isReplaying !== lastState?.isReplaying;
+        const sourceChanged = switched || state.hasTelemetry !== lastState?.hasTelemetry;
         if (!justReadSamples && (sourceChanged || retryWave || (!fastActive.current && (state.hasTelemetry || state.isReplaying)))) {
           samplePollPending = true;
         }
         lastState = state;
-        setSnapshot((current) => ({ ...current, state, latest, triggerStatus, captures }));
+        setSnapshot(current => ({ ...current, state, latest, readyKey: refreshKey,
+          waitingFor: current.waitingFor === 'state' ? null : current.waitingFor }));
         setError(null);
       } catch (pollError) {
         if (currentCycle()) {
@@ -490,9 +521,13 @@ export function App() {
         if (statePollPending && more) samplePollPending = true;
         setSnapshot(current => {
           const merged = mergeHistory(current, pages);
-          if (merged.samples === current.samples && merged.sampleEpoch === current.sampleEpoch) return current;
-          const latest = latestFromWave(current, merged.samples.at(-1), last.epoch);
-          return { ...current, ...merged, latest };
+          const unchanged = merged.samples === current.samples && merged.sampleEpoch === current.sampleEpoch;
+          if (unchanged && current.waitingFor !== 'wave') return current;
+          if (current.waitingFor === 'state' || (epochChanged && current.waitingFor !== 'wave')) {
+            return { ...current, ...merged, waitingFor: 'state', latest: null, readyKey: -1 };
+          }
+          const latest = unchanged ? current.latest : latestFromWave(current, merged.samples.at(-1), last.epoch);
+          return { ...current, ...merged, waitingFor: null, latest };
         });
       } catch {
         retryWave = true;
@@ -502,7 +537,8 @@ export function App() {
     };
 
     requestSamples.current = pollSamples;
-    void loadInitial();
+    // Let StrictMode discard its first setup before dispatching IPC.
+    void Promise.resolve().then(loadInitial);
     slowTimer = window.setInterval(() => void pollLive(), 1000);
     return () => {
       active = false;
@@ -551,41 +587,125 @@ export function App() {
   const simulatedTelemetry = useMemo(() => previewTelemetry(previewClock, previewState), [previewClock, previewState]);
   const simulatedSamples = useMemo(() => previewSamples(previewClock, previewState), [previewClock, previewState]);
   const telemetry = isPreview ? simulatedTelemetry : snapshot.latest;
-  const samples = isPreview ? simulatedSamples : snapshot.samples;
-  const pageSnapshot = useMemo(() => ({ ...snapshot, latest: telemetry, samples }), [snapshot, telemetry, samples]);
+  const samples = isPreview ? simulatedSamples : snapshot.waitingFor ? TelemetryHistory.empty : snapshot.samples;
   const connected = snapshot.state?.connection.mode === 'connected';
   const hostAvailable = snapshot.state?.connection.hostBridge === 'ready';
-  const canControl = isPreview || snapshot.state?.canControl === true || snapshot.state?.controlSurface === 'dp200-dedicated-edit';
-  const canManualControl = canControl && snapshot.state?.isAutomationRunning !== true && snapshot.state?.isReplaying !== true;
+  const stateReady = hostAvailable && snapshot.readyKey === refreshKey;
+  const canControl = isPreview || (stateReady && (snapshot.state?.canControl === true
+    || snapshot.state?.controlSurface === 'dp200-dedicated-edit'));
+  const canManualControl = isPreview || (canControl && !snapshot.state?.isAutomationRunning && !snapshot.state?.isReplaying
+    && !snapshot.state?.fault?.active && !snapshot.state?.isBusy && snapshot.state?.hasTelemetry === true);
 
-  // Keep slow page updates independent of the live waveform's request queue.
-  const programsLoaded = !!snapshot.automation?.programs;
+  // A visit is an identity, not just a page name: A -> B -> A and reconnects
+  // must not render the previous visit's controls even before effect cleanup.
+  const visitKey = JSON.stringify([activePage, hostAvailable, isPreview, snapshot.state?.sessionId,
+    snapshot.state?.sourceKind, snapshot.state?.connection.mode, snapshot.state?.isReplaying, snapshot.state?.replayFileName]);
+  const visit = useMemo(() => ({ page: activePage }), [activePage, visitKey]);
+  const subscribed = stateReady && !isPreview && !loading && busyAction === null && !emergencyPending;
+  const subscription = useMemo(() => ({ visit, subscribed, refreshKey }), [visit, subscribed, refreshKey]);
+  type PageFields = Pick<HostSnapshot, 'settings' | 'automation' | 'devices' | 'replayFiles'
+    | 'triggerConfig' | 'triggerStatus' | 'captures'>;
+  type PageReads = {
+    subscription: typeof subscription;
+    fields: Partial<PageFields>;
+    fresh: Partial<Record<keyof PageFields, boolean>>;
+    errors: Partial<Record<keyof PageFields, string>>;
+  };
+  const [reads, setReads] = useState<PageReads | null>(null);
   useEffect(() => {
-    if (!hostAvailable || isPreview || loading || busyAction !== null
-      || !['automation', 'device'].includes(activePage)) return;
+    if (!subscription.subscribed) return;
     let active = true;
-    let timer: number | undefined;
-    const pollPage = async () => {
-      try {
-        if (activePage === 'automation') {
-          // Don't clone and transfer the complete sequence on every countdown tick.
-          const automation = await window.pss.getAutomation(programsLoaded);
-          if (active) setSnapshot(current => ({ ...current, automation: {
-            ...automation, programs: current.automation?.programs ?? automation.programs,
-          } })); // Status polling must not replace the editor's draft.
-        } else if (activePage === 'device') {
-          const devices = await window.pss.getDevices();
-          if (active) setSnapshot(current => ({ ...current, devices }));
+    const timers = new Set<number>();
+    const valid = () => active && revision.current === subscription.refreshKey;
+    // One in-flight request per stream. Slow archives must not delay status,
+    // discovery, the state heartbeat, or acquisition. Retry failed static reads.
+    function subscribe<K extends keyof PageFields>(key: K, read: () => Promise<PageFields[K]>, repeat = false) {
+      const poll = async () => {
+        if (!valid()) return;
+        let value: PageFields[K] = initialSnapshot[key];
+        let failure: string | undefined;
+        try {
+          value = await read();
+        } catch (reason) {
+          failure = errorMessage(reason);
         }
-      } catch {
-        // Keep the last snapshot. The session poll reports host outages.
-      } finally {
-        if (active) timer = window.setTimeout(pollPage, 1000);
+        if (!valid()) return;
+        setReads(previous => {
+          const current = previous?.subscription === subscription ? previous : null;
+          const retained = previous?.subscription.visit === subscription.visit ? previous.fields : null;
+          // Keep the last good display values, but never inherit readiness.
+          const fields = { ...retained };
+          if (!failure) fields[key] = value;
+          return {
+            subscription,
+            fields,
+            fresh: { ...current?.fresh, [key]: !failure },
+            errors: { ...current?.errors, [key]: failure },
+          };
+        });
+        if (repeat || failure) {
+          const timer = window.setTimeout(() => { timers.delete(timer); void poll(); }, 1000);
+          timers.add(timer);
+        }
+      };
+      void poll();
+    }
+    switch (subscription.visit.page) {
+      case 'dashboard':
+        subscribe('settings', async () => {
+          const settings = await window.pss.getSettings();
+          if (!settings || !Array.isArray(settings.presets)) throw new Error('尚未读取本地预设。');
+          return settings;
+        });
+        break;
+      case 'system':
+        subscribe('settings', async () => {
+          const settings = await window.pss.getSettings();
+          if (!settings || ![settings.meterIndex, settings.waveIndex].every(index => [0, 1, 2].includes(index))) {
+            throw new Error('尚未读取有效采集档位。');
+          }
+          return settings;
+        });
+        break;
+      case 'device':
+        subscribe('devices', () => window.pss.getDevices(), true);
+        subscribe('replayFiles', () => window.pss.getReplayFiles());
+        break;
+      case 'scope':
+        subscribe('replayFiles', () => window.pss.getReplayFiles());
+        break;
+      case 'trigger':
+        subscribe('triggerConfig', () => window.pss.getTriggerConfig());
+        subscribe('triggerStatus', () => window.pss.getTriggerStatus(), true);
+        subscribe('captures', () => window.pss.getTriggerCaptures(), true);
+        break;
+      case 'automation': {
+        let programs: NonNullable<HostSnapshot['automation']>['programs'] = null;
+        subscribe('automation', async () => {
+          const automation = await window.pss.getAutomation(!!programs);
+          programs ??= automation.programs;
+          if (!programs) throw new Error('尚未读取自动化程序。');
+          return { ...automation, programs };
+        }, true);
+        break;
       }
+    }
+    return () => {
+      active = false;
+      for (const timer of timers) window.clearTimeout(timer);
     };
-    void pollPage();
-    return () => { active = false; window.clearTimeout(timer); };
-  }, [activePage, hostAvailable, isPreview, loading, busyAction, refreshKey, snapshot.state?.sessionId, programsLoaded]);
+  }, [subscription]);
+
+  const currentReads = reads?.subscription === subscription ? reads : null;
+  const retained = reads?.subscription.visit === visit ? reads.fields : null;
+  const fresh = currentReads?.fresh;
+  const pageSnapshot = useMemo(() => ({ ...snapshot, ...retained,
+    automation: fresh?.automation ? retained?.automation ?? null : null,
+    triggerConfig: fresh?.triggerConfig ? retained?.triggerConfig ?? null : null,
+    triggerStatus: fresh?.triggerStatus ? retained?.triggerStatus ?? null : null,
+    latest: telemetry, samples, sampleEpoch: snapshot.waitingFor ? null : snapshot.sampleEpoch }),
+    [snapshot, fresh, retained, telemetry, samples]);
+  const pageError = currentReads && Object.values(currentReads.errors).find(Boolean);
 
   const setPreviewOutput = useCallback((enabled: boolean) => {
     setPreviewState((current) => ({ ...current, outputEnabled: enabled }));
@@ -603,15 +723,19 @@ export function App() {
       notify(`${label} · 仅本地仿真，未向设备发送命令。`);
       return;
     }
-    if (stopping.current) return;
+    if (stopping.current || !stateReady || revision.current !== refreshKey) return;
     setBusyAction(label);
     void action().then((result) => {
       setBusyAction(null);
       const preset = result.confirmedPreset;
       if (result.ok && preset) {
-        setSnapshot(current => !current.settings ? current : { ...current, settings: {
-          ...current.settings, presets: current.settings.presets.map(row => row.index === preset.index ? preset : row),
-        } });
+        setReads(current => {
+          if (current?.subscription.visit !== visit || !current.fields.settings) return current;
+          const settings = current.fields.settings;
+          return { ...current, fields: { ...current.fields, settings: {
+            ...settings, presets: settings.presets.map(row => row.index === preset.index ? preset : row),
+          } } };
+        });
       }
       const readback = result.confirmedSetpoint;
       if (result.ok && readback) {
@@ -628,7 +752,7 @@ export function App() {
       notify(message);
       reload();
     });
-  }, [isPreview, notify, reload]);
+  }, [isPreview, notify, reload, visit, stateReady, refreshKey]);
 
   const togglePreview = useCallback(() => {
     if (!isPreview) {
@@ -663,18 +787,23 @@ export function App() {
       reload();
     }
   };
-  const dp200 = useDp200Config(snapshot.state, isPreview, busyAction !== null || emergencyPending);
+  const waitingForState = !isPreview && hostAvailable && !stateReady;
+  const dp200 = useDp200Config(snapshot.state, isPreview, busyAction !== null || emergencyPending || waitingForState);
   const context: PageContext = {
     dp200,
     snapshot: pageSnapshot,
-    loading,
-    error,
+    visit,
+    pageReady: { settings: !!fresh?.settings, devices: !!fresh?.devices,
+      replayFiles: !!fresh?.replayFiles, captures: !!fresh?.captures },
+    cachedPrograms: retained?.automation?.programs ?? null,
+    loading: loading || (activePage === 'trigger' && hostAvailable && !isPreview && !pageSnapshot.triggerStatus),
+    error: error ?? pageError ?? null,
     isPreview,
     previewState,
     canControl,
     canManualControl,
     hostAvailable,
-    busyAction: emergencyPending ? '紧急关断' : busyAction,
+    busyAction: emergencyPending ? '紧急关断' : busyAction ?? (waitingForState ? '等待宿主状态' : null),
     canEmergencyStop,
     emergencyStop,
     runAction,

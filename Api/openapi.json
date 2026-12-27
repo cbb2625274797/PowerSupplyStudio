@@ -1451,8 +1451,10 @@
             "type": "string",
             "enum": [
               "hardware",
-              "simulation"
-            ]
+              "simulation",
+              "replay"
+            ],
+            "description": "Restored archives may be marked replay. Arming still requires a live hardware or simulation session."
           },
           "reason": {
             "type": "string"
@@ -1571,6 +1573,12 @@
                 },
                 "outputOn": {
                   "type": "boolean"
+                },
+                "workSeconds": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 4294967295,
+                  "description": "Device work time in seconds, when present. Older telemetry may omit the counter."
                 },
                 "mode": {
                   "type": "integer",

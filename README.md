@@ -86,6 +86,7 @@ PowerSupplyStudio/
 ├─ ViewModels/             MainViewModel 及 API 专用方法
 ├─ backend-check/          离线验证项目（ApiCheck / PanelCheck / ProtocolCheck / ElectronHostCheck）
 ├─ rust/host/              独立 Rust 宿主（候选版）
+├─ rust/cli/               Rust 版随包 dp200.exe 本机客户端
 ├─ rust/replay/            .NET 版的可选 CSV 回放解析器
 ├─ electron/               Electron + React + TypeScript 客户端
 │  ├─ main.ts              主进程、窗口、协议、CSP、宿主桥接
@@ -174,13 +175,15 @@ Remove-Item Env:PssRustReplay
 
 ### 6. 构建独立 Rust 宿主候选版
 
-在 Windows x64 的 MSVC 开发终端中，准备 Rust、Windows SDK 以及上述 Electron 与 Python 打包环境，然后运行：
+在 Windows x64 的 MSVC 开发终端中，准备 Rust（MSVC x64）、Windows SDK、Node.js 与 Electron 依赖。迁移 5 同时构建 [原生 Rust 客户端](rust/cli/README.md)，此打包路径不运行 dotnet publish、Python 或 PyInstaller。默认 .NET 10 安装包的构建要求不变。
 
 ```powershell
 cd electron
 npm ci  # 首次构建
 npm run test:rust
-npm run test:rust:ble  # 隔离的假 SDK，不访问设备
+npm run test:rust:ble      # 隔离的假 SDK，不访问设备
+npm run test:rust:connect  # 连接、取消、过期、扫描收尾
+npm run test:rust:cli      # 原生命令行、离线仿真和假 USB SDK
 npm run package:win:rust
 ```
 
@@ -230,15 +233,17 @@ npm run package:win:rust
 - **捕获档案**：选择记录，查看触发原因、前后窗口是否完整及部分保全原因。以触发时刻为 0 秒，悬停检查电压、电流、功率波形上的样本。「保存 CSV」写入应用数据目录的 `captures` 子目录。
 - **波形与录制**：滚轮缩放时基，拖动平移并暂停，`R` 回到实时；按住 `Shift` 配合滚轮、拖动或双击调节或重置纵轴。连续录制写入 `recordings` 子目录。停止录制后可选择 CSV 回放，回放不控制设备输出。
 
-**Rust 候选版 · 迁移 4** 不需要切换设置。桌面版按已接收的位置续读波形，切换页面、刷新和确认设定值不会提前消费未显示的下一页。长窗口统计优先使用 Rust 对原始六通道样本的分块计算；仍保留最多 40 万点原始数据供暂停、缩放和游标检查。触发档案在后台校验，显示「正在恢复历史档案」时不要把暂时的空列表当作档案丢失。预览按批读取，切换记录后不再接收上一条的迟到结果。
+**Rust 候选版 · 迁移 5** 不需要切换设置。手动建链和等待扫描停止不再占住状态查询；连接中可以切页，不必重复点击连接。后台采集与页面订阅分离，只在相关页面读取自动化、设备列表或触发档案。短暂查询失败时可保留已显示的内容，但不会拿旧的选择或默认草稿直接执行操作。
 
-触发后的采样中断、采集暂停、连接结束或应用关闭可能留下部分档案，以实际完整性和保存结果为准。自动保存失败不循环重试，检查磁盘后可手动保存仍在保留区的记录。新传输仅用于配套 Electron 客户端；旧 Rust 和 .NET 宿主继续使用 JSON，公开 API 仍为 1.4.0，单次查询波形/触发样本上限都是 2000 点。
+桌面版按已接收的位置续读波形，切换页面、刷新和确认设定值不会提前消费未显示的下一页。长窗口统计优先使用 Rust 对原始六通道样本的分块计算；仍保留最多 40 万点原始数据供暂停、缩放和游标检查。触发档案在后台校验，显示「正在恢复历史档案」时不要把暂时的空列表当作档案丢失。预览按批读取，切换记录后不再接收上一条的迟到结果。
+
+触发后的采样中断、采集暂停、连接结束或应用关闭可能留下部分档案，以实际完整性和保存结果为准。自动保存失败不循环重试，检查磁盘后可手动保存仍在保留区的记录。新传输仅用于配套 Electron 客户端；迁移 4 的 Rust 宿主仍可使用八列触发块，迁移 5 只传预览需要的时间、电压、电流、功率四列；更旧的 Rust 和 .NET 宿主使用 JSON。公开 API 仍为 1.4.0，单次查询波形/触发样本上限都是 2000 点。
 
 正常运行时，应用数据目录为 `%LOCALAPPDATA%\PowerSupplyStudio`（.NET）或 `%LOCALAPPDATA%\PowerSupplyStudio-Rust`（Rust）。Rust 也可读取旧目录的兼容录制和触发档案，不回写旧文件。
 
 ### 设备诊断、仿真负载与日志
 
-| 入口 | Rust 候选版 · 迁移 4 | .NET 10 版 |
+| 入口 | Rust 候选版 · 迁移 5 | .NET 10 版 |
 | --- | --- | --- |
 | 设备 → 设备诊断 | Electron 窗口显示 SDK 状态、数据年龄和恢复计数，不提供原始帧 | Electron 窗口可查看 GATT 服务、特征值与最近收发帧 |
 | 设备 → 宿主仿真 | 在页内应用恒阻、脉冲或阶梯负载，或结束仿真 | 点「负载设置与结束仿真」打开 WPF 工具 |
@@ -256,7 +261,7 @@ npm run package:win:rust
 
 宿主就绪时向 `%LOCALAPPDATA%\PowerSupplyStudio\runtime\<实例ID>.json` 原子写入版本、实例 ID、PID、启动时间和端口，不存凭据或可执行路径。客户端核验启动时间、同一安装的宿主路径、回环监听及已建立连接的进程归属。正常退出删除本实例记录；失效记录不用于认证。只信任已核实来源的安装，登记文件不是签名或凭据。
 
-仓库以 [dp200-studio](.agents/skills/dp200-studio/SKILL.md) 为入口，[随包指南](.agents/skills/dp200-studio/references/guide.md) 列出 50 项操作。`dotnet publish` 本身不构建独立客户端，开发时请在 `electron/` 运行 `npm run publish:host`。完整安装包中的 `resources/backend/skills/dp200-studio/` 只含入口、指南和 `bin/dp200.exe`；宿主输出目录同时包含 `AtkDpNative.dll` 与 SDK 许可证。
+仓库以 [dp200-studio](.agents/skills/dp200-studio/SKILL.md) 为入口，[随包指南](.agents/skills/dp200-studio/references/guide.md) 列出 50 项操作。Rust 包用 `npm run package:win:rust` 同时构建宿主和客户端；.NET 的 `dotnet publish` 本身不构建独立客户端，开发时请在 `electron/` 运行 `npm run publish:host`。完整安装包中的 `resources/backend/skills/dp200-studio/` 只含入口、指南和 `bin/dp200.exe`；宿主输出目录同时包含 `AtkDpNative.dll` 与 SDK 许可证。
 
 ## 本地回环 API
 

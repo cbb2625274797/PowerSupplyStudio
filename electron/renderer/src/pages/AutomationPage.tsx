@@ -43,12 +43,17 @@ function inspect(kind: Kind, value: Drafts[Kind], host: AutomationPrograms | nul
 
 export function AutomationPage({ context }: { context: PageContext }) {
   const { state, latest, automation } = context.snapshot;
-  const host = automation?.programs;
+  const host = automation?.programs ?? context.cachedPrograms;
   const [initial] = useState(restore);
   const [library, setLibrary] = useState(initial.library);
   const [kind, setKind] = useState<Kind>(library.last ?? 'sequence');
   // 每种程序独立保存；轮询和其他程序的保存回读都不能冲掉未完成的输入。
-  const [edited, setEdited] = useState<Partial<Drafts>>({});
+  const { visit } = context;
+  type Edits = { [K in Kind]?: { visit: object; value: Drafts[K] } };
+  const [edited, setEdited] = useState<Edits>({});
+  const edit = useCallback(<K extends Kind,>(key: K, value: Drafts[K]) => {
+    setEdited(previous => ({ ...previous, [key]: { visit, value } }));
+  }, [visit]);
   const base = useMemo(() => {
     const source = { ...defaults, ...initial.library.saved };
     for (const k of Object.keys(labels) as Kind[]) {
@@ -58,8 +63,8 @@ export function AutomationPage({ context }: { context: PageContext }) {
     }
     return drafts(source);
   }, [host, initial]);
-  const form = { ...base, ...edited };
-  const value = form[kind];
+  const draft = edited[kind];
+  const value = draft?.value ?? base[kind];
   const { programs, synced, error, summary, tooLarge } = useMemo(() => inspect(kind, value, host), [kind, value, host]);
   const [name, setName] = useState('');
   const [selected, setSelected] = useState('');
@@ -69,22 +74,30 @@ export function AutomationPage({ context }: { context: PageContext }) {
   const [notice, setNotice] = useState('');
   const running = !!(state?.isAutomationRunning || automation?.isRunning);
   const busy = context.busyAction !== null || context.loading;
-  const online = !context.isPreview && context.hostAvailable && !!automation?.available;
-  const locked = running || busy || reading;
+  const liveHost = !context.isPreview && context.hostAvailable;
+  const online = liveHost && !!automation?.available && !!automation.programs;
+  // Don't turn placeholder values into a complete program on the first keystroke.
+  const waitingForPrograms = liveHost && !host;
+  const locked = running || busy || reading || waitingForPrograms;
   const sessionId = state?.sessionId;
   const activeSession = !!sessionId && sessionId !== 'none' && state?.connection.mode === 'connected' && !state.isReplaying;
   const live = context.isPreview || (activeSession && state?.hasTelemetry);
+  const carriedDraft = !!draft && draft.visit !== visit;
+  const targetName = state?.connection.deviceName || (state?.sourceKind === 'simulation' ? '仿真设备' : '当前设备');
   const progress = Math.round(Math.max(0, Math.min(1, automation?.progress ?? state?.automationProgress ?? 0)) * 100);
   const reason = running ? '运行中，编辑已锁定' : error || (tooLarge ? '程序超过宿主 64 KiB 上限，可保存到本地。'
-    : context.isPreview ? '本地预览不运行自动化' : !online ? '宿主不可用，仅可本地编辑'
+    : context.isPreview ? '本地预览不运行自动化' : waitingForPrograms ? '等待读取宿主程序' : !online ? '宿主不可用，仅可本地编辑'
     : kind === 'sequence' && programs && !expanded(programs.sequence) ? '请添加步骤。'
     : !activeSession || !state?.hasTelemetry || !context.canControl ? '需要可控的实时会话和有效遥测。'
     : state.fault?.active || latest?.mode === 'Fault' ? '设备故障，禁止启动。'
     : state.isBusy || busy || reading ? '操作进行中' : '');
-  const editSequence = useCallback((sequence: Drafts['sequence']) => setEdited(d => ({ ...d, sequence })), []);
-  const { sweep, timer } = form;
-  const changeSweep = (patch: Partial<Drafts['sweep']>) => setEdited({ ...edited, sweep: { ...sweep, ...patch } });
+  const editSequence = useCallback((sequence: Drafts['sequence']) => edit('sequence', sequence), [edit]);
+  const sweep = edited.sweep?.value ?? base.sweep;
+  const timer = edited.timer?.value ?? base.timer;
+  const changeSweep = (patch: Partial<Drafts['sweep']>) => edit('sweep', { ...sweep, ...patch });
   const replace = (s: SequenceProgram, title = '') => { editSequence(sequenceDraft(s)); setName(title); };
+  const currentVisit = useRef(visit);
+  currentVisit.current = visit;
   const blocked = useRef(false);
   blocked.current = running || busy;
   async function read(file?: File) {
@@ -92,6 +105,7 @@ export function AutomationPage({ context }: { context: PageContext }) {
     setReading(true);
     try {
       const next = file ? await readSequence(file) : program('sequence', await window.pss.readManagedSequence());
+      if (currentVisit.current !== visit) throw new Error('会话已变化，已取消导入。');
       if (blocked.current) throw new Error('运行或操作中，已取消导入。');
       replace(next, file ? file.name.replace(/\.json$/i, '').slice(0, 64) : '旧版序列');
       setNotice(file ? '已导入编辑器，点击运行后生效。' : '旧版 sequence.json 已读入草稿，未保存或运行。请核对步骤和输出。');
@@ -109,7 +123,7 @@ export function AutomationPage({ context }: { context: PageContext }) {
     catch (e) { setNotice(message(e)); }
   }
   function run() {
-    if (locked || reason || !programs || !sessionId) return;
+    if (currentVisit.current !== visit || locked || reason || !programs || !sessionId) return;
     const target = programs[kind];
     if (!initial.error) {
       // Keep a local recovery copy even if host confirmation or startup later fails.
@@ -131,6 +145,9 @@ export function AutomationPage({ context }: { context: PageContext }) {
           <div className="au-meter"><small>{context.isPreview ? '本地预览' : state?.sourceKind === 'simulation' ? '仿真读数' : '实时读数'}</small>
             <span>{live && latest?.mode ? modeLabels[latest.mode] ?? latest.mode : '—'}</span>
             <b>{format(live ? latest?.voltageV : null)} V</b><b>{format(live ? latest?.currentA : null)} A</b></div>
+          {carriedDraft && online && activeSession && !running && <small role="status" className="au-warn">
+            已沿用上一会话的草稿。点击运行将应用到{targetName}。
+          </small>}
           {running ? <button className="button button-secondary" disabled={!activeSession || !context.hostAvailable || context.isPreview || context.busyAction !== null}
             onClick={() => sessionId && context.runAction('停止自动化', () => window.pss.stopAutomation(sessionId))}><Square size={15} />停止并关输出</button>
             : <button className="button button-primary" disabled={!!reason} onClick={run}><Play size={15} />运行{labels[kind]}</button>}
@@ -150,7 +167,7 @@ export function AutomationPage({ context }: { context: PageContext }) {
               try {
                 if (!host) return;
                 const next = drafts({ ...defaults, [kind]: program(kind, host[kind]) });
-                setEdited({ ...edited, [kind]: next[kind] });
+                edit(kind, next[kind]);
                 if (kind === 'sequence') setName('');
                 setNotice('已载入宿主快照，未修改本地副本。');
               } catch (e) { setNotice(message(e)); }
@@ -181,7 +198,7 @@ export function AutomationPage({ context }: { context: PageContext }) {
                 <button onClick={() => replace(example)}>载入示例</button><button onClick={() => replace(defaults.sequence)}>新建序列</button>
               </div>
             </div>
-            <SequenceEditor value={form.sequence} change={editSequence} locked={locked} />
+            <SequenceEditor value={edited.sequence?.value ?? base.sequence} change={editSequence} locked={locked} />
           </>}
           {kind === 'sweep' && <><div className="au-fields">
             <label>扫描目标<select value={sweep.target} onChange={e => changeSweep({ target: e.target.value === 'Voltage' ? 'Voltage' : 'Current' })}>
@@ -191,7 +208,7 @@ export function AutomationPage({ context }: { context: PageContext }) {
             <Input label={`步长 ${unit}`} value={sweep.step} change={step => changeSweep({ step })} />
             <Input label="每点停留 s" value={sweep.dwellSeconds} change={dwellSeconds => changeSweep({ dwellSeconds })} />
           </div><small>降序请用负步长，最多 20000 点。扫描保持另一项设定与当前输出开关。</small></>}
-          {kind === 'timer' && <><div className="au-fields"><Input label="总时长 s" value={timer.totalSeconds} change={totalSeconds => setEdited({ ...edited, timer: { ...timer, totalSeconds } })} /></div>
+          {kind === 'timer' && <><div className="au-fields"><Input label="总时长 s" value={timer.totalSeconds} change={totalSeconds => edit('timer', { ...timer, totalSeconds })} /></div>
             <small>保持当前输出，不自动开启。时长须大于 0，最多 604800 秒（7 天）。</small></>}
         </fieldset>
       </article>

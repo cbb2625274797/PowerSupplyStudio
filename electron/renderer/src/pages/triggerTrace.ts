@@ -44,22 +44,25 @@ export async function readCaptureBlocks(id: string, count: number, read: ReadCap
   signal.throwIfAborted();
   const sampledAt = new Float64Array(count), voltageV = new Float64Array(count);
   const currentA = new Float64Array(count), powerW = new Float64Array(count);
-  let cursor = 0, previous = -Infinity;
+  let cursor = 0, previous = -Infinity, expectedStride: number | undefined;
   while (cursor < count) {
     const limit = Math.min(16384, count - cursor);
     const page = await read(id, cursor, limit);
     signal.throwIfAborted();
     const rows = page?.rows;
-    if (!(rows instanceof Float64Array) || !rows.length || rows.length % 8 || rows.length > limit * 8
-      || page.captureId !== id || page.total !== count || page.nextCursor !== cursor + rows.length / 8) {
+    const stride = page?.stride === undefined ? 8 : page.stride;
+    expectedStride ??= stride;
+    if ((stride !== 4 && stride !== 8) || expectedStride !== stride) throw new Error('捕获投影无效或已变化。');
+    if (!(rows instanceof Float64Array) || !rows.length || rows.length % stride || rows.length > limit * stride
+      || page.captureId !== id || page.total !== count || page.nextCursor !== cursor + rows.length / stride) {
       throw new Error('捕获编号、总数、数据块或分页游标不一致，请刷新档案。');
     }
-    for (let j = 0; j < rows.length; j += 8) {
+    for (let j = 0; j < rows.length; j += stride) {
       const time = rows[j];
       if (!Number.isFinite(time) || time < previous || Math.abs(time) > 8640000000000000
         || !Number.isFinite(rows[j + 1]) || !Number.isFinite(rows[j + 2]) || !Number.isFinite(rows[j + 3])
-        || !Number.isFinite(rows[j + 4]) || !Number.isFinite(rows[j + 5]) || !Number.isFinite(rows[j + 6])
-        || !Number.isFinite(rows[j + 7])) throw new Error('捕获时间倒退或样本数据无效，请刷新档案。');
+        || (stride === 8 && (!Number.isFinite(rows[j + 4]) || !Number.isFinite(rows[j + 5]) || !Number.isFinite(rows[j + 6])
+          || !Number.isFinite(rows[j + 7])))) throw new Error('捕获时间倒退或样本数据无效，请刷新档案。');
       sampledAt[cursor] = previous = time;
       voltageV[cursor] = rows[j + 1];
       currentA[cursor] = rows[j + 2];

@@ -43,6 +43,8 @@ export interface WaveBlock {
   rows: Float64Array;
 }
 export interface CaptureBlock {
+  /** Omitted by the original 8-column compact host. */
+  stride?: 4;
   captureId: string;
   nextCursor: number;
   total: number;
@@ -94,6 +96,8 @@ export interface AppState {
   sampleRateHz?: number | null;
   desktopTools?: boolean;
   rustTools?: boolean;
+  /** Display only: captured at bootstrap, not a runtime capability switch. */
+  rustMigration?: 2 | 3 | 4 | 5;
   logHistory?: boolean;
   compactWave?: boolean;
   managedSequence?: boolean;
@@ -332,7 +336,7 @@ export type HostAction =
   | { type: 'stop-automation'; expectedSessionId: string }
   | { type: 'save-trigger-config'; config: TriggerConfig }
   | { type: 'arm-trigger'; enabled: boolean }
-  | { type: 'scan-devices' }
+  | { type: 'scan-devices'; enabled: boolean }
   | { type: 'connect-device'; address: string }
   | { type: 'disconnect-device' }
   | { type: 'start-simulation' }
@@ -479,7 +483,7 @@ export interface PssApi extends Dp200Api {
   stopAutomation(expectedSessionId: string): Promise<ActionResult>;
   saveTriggerConfig(config: TriggerConfig): Promise<ActionResult>;
   armTrigger(enabled: boolean): Promise<ActionResult>;
-  scanDevices(): Promise<ActionResult>;
+  scanDevices(enabled: boolean): Promise<ActionResult>;
   connectDevice(address: string): Promise<ActionResult>;
   disconnectDevice(): Promise<ActionResult>;
   setSimulationLoad(expectedSessionId: string, profile: number, ohms: number): Promise<ActionResult>;

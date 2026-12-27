@@ -1,4 +1,5 @@
 // Windows x64 + MSVC: node electron/tests/rust-wave-ui.bench.mjs <M3 win-unpacked> <M4 win-unpacked|--m3-only> [rounds=3]
+// Add --m5 as the fourth argument for M4 (8 columns) vs M5 (4 columns).
 // Fresh processes and profiles, original ASARs. All isolated runs stay in TEMP.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -68,15 +69,18 @@ function median(values) {
   return Number(((values[values.length >> 1] + values[(values.length - 1) >> 1]) / 2).toFixed(2));
 }
 
-const [m3, m4, rounds = '3'] = process.argv.slice(2);
-const sources = m4 === '--m3-only' ? [m3] : [m3, m4];
-assert.ok(process.platform === 'win32' && process.arch === 'x64' && !process.env.NODE_DEBUG && process.argv.length <= 5 &&
+const [before, after, rounds = '3', option] = process.argv.slice(2);
+const migration5 = option === '--m5';
+const sources = after === '--m3-only' ? [before] : [before, after];
+assert.ok(process.platform === 'win32' && process.arch === 'x64' && !process.env.NODE_DEBUG && process.argv.length <= 6
+  && (!option || migration5 && sources.length === 2) &&
   /^(?:[1-9]|10)$/.test(rounds) && sources.every(p => /^[a-z]:[\\/]/i.test(p) && basename(p) === 'win-unpacked'),
-  'Expected Windows x64, absolute M3 and M4 win-unpacked directories (or --m3-only), 1-10 rounds');
+  'Expected Windows x64, absolute old/new win-unpacked directories (or --m3-only), 1-10 rounds, optional --m5');
 const root = mkdtempSync(join(tmpdir(), 'pss-wave-ui-'));
 console.log('Retained:', root);
 const dll = fakeSdk();
-const builds = sources.map((path, i) => prepare(root, path, i ? 'M4' : 'M3', dll));
+const labels = migration5 ? ['M4', 'M5'] : ['M3', 'M4'];
+const builds = sources.map((path, i) => prepare(root, path, labels[i], dll));
 generate(root);
 for (let round = 1; round <= Number(rounds); round++) {
   for (const build of round % 2 ? builds : [...builds].reverse()) {
@@ -87,7 +91,7 @@ for (let round = 1; round <= Number(rounds); round++) {
 }
 const summary = {};
 for (const { label, runs } of builds) {
-  summary[label] = Object.fromEntries(['clickToReadyMs', 'clickToSvgMs', 'frameWaitMs', 'ipcSpanMs', 'requests'].map(key => [key, median(runs.map(r => r[key]))]));
+  summary[label] = Object.fromEntries(['clickToReadyMs', 'clickToSvgMs', 'frameWaitMs', 'ipcSpanMs', 'requests', 'binaryBytes'].map(key => [key, median(runs.map(r => r[key]))]));
 }
 console.log('Medians:', JSON.stringify(summary));
 writeFileSync(join(root, 'medians.json'), JSON.stringify(summary, null, 2));

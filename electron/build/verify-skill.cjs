@@ -42,23 +42,30 @@ async function verify({ appOutDir }, rust) {
   const locales = readdirSync(join(appOutDir, 'locales')).filter(file => file.endsWith('.pak')).sort();
   if (locales.join(',') !== 'en-US.pak,zh-CN.pak,zh-TW.pak')
     throw new Error('Expected the English, Simplified Chinese and Traditional Chinese locale packs');
-  const bundled = checkSkillFiles(join(backend, 'skills'), rust?.staging);
+  const bundled = checkSkillFiles(join(backend, 'skills'), rust?.client);
   const contract = join(root, 'Api/openapi.json');
-  const version = JSON.parse(readFileSync(contract, 'utf8').replace(/^\uFEFF/, '')).info.version;
+  const schema = JSON.parse(readFileSync(contract, 'utf8').replace(/^\uFEFF/, ''));
+  const version = schema.info.version;
+  const methods = new Set(['get', 'post', 'put', 'delete', 'patch', 'head', 'options', 'trace']);
+  const operations = Object.values(schema.paths).reduce((n, item) =>
+    n + Object.keys(item).filter(key => methods.has(key)).length, 0);
+  if (operations !== 50) throw new Error('Expected 50 API operations, got ' + operations);
   const entry = readFileSync(join(bundled, 'SKILL.md'), 'utf8');
   const guide = readFileSync(join(bundled, 'references/guide.md'), 'utf8');
   if (!/^name: dp200-studio\r?$/m.test(entry) || !entry.includes('references/guide.md') ||
       ![...guide.matchAll(/API\s*(?:版本\s*)?`?(\d+\.\d+\.\d+)\b/g)].some(match => match[1] === version))
     throw new Error('Update the Agent skill and guide to match the API contract before packaging');
 
-  // Use the source client's inspect check, never a Python script from the package.
-  const operations = execFileSync('python', ['-I', '-X', 'utf8', '-c', [
+  // The Rust CLI checks its embedded contract during --self-test; the host
+  // smoke suite also runs inspect against the actual staged child. Keep the
+  // original source-client check for .NET builds without requiring Python here.
+  if (!rust && Number(execFileSync('python', ['-I', '-X', 'utf8', '-c', [
     'import pathlib, runpy, sys',
     'if sys.version_info < (3, 11): raise SystemExit("Python 3.11+ is required")',
     'client = runpy.run_path(sys.argv[1])',
     'print(client["check_contract"](pathlib.Path(sys.argv[2]).read_bytes()))',
-  ].join('\n'), script, contract], { env: pythonEnv(), encoding: 'utf8', windowsHide: true, timeout: 15000 }).trim();
-  if (operations !== '50') throw new Error(`Expected 50 API operations, got ${operations}`);
+  ].join('\n'), script, contract], { env: pythonEnv(), encoding: 'utf8', windowsHide: true, timeout: 15000 }).trim()) !== operations)
+    throw new Error('The fallback client does not match the current API operations');
 
   // Allowlist the Windows environment: no inherited token, Python paths or virtualenv.
   const windows = process.env.SystemRoot;
@@ -74,6 +81,11 @@ async function verify({ appOutDir }, rust) {
   });
   if (!/^Offline self-test passed: [1-9]\d* checks\b/m.test(output))
     throw new Error('Bundled dp200.exe did not confirm its offline self-test');
+  if (rust) {
+    const check = /^Offline self-test passed: (\d+) checks \(Rust, API ([\d.]+), (\d+) operations\)\r?$/m.exec(output);
+    if (!check || Number(check[1]) < 700 || check[2] !== version || Number(check[3]) !== operations)
+      throw new Error('Bundled native CLI failed to check the current contract and offline command suite');
+  }
   console.log(`Verified bundled dp200-studio skill and standalone client (API ${version}, ${operations} operations): ${output.match(/^Offline self-test passed: .*$/m)[0]}`);
 }
 

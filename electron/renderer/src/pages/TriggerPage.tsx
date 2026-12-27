@@ -205,14 +205,19 @@ export function TriggerPage({ context }: { context: PageContext }) {
   const { triggerConfig: saved, triggerStatus: status, state } = context.snapshot;
   // Null follows host updates. Keep edits across polling, unrelated saves and failed writes;
   // only discard the overlay when the actual rule readback agrees or the user resets it.
-  const [edits, setEdits] = useState<TriggerConfig | null>(null);
+  const [overlay, setOverlay] = useState<{ visit: object; rules: TriggerConfig } | null>(null);
+  const edits = overlay?.rules;
   const draft = edits ?? saved;
   const dirty = !!edits && (!saved || !sameRules(edits, saved));
-  useEffect(() => { if (edits && !dirty) setEdits(null); }, [edits, dirty]);
+  const carriedDraft = dirty && overlay?.visit !== context.visit;
+  useEffect(() => { if (edits && !dirty) setOverlay(null); }, [edits, dirty]);
   const validation = draft && ruleError(draft);
   const active = !!(status?.isArmed || status?.isCapturing);
-  const writable = context.hostAvailable && !context.isPreview && !context.loading && !context.error && context.busyAction === null;
-  const locked = !writable || active || !status || !saved;
+  const writable = !!status && context.hostAvailable && !context.isPreview && !context.loading && !context.error && context.busyAction === null;
+  const locked = !writable || active || !saved;
+  const update = (rules: TriggerConfig) => {
+    if (!locked) setOverlay({ visit: context.visit, rules });
+  };
   const canArm = !locked && status.canArm && !dirty && !validation && !state?.isReplaying && state?.sourceKind !== 'replay';
   const canToggle = active ? writable : canArm;
   const progress = clamp(status?.progress ?? 0, 0, 1) || 0;
@@ -236,7 +241,7 @@ export function TriggerPage({ context }: { context: PageContext }) {
         </div>
         <div className="trigger-state-body">
           <div className={`trigger-visual ${active ? 'trigger-visual-armed' : ''}`}><ScanLine size={29} strokeWidth={1.5} /></div>
-          <div><strong>{status?.isCapturing ? '正在采集' : active ? '等待触发事件' : '未布防'} · {Math.round(progress * 100)}%</strong>
+          <div><strong>{!status ? '状态未知' : status.isCapturing ? '正在采集' : active ? '等待触发事件' : '未布防'} · {Math.round(progress * 100)}%</strong>
             <progress aria-label="触发采集进度" value={progress} max={1} /></div>
         </div>
         {status?.saveError && <p role="alert" className="tr-warning">{status.saveError}</p>}
@@ -263,16 +268,17 @@ export function TriggerPage({ context }: { context: PageContext }) {
           <span className="draft-badge">{dirty ? '未保存' : locked ? '已锁定' : '已同步'}</span>
         </div>
         {draft ? <>
-          <RuleEditor draft={draft} locked={locked} update={setEdits} />
+          <RuleEditor draft={draft} locked={locked} update={update} />
+          {carriedDraft && saved && status && <p role="status" className="tr-warning">已沿用上一会话的草稿。保存后将更新当前宿主规则，不会自动布防。</p>}
           {validation && <p role="alert" className="tr-warning">{validation}</p>}
           <div className="form-footer">
-            <button className="button button-secondary" disabled={locked || !dirty} onClick={() => setEdits(null)}>还原草稿</button>
+            <button className="button button-secondary" disabled={locked || !dirty} onClick={() => setOverlay(null)}>还原草稿</button>
             <span>{dirty ? '保存并同步后方可布防' : '最多 8 项条件'}</span>
             <button className="button button-primary" disabled={!canSave} onClick={save}><Save size={14} />保存规则</button>
           </div>
         </> : <div className="empty-state"><strong>等待宿主上报规则</strong></div>}
       </article>
-      <Archive context={context} writable={writable} />
+      <Archive context={context} writable={writable && context.pageReady?.captures !== false} />
     </section>
   </div>;
 }

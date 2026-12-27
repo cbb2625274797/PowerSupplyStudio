@@ -17,9 +17,9 @@ function pythonEnv() {
 }
 
 // Both publish and afterPack must contain this exact tree, without links or caches.
-function checkSkillFiles(skills, input = staging) {
-  const stagedScript = join(input, 'dp200.py');
-  const stagedExe = join(input, 'dist/dp200.exe');
+function checkSkillFiles(skills, rustClient) {
+  const stagedScript = join(staging, 'dp200.py');
+  const stagedExe = rustClient ?? join(staging, 'dist/dp200.exe');
   const folder = join(skills, 'dp200-studio');
   for (const [dir, directories, files] of [
     [skills, ['dp200-studio'], []],
@@ -33,7 +33,7 @@ function checkSkillFiles(skills, input = staging) {
       !(entry.isDirectory() && directories.includes(entry.name)) && !(entry.isFile() && files.includes(entry.name))))
       throw new Error(`Missing or unexpected skill files in ${dir}`);
   }
-  if (!readFileSync(stagedScript).equals(readFileSync(script)))
+  if (!rustClient && !readFileSync(stagedScript).equals(readFileSync(script)))
     throw new Error('dp200.py changed since the onefile build; rerun publish:host');
   for (const [file, original] of [
     ['SKILL.md', join(source, 'SKILL.md')],
@@ -46,7 +46,7 @@ function checkSkillFiles(skills, input = staging) {
   return folder;
 }
 
-// A Rust build uses its own fresh staging directory. It never removes the .NET fallback CLI.
+// Only .NET fallback builds run PyInstaller. Rust builds verify their native binary directly.
 function buildClient(staging) {
   const stagedScript = join(staging, 'dp200.py');
   mkdirSync(staging, { recursive: true });

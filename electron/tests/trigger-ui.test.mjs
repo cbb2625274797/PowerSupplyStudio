@@ -243,6 +243,22 @@ test('condition count, last enabled condition and replay guard the actual action
   assert.ok(button('启用触发').disabled);
 });
 
+test('pending or failed trigger status cannot dispatch rule, arm or archive writes', () => {
+  const { context, actions, render, button } = mount([{ id: 'a', sampleCount: 0, triggeredAt: 1, sourceKind: 'hardware' }]);
+  for (const lock of ['loading', 'error', 'missing']) {
+    context.loading = lock === 'loading';
+    context.error = lock === 'error' ? 'status failed' : null;
+    if (lock === 'missing') context.snapshot.triggerStatus = null;
+    const text = render();
+    if (lock === 'missing') assert.match(text, /状态未知/);
+    for (const label of ['启用触发', '保存规则', '保存 CSV']) {
+      assert.ok(button(label).disabled, label);
+      button(label).onClick();
+    }
+    assert.deepEqual(actions, []);
+  }
+});
+
 test('offline and preview never request archived telemetry or issue CSV writes', () => {
   for (const preview of [false, true]) {
     const calls = [];
@@ -296,20 +312,20 @@ const block = (captureId, total, nextCursor, ...records) => ({
   captureId, total, nextCursor, rows: new Float64Array(records.flat()),
 });
 
-test('400k compact preview: 25 bounded reads, f64 raw hover, interior extrema and a cross-block gap', async () => {
+for (const stride of [4, 8]) test('400k compact preview ' + stride + ' columns: 25 bounded reads, f64 raw hover, interior extrema and a cross-block gap', async () => {
   const count = 400000, origin = 1770000000000, spike = 16383, gapAt = 163840;
   const calls = [], progress = [];
   const columns = await trace.readCaptureBlocks('big', count, async (id, cursor, limit) => {
     calls.push([cursor, limit]);
-    const rows = new Float64Array(limit * 8);
+    const rows = new Float64Array(limit * stride);
     for (let i = 0; i < limit; i++) {
       const n = cursor + i;
-      rows[i * 8] = origin + n + (n >= gapAt ? 1000 : 0);
-      rows[i * 8 + 1] = n === spike ? 30 : n === spike + 1 ? 0 : 5;
-      rows[i * 8 + 2] = n === spike ? -1 : n === spike + 1 ? 10 : 1.234567890123;
-      rows[i * 8 + 3] = n === spike ? 300 : n === spike + 1 ? -2 : 7;
+      rows[i * stride] = origin + n + (n >= gapAt ? 1000 : 0);
+      rows[i * stride + 1] = n === spike ? 30 : n === spike + 1 ? 0 : 5;
+      rows[i * stride + 2] = n === spike ? -1 : n === spike + 1 ? 10 : 1.234567890123;
+      rows[i * stride + 3] = n === spike ? 300 : n === spike + 1 ? -2 : 7;
     }
-    return { captureId: id, total: count, nextCursor: cursor + limit, rows };
+    return { captureId: id, total: count, nextCursor: cursor + limit, rows, ...(stride === 4 && { stride }) };
   }, new AbortController().signal, n => progress.push(n));
   assert.equal(calls.length, 25);
   assert.deepEqual(calls[0], [0, 16384]);
@@ -376,6 +392,22 @@ test('compact validation rejects malformed, stale, oversized, nonfinite and regr
   const progress = [];
   await assert.rejects(read(2, async (id, cursor) => block(id, 2, cursor + 1, row(10 - cursor)), n => progress.push(n)), /时间倒退/);
   assert.deepEqual(progress, [1]);
+});
+
+test('4-column projection rejects invalid and switching layouts, incomplete rows and non-finite values', async () => {
+  const read = (count, next) => trace.readCaptureBlocks('plot', count, next, new AbortController().signal, () => {});
+  const page = { ...block('plot', 1, 1, row(1).slice(0, 4)), stride: 4 };
+  for (const stride of [undefined, null, 0, 3, '4', 5, 8])
+    await assert.rejects(read(1, async () => ({ ...page, stride })));
+  for (const rows of [new Float64Array(3), new Float64Array(5), new Float64Array(8)])
+    await assert.rejects(read(1, async () => ({ ...page, rows })), /数据块/);
+  for (let i = 0; i < 4; i++) {
+    const rows = page.rows.slice();
+    rows[i] = i % 2 ? Infinity : NaN;
+    await assert.rejects(read(1, async () => ({ ...page, rows })), /样本数据/);
+  }
+  await assert.rejects(read(2, async (_id, cursor) => cursor ? block('plot', 2, 2, row(2))
+    : { ...page, total: 2 }), /投影/);
 });
 
 test('compact abort before, during and between blocks prevents progress and follow-up reads', async () => {

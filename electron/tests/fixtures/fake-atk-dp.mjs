@@ -6,7 +6,9 @@ import { tmpdir } from 'node:os';
 
 // Always build into a brand-new TEMP directory. Never accept an external DLL,
 // or put test binaries in the source package, a real profile or the cargo target.
-export function fakeSdk() {
+export function fakeSdk(fixture = 'ble') {
+  assert.ok(fixture === 'ble' || fixture === 'usb');
+  const usb = fixture === 'usb';
   assert.equal(process.platform, 'win32');
   const home = mkdtempSync(join(tmpdir(), 'pss-test-sdk-'));
   const opts = { cwd: home, windowsHide: true, timeout: 60000, encoding: 'utf8' };
@@ -15,7 +17,7 @@ export function fakeSdk() {
     'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', '-property', 'installationPath', '-utf8'], opts).trim();
   assert.ok(vs);
   const { SystemRoot } = process.env;
-  copyFileSync(new URL('./fake-atk-dp.cpp', import.meta.url), join(home, 'fake.cpp'));
+  copyFileSync(new URL(usb ? './fake-usb-dp.cpp' : './fake-atk-dp.cpp', import.meta.url), join(home, 'fake.cpp'));
   execFileSync(join(SystemRoot, 'System32/cmd.exe'), ['/d', '/c',
     'call "%VC_SETUP%" >nul && cl /nologo /std:c++17 /MT /LD fake.cpp /Fe:AtkDpNative.dll'],
     { ...opts, windowsVerbatimArguments: true, stdio: 'inherit', env: { ...process.env, TEMP: home, TMP: home, CL: '', _CL_: '',
@@ -24,7 +26,7 @@ export function fakeSdk() {
   // sdk.rs loads current_exe().with_file_name("AtkDpNative.dll"). Never run in target/.
   // --no-hardware would bypass discovery altogether. Only copy the executable, never its siblings.
   assert.deepEqual(readdirSync(home).filter(n => /\.dll$/i.test(n)), ['AtkDpNative.dll']);
-  assert.ok(readFileSync(join(home, 'AtkDpNative.dll')).includes('fake-abi-1'));
+  assert.ok(readFileSync(join(home, 'AtkDpNative.dll')).includes(usb ? 'pss-fake-usb-abi1-m5' : 'fake-abi-1'));
   return join(home, 'AtkDpNative.dll');
 }
 

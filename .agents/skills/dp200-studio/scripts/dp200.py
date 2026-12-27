@@ -207,6 +207,10 @@ def _exact_fields(value: object, fields: set[str]) -> bool:
     return isinstance(value, dict) and value.keys() == fields
 
 
+def _valid_label(name: object) -> bool:
+    return isinstance(name, str) and bool(name.strip()) and len(name.encode("utf-16-le", errors="surrogatepass")) <= 128
+
+
 def _validate_sequence_program(value: object) -> dict:
     root_fields = {"loop", "loopCount", "outputOffAtEnd", "groups"}
     group_fields = {"name", "repeatCount", "steps"}
@@ -222,8 +226,8 @@ def _validate_sequence_program(value: object) -> dict:
     authored_steps = 0
     steps_per_pass = 0
     for group in value["groups"]:
-        if (not _exact_fields(group, group_fields) or not isinstance(group["name"], str)
-                or not 1 <= len(group["name"]) <= 64 or type(group["repeatCount"]) is not int
+        if (not _exact_fields(group, group_fields) or not _valid_label(group["name"])
+                or type(group["repeatCount"]) is not int
                 or not 1 <= group["repeatCount"] <= 10_000 or not isinstance(group["steps"], list)):
             invalid()
         authored_steps += len(group["steps"])
@@ -231,7 +235,7 @@ def _validate_sequence_program(value: object) -> dict:
             invalid()
         steps_per_pass += len(group["steps"]) * group["repeatCount"]
         for step in group["steps"]:
-            if not _exact_fields(step, step_fields) or not isinstance(step["name"], str) or not 1 <= len(step["name"]) <= 64:
+            if not _exact_fields(step, step_fields) or not _valid_label(step["name"]):
                 invalid()
             for key, maximum in (("voltage", 30), ("current", 10)):
                 number = step[key]
@@ -269,7 +273,7 @@ def _validate_sweep_program(value: object) -> dict:
             invalid()
         if abs(step) <= abs(difference):
             ratio = abs(difference / step)
-            if not math.isfinite(ratio) or ratio > 19_999 + 1e-10:
+            if not math.isfinite(ratio):
                 invalid()
             intervals = math.floor(ratio + 1e-10)
             if intervals > 19_999:
@@ -467,7 +471,7 @@ def _check_trigger_capture(value: object) -> None:
     except (ValueError, TypeError, AttributeError):
         _die("trigger capture id is invalid", EXIT_CONFIRMATION)
     if (not isinstance(value["sessionId"], str)
-            or not isinstance(value["sourceKind"], str) or value["sourceKind"] not in {"hardware", "simulation"}
+            or not isinstance(value["sourceKind"], str) or value["sourceKind"] not in {"hardware", "simulation", "replay"}
             or not isinstance(value["reason"], str) or not isinstance(value["triggeredAt"], str)
             or (value["completedAt"] is not None and not isinstance(value["completedAt"], str))
             or type(value["triggerIndex"]) is not int or value["triggerIndex"] < 0
@@ -481,7 +485,9 @@ def _check_trigger_capture(value: object) -> None:
 
 def _check_trigger_sample(value: object) -> None:
     fields = {"timestamp", "voltage", "current", "power", "temperature", "energyWh", "capacityAh", "outputOn", "mode"}
-    if not isinstance(value, dict) or value.keys() != fields:
+    if (not isinstance(value, dict) or value.keys() - {"workSeconds"} != fields
+            or ("workSeconds" in value and (type(value["workSeconds"]) is not int
+                                             or not 0 <= value["workSeconds"] <= 0xffffffff))):
         _die("trigger telemetry sample does not match the current contract", EXIT_CONFIRMATION)
     numeric = ("voltage", "current", "power", "temperature", "energyWh", "capacityAh")
     if (not isinstance(value["timestamp"], str)
@@ -838,11 +844,11 @@ def _payload(action: str, args: argparse.Namespace) -> tuple[str, dict | None, s
     elif action == "refresh":
         body = {"meterIndex": args.meter_index, "waveIndex": args.wave_index}
     elif action == "preset-update":
-        if not args.name or len(args.name) > 64:
+        if not _valid_label(args.name):
             _die("preset name must contain 1..64 characters")
         if not (0 <= args.voltage <= 30 and 0 <= args.current <= 10):
             _die("preset setpoints must be in range: voltage 0..30 V, current 0..10 A")
-        body = {"name": args.name, "voltage": args.voltage, "current": args.current,
+        body = {"name": args.name.strip(), "voltage": args.voltage, "current": args.current,
                 "enabled": args.enabled == "true"}
     else:
         raise AssertionError(action)
@@ -1441,7 +1447,7 @@ def run(args: argparse.Namespace, *, transport=None, token: str | None = None) -
         try:
             _validate_capture_rules(response)
         except SystemExit:
-            raise
+            _die("trigger configuration response is invalid", EXIT_CONFIRMATION)
     elif args.action == "trigger-status":
         _check_trigger_status(response)
     elif args.action == "trigger-captures":
@@ -2066,6 +2072,9 @@ def self_test() -> int:
         replay_case_accepted = False
     expect("accept uppercase CSV extension returned by the current backend", replay_case_accepted)
 
+    partial = dict(sweep, start=0, stop=19.9995, step=0.001)
+    expect("allow 20000 sweep points with a partial final interval", _validate_sweep_program(partial) == partial)
+    expect("names use the same UTF-16 bound as host", _valid_label("组" * 64) and not _valid_label("😀" * 33) and not _valid_label(" "))
     malformed_target = dict(sweep, target=[])
     try:
         _validate_sweep_program(malformed_target)
@@ -2350,6 +2359,16 @@ def self_test() -> int:
         expect("trigger samples use exact captureId/cursor/limit and page metadata",
                run(capture_args, token=mock.token) == 0
                and mock.requests[-1][1] == "/api/v1/trigger/samples?captureId=" + mock.trigger_capture_id + "&cursor=1&limit=1")
+        for seconds in (0, 0xffffffff):
+            expect("accept unsigned trigger work counter", _check_trigger_sample(dict(mock.trigger_samples[0], workSeconds=seconds)) is None)
+        for seconds in (-1, 0x100000000, 0.5, True, None):
+            try:
+                _check_trigger_sample(dict(mock.trigger_samples[0], workSeconds=seconds))
+            except SystemExit as exc:
+                expect("reject invalid trigger work counter", exc.code == EXIT_CONFIRMATION)
+            else:
+                expect("invalid trigger work counter accepted", False)
+        expect("accept restored replay metadata", _check_trigger_capture(dict(mock.trigger_captures[0], sourceKind="replay")) is None)
         invalid_sample = dict(mock.trigger_samples[0])
         invalid_sample.pop("mode")
         try:

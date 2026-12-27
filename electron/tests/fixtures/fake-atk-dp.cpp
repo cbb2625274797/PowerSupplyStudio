@@ -79,23 +79,35 @@ DP(discover)(U, unsigned char*, U, U* required, U* count, U) {
     *required = *count = 0; return -2;
 }
 DP(ble_scan)(const char*, U, H* scan, U* count) {
-    trace("scan"); *scan = 77; *count = 1; return 0;
+    trace("scan");
+    if (active("slow-scan")) Sleep(2600);
+    if (active("late-scan")) Sleep(6800);
+    if (active("drain-scan")) Sleep(17000);
+    if (active("click-scan")) Sleep(4600);
+    *scan = 77; *count = 1; return 0;
 }
 DP(ble_scan_get)(H scan, U index, Ble* b) {
     if (scan != 77 || index || b->size != sizeof(Ble)) return -1;
-    *b = {392, -42, "fixture-only", "DP200"}; return 0;
+    *b = {392, -42, "fixture-only", "DP200"};
+    if (active("manual")) strcpy_s(b->name, "DP200 Offline"); // visible but not auto-selected
+    return 0;
 }
 DP(ble_scan_close)(H scan) { trace("scan-close"); return scan == 77 ? 0 : -1; }
 DP(ble_open)(const char* key, H* handle, U) {
     if (strcmp(key, "fixture-only") || active("down")) return -1;
-    trace("open"); *handle = 99; return 0;
+    trace("open");
+    if (active("timeout-open")) Sleep(19000);
+    else if (active("long-open")) Sleep(2600);
+    else if (active("short-open")) Sleep(650);
+    *handle = 99;
+    return 0;
 }
 DP(get_info)(H h, Info* info, U) {
     // Returning to the device page must not repeat this initial exchange.
     static bool seen = false;
     if (seen) trace("unexpected:get_info");
     seen = true;
-    if (h != 99 || info->size != sizeof(Info) || active("down")) return -4;
+    if (h != 99 || info->size != sizeof(Info) || active("down") || active("info-failed")) return -4;
     *info = {172, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0, "TESTFAKE"}; return 0;
 }
 static bool stalled = false, restarted = false, startPending = false;

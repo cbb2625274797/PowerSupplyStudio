@@ -8,7 +8,7 @@ const label = process.env.PSS_WAVE_TEST;
 const home = realpathSync(process.env.TEMP);
 const profile = join(home, 'profile'), backend = join(home, 'app/resources/backend');
 const report = join(home, 'result.json');
-assert.ok(app.isPackaged && process.argv.includes('--fake-ble-test') && ['M3', 'M4'].includes(label));
+assert.ok(app.isPackaged && process.argv.includes('--fake-ble-test') && ['M3', 'M4', 'M5'].includes(label));
 assert.match(basename(home), new RegExp('^run-' + label + '-[a-zA-Z0-9]{6}$'));
 assert.equal(realpathSync(process.env.LOCALAPPDATA), home);
 assert.equal(realpathSync(process.env.APPDATA), profile);
@@ -20,7 +20,8 @@ assert.ok(readFileSync(join(backend, 'AtkDpNative.dll')).includes('fake-abi-1'))
 app.setPath('userData', profile);
 app.setPath('downloads', home);
 
-const compact = label === 'M4';
+const compact = label !== 'M3';
+const stride = label === 'M5' ? 4 : 8;
 const channel = compact ? 'pss:get-capture-block' : 'pss:get-trigger-samples';
 const size = compact ? 16384 : 2000;
 const count = 400000, triggerIndex = 280000, start = Date.UTC(2026, 0, 2, 3);
@@ -45,7 +46,7 @@ process.on('uncaughtException', () => fail('main exception: ' + phase));
 process.on('unhandledRejection', () => fail('main rejection: ' + phase));
 
 // Observe only the actual renderer's archive requests. Never initiate a sample read.
-let captures, paints = 0;
+let captures, paints = 0, binaryBytes = 0;
 const handle = ipcMain.handle;
 ipcMain.handle = function (name, listener) {
   if (/^pss:(action|save-|select-|clear-|open-|copy-|diag-|restart-)/.test(name))
@@ -65,11 +66,13 @@ ipcMain.handle = function (name, listener) {
       const page = await listener(event, key, offset, limit);
       last = performance.now();
       assert.ok(page.captureId === id && page.total === count && page.nextCursor === offset + limit);
-      assert.ok(compact ? page.rows instanceof Float64Array && page.rows.length === limit * 8 : page.samples.length === limit);
+      assert.ok(compact ? page.rows instanceof Float64Array && page.rows.length === limit * stride
+        && (page.stride ?? 8) === stride : page.samples.length === limit);
+      if (compact) binaryBytes += page.rows.byteLength;
       for (const i of [offset, triggerIndex - 1, triggerIndex, offset + limit - 1]) {
         if (i < offset || i >= page.nextCursor) continue;
         const j = i - offset, sample = page.samples?.[j];
-        const values = compact ? Array.from(page.rows.subarray(j * 8, j * 8 + 4))
+        const values = compact ? Array.from(page.rows.subarray(j * stride, j * stride + 4))
           : [sample.sampledAt, sample.voltageV, sample.currentA, sample.powerW];
         const amps = i < triggerIndex ? 1 : 2;
         assert.deepEqual(values, [start + i, 5, amps, 5 * amps]);
@@ -157,8 +160,12 @@ async function check(contents) {
       s.hasTelemetry && s.outputEnabled === false && s.maskedSerial === '****FAKE' && s.transport === 'BLE' && !!s.compactWave === compact);
   }
   await healthy();
-  // Wait for the application's own metadata poll (M4 restores asynchronously).
-  while (!captures?.length && !error) await new Promise(resolve => setTimeout(resolve, 50));
+  // Wait for background recovery outside the click measurement. M5 deliberately
+  // does not poll archives on Dashboard. Probe only metadata on both versions,
+  // never request samples or put data into the application's React state.
+  await run(async () => {
+    while (!(await window.pss.getTriggerCaptures()).length) await new Promise(resolve => setTimeout(resolve, 50));
+  });
   const c = captures[0];
   assert.ok(captures.length === 1 && c.id === id && c.triggerIndex === triggerIndex && c.sampleCount === count &&
     c.triggeredAt === start + triggerIndex && c.isComplete && c.sourceKind === 'replay');
@@ -185,7 +192,8 @@ async function check(contents) {
   });
   assert.equal(warnings, 0);
   assert.ok(!main.isVisible() && !visible);
-  metrics = { ...result, previewFrames, channel, ipcSpanMs: last - first, triggerIndex, warnings, dashboard: true };
+  assert.equal(binaryBytes, compact ? count * stride * 8 : 0);
+  metrics = { ...result, previewFrames, binaryBytes, channel, ipcSpanMs: last - first, triggerIndex, warnings, dashboard: true };
   app.quit();
 }
 

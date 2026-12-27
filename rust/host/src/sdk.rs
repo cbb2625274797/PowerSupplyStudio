@@ -205,8 +205,13 @@ pub fn startup_candidate(list: &[Device]) -> Option<&Device> {
     let first = matching.next()?;
     matching.next().is_none().then_some(first)
 }
-pub fn scan() -> Result<Vec<Device>> {
-    let api = Api::new()?;
+pub fn scan(cancelled: impl Fn() -> bool) -> Result<Vec<Device>> {
+    if cancelled() {
+        return Ok(vec![]);
+    }
+    scan_with(&Api::new()?, cancelled)
+}
+fn scan_with(api: &Api, cancelled: impl Fn() -> bool) -> Result<Vec<Device>> {
     let mut list = vec![];
     let mut n = 0;
     let mut req = 0;
@@ -214,6 +219,9 @@ pub fn scan() -> Result<Vec<Device>> {
     // SAFETY: the SDK receives owned, writable buffers with the supplied byte lengths.
     unsafe {
         for i in 0..64 {
+            if cancelled() {
+                return Ok(list);
+            }
             let rc = (api.discover)(i, path.as_mut_ptr(), 8192, &mut req, &mut n, 2000);
             if rc != 0 || i >= n {
                 break;
@@ -238,10 +246,17 @@ pub fn scan() -> Result<Vec<Device>> {
                 break;
             }
         }
+        if cancelled() {
+            return Ok(list);
+        }
         let mut scan = 0;
         let rc = (api.ble_scan)(std::ptr::null(), 3000, &mut scan, &mut n);
         if rc == 0 {
             for i in 0..n.min(512) {
+                // A successful scan owns a handle even when stop raced the call.
+                if cancelled() {
+                    break;
+                }
                 let mut b = Ble {
                     size: 392,
                     rssi: 0,
@@ -907,6 +922,55 @@ pub(crate) mod tests {
     use super::*;
     // Inject only known function pointers. No real library is opened by these tests.
     use std::cell::RefCell;
+    #[test]
+    fn scan_cancels_between_calls_and_always_closes_successful_ble_scan() {
+        thread_local! { static CALLS: RefCell<String> = RefCell::default(); }
+        unsafe extern "C" fn usb(
+            i: u32,
+            path: *mut u8,
+            _: u32,
+            _: *mut u32,
+            n: *mut u32,
+            _: u32,
+        ) -> i32 {
+            CALLS.with_borrow_mut(|s| s.push('U'));
+            unsafe {
+                *path = b'A' + i as u8;
+                *n = 2;
+            }
+            0
+        }
+        unsafe extern "C" fn ble(_: *const i8, _: u32, _: *mut u64, n: *mut u32) -> i32 {
+            CALLS.with_borrow_mut(|s| s.push('B'));
+            unsafe { *n = 2 };
+            0
+        }
+        unsafe extern "C" fn get(_: u64, _: u32, _: *mut Ble) -> i32 {
+            CALLS.with_borrow_mut(|s| s.push('G'));
+            0
+        }
+        unsafe extern "C" fn close(_: u64) -> i32 {
+            CALLS.with_borrow_mut(|s| s.push('C'));
+            0
+        }
+        let mut api = Api::fake();
+        api.discover = usb;
+        api.ble_scan = ble;
+        api.ble_scan_get = get;
+        api.ble_scan_close = close;
+        for (after, expected) in [
+            (0, ""),
+            (1, "U"),
+            (2, "UU"),
+            (3, "UUBC"),
+            (4, "UUBGC"),
+            (99, "UUBGGC"),
+        ] {
+            let devices = scan_with(&api, || CALLS.with_borrow(|s| s.len() >= after)).unwrap();
+            assert_eq!(CALLS.take(), expected);
+            assert_eq!(devices.len(), after.min(2));
+        }
+    }
     #[derive(Default)]
     struct DeviceState {
         meter: Meter,

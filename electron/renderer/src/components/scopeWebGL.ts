@@ -1,3 +1,4 @@
+import { SCOPE_CHANNEL_BY_KEY } from './scopeModel';
 import type { ScopeTraceView, TraceFrame, TraceLane } from './scopeTrace';
 
 // WebGL lineWidth is limited to one physical pixel on many Windows drivers.
@@ -204,14 +205,21 @@ export class ScopeWebGL {
     const size = (count - retained) * FLOATS;
     if (size > 0) {
       if (this.staging.length < size) this.staging = new Float32Array(stream.capacity * FLOATS);
-      const select = channels[channel].selector;
-      let cursor = 0;
-      for (let i = first + retained; i < end; i += 1) {
-        const sample = samples.at(i)!;
-        const value = select(sample);
-        this.staging[cursor++] = sample.sampledAt! - stream.timeOrigin;
-        this.staging[cursor++] = value == null ? 0 : value - stream.valueOrigin;
-        this.staging[cursor++] = value == null ? 0 : 1;
+      const { key, selector } = channels[channel];
+      // Bulk upload only the newly visible suffix. Built-in channels can read
+      // validated f64 slabs directly, with the same f64-origin subtraction as
+      // the ordinary path. Custom selectors and tiny appends stay unchanged.
+      if (count - retained >= 128 && !Array.isArray(samples) && selector === SCOPE_CHANNEL_BY_KEY[key]?.selector) {
+        samples.copyChannelTrace(first + retained, end, key, stream.timeOrigin, stream.valueOrigin, this.staging);
+      } else {
+        let cursor = 0;
+        for (let i = first + retained; i < end; i += 1) {
+          const sample = samples.at(i)!;
+          const value = selector(sample);
+          this.staging[cursor++] = sample.sampledAt! - stream.timeOrigin;
+          this.staging[cursor++] = value == null ? 0 : value - stream.valueOrigin;
+          this.staging[cursor++] = value == null ? 0 : 1;
+        }
       }
       gl.bufferSubData(gl.ARRAY_BUFFER, (stream.offset + retained) * STRIDE, this.staging, 0, size);
     }

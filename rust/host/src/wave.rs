@@ -22,6 +22,7 @@ pub enum Block {
         id: Uuid,
         rows: Arc<Vec<Sample>>,
         range: Range<usize>,
+        plot: bool,
     },
 }
 
@@ -39,7 +40,9 @@ impl Block {
         ensure(limit != 0 && (epoch.is_some() || cursor == 0))?;
         Ok(history.wave_block(cursor as u64, limit, epoch))
     }
-    pub fn capture(trigger: &trigger::Trigger, query: &Value) -> Result<Self> {
+    // The plot projection is a separate negotiated child command, never
+    // inferred from a short payload. Full capture pages remain available.
+    pub fn capture(trigger: &trigger::Trigger, query: &Value, plot: bool) -> Result<Self> {
         exact(query, &["captureId", "cursor", "limit"])?;
         let id = guid(string(query, "captureId")?)?;
         let cursor = index(&query["cursor"], archive::MAX_SAMPLES as u64)?;
@@ -49,6 +52,7 @@ impl Block {
         ensure(cursor <= rows.len())?;
         Ok(Self::Capture {
             id,
+            plot,
             range: cursor..(cursor + limit).min(rows.len()),
             rows: Arc::clone(rows),
         })
@@ -56,6 +60,7 @@ impl Block {
     // The device owner has already released its borrow. Serialize only on
     // the dedicated pipe thread, including when a slow preset read yields.
     pub fn write(self, request: &str, output: &mut impl Write) -> io::Result<()> {
+        let plot = matches!(&self, Self::Capture { plot: true, .. });
         let (meta, rows, start, prefix, groups) = match &self {
             Self::Live {
                 epoch,
@@ -76,7 +81,9 @@ impl Block {
                     groups,
                 )
             }
-            Self::Capture { id, range, rows } => (
+            Self::Capture {
+                id, range, rows, ..
+            } => (
                 json!({"captureId":id, "nextCursor":range.end, "total":rows.len()}),
                 &rows[range.clone()],
                 0,
@@ -85,7 +92,7 @@ impl Block {
             ),
         };
         let visible = &rows[prefix..];
-        let bytes = (visible.len() * ROW + groups * STATS) * 8;
+        let bytes = (visible.len() * if plot { 4 } else { ROW } + groups * STATS) * 8;
         let mut buf = Vec::with_capacity(320 + bytes);
         writeln!(
             buf,
@@ -94,6 +101,12 @@ impl Block {
         )?;
         for s in visible {
             append(&mut buf, s.timestamp.timestamp_millis() as f64);
+            if plot {
+                for value in [s.voltage, s.current, s.power] {
+                    append(&mut buf, value);
+                }
+                continue;
+            }
             for value in channels(s) {
                 append(&mut buf, value);
             }
@@ -239,7 +252,9 @@ mod tests {
             json!({"captureId":Uuid::new_v4(),"cursor":500001,"limit":12}),
             json!({"captureId":Uuid::new_v4(),"cursor":0,"limit":0}),
         ] {
-            assert!(matches!(Block::capture(&t, &bad), Err(INVALID)));
+            for plot in [false, true] {
+                assert!(matches!(Block::capture(&t, &bad, plot), Err(INVALID)));
+            }
         }
     }
     #[test]
@@ -312,10 +327,25 @@ mod tests {
             id,
             rows: Arc::clone(&rows),
             range: 1..16385,
+            plot: false,
         };
         assert_eq!(Arc::strong_count(&rows), 2);
+        let projection = Block::Capture {
+            id,
+            range: 1..16385,
+            rows: Arc::clone(&rows),
+            plot: true,
+        };
         drop(rows);
         let (meta, words) = unpack(block);
+        let (other, reduced) = unpack(projection);
+        assert_eq!(other, meta);
+        assert_eq!(reduced.len(), 16384 * 4);
+        for (full, plot) in words.chunks_exact(8).zip(reduced.chunks_exact(4)) {
+            for (x, y) in full.iter().zip(plot) {
+                assert_eq!(x.to_bits(), y.to_bits());
+            }
+        }
         assert_eq!(
             meta,
             json!({"captureId":id,"nextCursor":16385,"total":16385})

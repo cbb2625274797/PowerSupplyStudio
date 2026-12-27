@@ -12,6 +12,8 @@
     "test": "node --test tests/*.test.mjs",
     "build:skill": "node build/build-skill.cjs",
     "test:rust": "cargo test --locked --manifest-path ../rust/host/Cargo.toml && cargo build --locked --manifest-path ../rust/host/Cargo.toml && node tests/rust-host.check.mjs ../rust/host/target/debug/pss-host.exe",
+    "test:rust:cli": "cargo test --locked --manifest-path ../rust/cli/Cargo.toml && cargo build --locked --manifest-path ../rust/cli/Cargo.toml && cargo build --locked --manifest-path ../rust/host/Cargo.toml && node tests/rust-cli.check.mjs ../rust/host/target/debug/pss-host.exe ../rust/cli/target/debug/dp200.exe && node tests/rust-usb.check.mjs ../rust/host/target/debug/pss-host.exe ../rust/cli/target/debug/dp200.exe",
+    "test:rust:connect": "cargo build --locked --manifest-path ../rust/host/Cargo.toml && node tests/rust-connect.check.mjs ../rust/host/target/debug/pss-host.exe",
     "test:rust:ble": "cargo build --locked --manifest-path ../rust/host/Cargo.toml && node tests/rust-ble.check.mjs debug",
     "package:win:rust": "npm run build && node build/package-rust.cjs",
     "publish:host": "dotnet publish ../PowerSupplyStudio.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=false -o ../bin/Release/publish-net10 && npm run build:skill",

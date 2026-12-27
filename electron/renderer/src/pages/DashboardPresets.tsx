@@ -46,7 +46,10 @@ export function DashboardPresets({ context, locked, saveLocked, powerLimited, su
   const slots = Array.from({ length: 10 }, (_, index) => snapshot.settings?.presets.find(item => item.index === index));
   const next = draft && parseDraft(draft);
   const stale = draft && !samePreset(draft.original, slots[draft.original.index]);
-  const readOnly = isPreview || !hostAvailable || saveLocked;
+  // Keep displayed values and draft while refreshing, but never apply a
+  // cached local preset to a live supply before its settings read succeeds.
+  const ready = context.pageReady.settings;
+  const readOnly = !ready || isPreview || !hostAvailable || saveLocked;
   const canSave = !readOnly && !stale && !!next && !!draft && !samePreset(next, draft.original);
   const save = () => {
     if (!canSave || !next || saving.current) return;
@@ -67,7 +70,7 @@ export function DashboardPresets({ context, locked, saveLocked, powerLimited, su
       <div className="local-presets-heading">
         <h2>本地快捷预设</h2>
         <span>独立于硬件 M0–M9 · 保存仅更新本地设置，应用只改电压和电流，不切换输出。</span>
-        <strong>{isPreview ? '仅预览 · 不保存' : !hostAvailable ? '宿主离线' : locked ? '应用已锁定' : '点击预设应用'}</strong>
+        <strong>{isPreview ? '仅预览 · 不保存' : !hostAvailable ? '宿主离线' : !ready ? '预设待确认' : locked ? '应用已锁定' : '点击预设应用'}</strong>
       </div>
       <div className="local-preset-grid">
         {slots.map((preset, index) => {
@@ -77,7 +80,7 @@ export function DashboardPresets({ context, locked, saveLocked, powerLimited, su
           const valid = validSetpoint(target);
           const reason = !valid ? '设定无效' : !preset.enabled ? '未启用'
             : powerLimited && preset.voltage * preset.current > 200 ? '超过 200 W' : '';
-          const disabled = locked || !!draft || !!reason;
+          const disabled = !ready || locked || !!draft || !!reason;
           return (
             <div key={index} className="local-slot" data-editing={draft?.original.index === index}>
               <button type="button" disabled={disabled} className="local-apply" aria-label={`应用本地预设 ${number} ${preset.name}`}
@@ -86,7 +89,7 @@ export function DashboardPresets({ context, locked, saveLocked, powerLimited, su
                 <small>{reason || `${preset.voltage.toFixed(3)} V · ${preset.current.toFixed(3)} A`}</small>
               </button>
               <button type="button" className="icon-button" title="编辑本地预设" aria-label={`编辑本地预设 ${number}`}
-                disabled={readOnly || !!draft} onClick={() => setDraft({ original: preset, name: preset.name,
+                disabled={readOnly || !!draft} onClick={() => !readOnly && !draft && setDraft({ original: preset, name: preset.name,
                   voltage: String(preset.voltage), current: String(preset.current), enabled: preset.enabled })}>
                 <Pencil size={14} />
               </button>

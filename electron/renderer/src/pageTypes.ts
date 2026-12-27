@@ -44,6 +44,10 @@ export type ActionRunner = (
 export interface PageContext {
   dp200: import('./useDp200Config').Dp200Config;
   snapshot: HostSnapshot;
+  // Last good display values can outlive a subscription, never a visit.
+  visit: object;
+  pageReady: { settings: boolean; devices: boolean; replayFiles: boolean; captures: boolean };
+  cachedPrograms: AutomationSnapshot['programs'];
   loading: boolean;
   error: string | null;
   isPreview: boolean;

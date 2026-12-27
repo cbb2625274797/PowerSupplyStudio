@@ -65,7 +65,7 @@ function fixture(t, ...replies) {
   const event = { sender: { mainFrame: frame }, senderFrame: frame };
   let api, nonce = 0;
   const electron = {
-    app: { isPackaged: false, on() {}, whenReady: () => ({ then() {} }) },
+    app: Object.assign(new EventEmitter(), { isPackaged: false, whenReady: () => ({ then() {} }) }),
     BrowserWindow: forbid('window'), clipboard: { writeText: forbid('clipboard'), readText: forbid('clipboard') },
     protocol: { registerSchemesAsPrivileged() {}, handle: forbid('application protocol') },
     ipcMain: { handle: (channel, handler) => handlers.set(channel, handler) },
@@ -899,6 +899,44 @@ test('迁移 4 标志严格协商，旧宿主或非法请求不接收二进制�
   assert.deepEqual(f.writes, []);
 });
 
+test('系统页版本来自当前宿主握手：区分 M3/M4/M5，降级传输不改变版本', async t => {
+  for (const [rustTools, logHistory, compactWave, capturePlot, expected] of [
+    [false, true, 1, 1, undefined], [true, false, undefined, 1, 2], [true, true, '1', 1, 3],
+    [true, true, 1, undefined, 4], [true, true, 1, true, 4], [true, true, 1, '1', 4], [true, true, 1, 1, 5],
+  ]) {
+    const current = { ...state, rustTools, rustMigration: 100 };
+    const f = fixture(t, current, current);
+    f.controller.consumeBootstrapLine('PSS_ELECTRON_BOOTSTRAP ' + JSON.stringify({ endpoint, token: fakeToken,
+      rustTools, logHistory, compactWave, capturePlot }));
+    assert.equal((await f.api.getState()).rustMigration, expected);
+    f.controller.bootstrap.compactWave = false;
+    f.controller.bootstrap.logHistory = undefined;
+    const degraded = await f.api.getState();
+    assert.equal(degraded.compactWave, undefined);
+    assert.equal(degraded.rustMigration, expected);
+  }
+});
+
+test('迁移 5 投影必须显式协商；列数错配直接拒绝且不会重放请求', async t => {
+  for (const capturePlot of [1, undefined, true, '1', 0, 2]) {
+    const f = compactFixture(t);
+    f.controller.consumeBootstrapLine('PSS_ELECTRON_BOOTSTRAP ' + JSON.stringify({ endpoint, token: fakeToken, rustTools: true, compactWave: 1, capturePlot }));
+    const stride = capturePlot === 1 ? 4 : 8;
+    for (const n of [stride, 12 - stride]) {
+      const idx = f.writes.length;
+      const call = f.api.getCaptureBlock(captureId, 0, 1);
+      const query = await f.next(idx);
+      assert.equal(query.command, stride === 4 ? 'capture-plot' : 'capture-block');
+      const page = { captureId, nextCursor: 1, total: 1, rows: new Float64Array(n) };
+      f.block(query.id, page);
+      if (n === stride) assert.deepEqual(await call, stride === 4 ? { ...page, stride } : page);
+      else await assert.rejects(call, /数据不完整/);
+    }
+    assert.equal(f.writes.length, 2);
+    assert.deepEqual(f.routes(), []);
+  }
+});
+
 test('波形及档案并发、乱序回复及重复读取：不改 HTTP 游标、不跨宿主复用', async t => {
   const f = compactFixture(t);
   const wave = f.api.getWaveBlock({ cursor: 0, epoch: null, limit: 8192 });
@@ -959,18 +997,27 @@ test('shutdown drains split capture markers, extends disk time only once and rep
   const timeout = t.mock.method(globalThis, 'setTimeout', (fn, ms) => ({ fn, ms }));
   t.mock.method(globalThis, 'clearTimeout', timer => { timer.cleared = true; });
   const latest = () => timeout.mock.calls.at(-1).result;
-  for (const action of ['normal', 'saved', 'error', 'timeout']) {
+  for (const action of ['normal', 'saved', 'error', 'timeout', 'connect', 'connect-save']) {
     const child = new EventEmitter();
     child.stderr = new EventEmitter();
     child.exitCode = null;
     let kills = 0;
-    child.kill = () => { kills++; };
+    child.kill = () => { kills++; return true; };
     const closing = f.controller.stopChild(child, 8000);
     const base = latest();
     assert.equal(base.ms, 8000);
     const send = text => child.stderr.emit('data', Buffer.from(text));
     send('not a log to forward\n');
-    if (action !== 'normal') {
+    if (action.startsWith('connect')) {
+      send('PSS_ELECTRON_FLUSH con');
+      send('nect\n');
+      assert.equal(base.cleared, true);
+      const extended = latest();
+      assert.equal(extended.ms, 25000);
+      send('PSS_ELECTRON_FLUSH connect\n');
+      assert.equal(latest(), extended);
+    }
+    if (action !== 'normal' && action !== 'connect') {
       send('PSS_ELECTRON_FL');
       send('USH captures\n');
       assert.equal(base.cleared, true);
@@ -978,7 +1025,7 @@ test('shutdown drains split capture markers, extends disk time only once and rep
       assert.equal(extended.ms, 60000);
       send('PSS_ELECTRON_FLUSH captures\n');
       assert.equal(latest(), extended);
-    } else assert.equal(latest(), base);
+    } else if (action === 'normal') assert.equal(latest(), base);
     if (action === 'error') {
       child.emit('exit', 0);
       send('PSS_ELECTRON_ERROR capt');
@@ -995,4 +1042,158 @@ test('shutdown drains split capture markers, extends disk time only once and rep
   assert.equal(warnings.mock.calls.length, 2);
   assert.deepEqual(notices, warnings.mock.calls.map(entry => entry.arguments[0]));
   assert.ok(notices.every(text => text.includes('触发档案') && !text.includes('ignored')));
+});
+
+test('IPC settings never coerce a missing or invalid rate to a real acquisition setting', async t => {
+  for (const key of ['meterIndex','waveIndex']) {
+    for (const bad of [undefined, null, false, '', '1', 1.5, -1, 3]) {
+      const f = fixture(t, { meterIndex: 1, waveIndex: 2, [key]: bad, presets: [] }, state);
+      await assert.rejects(f.api.getSettings(), /采集档位无效/);
+    }
+  }
+  for (const index of [0, 1, 2]) {
+    const { api } = fixture(t, { meterIndex: index, waveIndex: index, presets: [] }, state);
+    const settings = await api.getSettings();
+    assert.deepEqual([settings.meterIndex, settings.waveIndex], [index, index]);
+  }
+});
+
+for (const restarting of [false, true]) {
+  test('Electron waits for one pending native open on ' + (restarting ? 'restart followed by quit' : 'repeated quit'), async t => {
+    const { controller, electron: { app } } = fixture(t);
+    const child = Object.assign(new EventEmitter(), { stderr: new EventEmitter(), exitCode: null });
+    let stops = 0, quits = 0, starts = 0;
+    child.stdin = { write() {}, end() { stops++; } };
+    controller.child = child;
+    controller.bootstrapRequested = true;
+    controller.start = () => { starts++; };
+    app.quit = () => { quits++; };
+    const attempt = () => {
+      let blocked = false;
+      app.emit('before-quit', { preventDefault() { blocked = true; } });
+      return blocked;
+    };
+    const pending = restarting ? controller.restart() : null;
+    try {
+      assert.ok(attempt());
+      child.stderr.emit('data', Buffer.from('PSS_ELECTRON_FLUSH connect'));
+      await new Promise(setImmediate);
+      assert.equal(quits, 0);
+      assert.ok(attempt());
+      assert.equal(stops, 1);
+    } finally {
+      child.emit('close', 0);
+      await pending;
+    }
+    await new Promise(setImmediate);
+    assert.equal(starts, 0);
+    assert.equal(quits, 1);
+    assert.equal(attempt(), false);
+  });
+}
+
+for (const enabled of [true, false]) {
+  test('scan ' + (enabled ? 'start' : 'stop') + ': keep the original intent across preflight and check the receipt', async t => {
+    const before = { ...state, isScanning: !enabled };
+    const after = { ...state, isScanning: enabled };
+    const stale = fixture(t, after);
+    await assert.rejects(stale.api.scanDevices(enabled), /扫描状态已变化/);
+    assert.deepEqual(stale.routes(), [getState]);
+    const success = fixture(t, before, operation(after));
+    assert.ok((await success.api.scanDevices(enabled)).ok);
+    const expected = [getState, 'POST /api/v1/ble/scan/' + (enabled ? 'start' : 'stop')];
+    assert.deepEqual(success.routes(), expected);
+    assert.deepEqual(success.bodies(), [{}]);
+    const mismatch = fixture(t, before, operation(before));
+    await assert.rejects(mismatch.api.scanDevices(enabled), /扫描.*未确认/);
+    assert.deepEqual(mismatch.routes(), expected);
+  });
+}
+
+test('scan: missing or coerced intents cannot reach the host', async t => {
+  const f = fixture(t);
+  await assert.rejects(f.dispatch({ type: 'scan-devices' }));
+  for (const invalid of [undefined, null, 0, 1, 'false', {}]) await assert.rejects(f.api.scanDevices(invalid));
+  assert.deepEqual(f.routes(), []);
+});
+
+for (const scan of [true, false]) {
+  test('confirmed ' + (scan ? 'scan' : 'connect') + ' on a retired host cannot be reported as a current success', async t => {
+    const sent = Promise.withResolvers(), late = Promise.withResolvers();
+    const f = fixture(t, { ...state, isScanning: true }, () => { sent.resolve(); return late.promise; });
+    const result = scan ? f.api.scanDevices(false) : f.api.connectDevice('0123456789AB');
+    await sent.promise;
+    f.controller.bridge = null;
+    late.resolve(operation());
+    await assert.rejects(result, /宿主已切换.*未确认/);
+    assert.equal(f.bodies().length, 1);
+  });
+}
+
+for (const kill of ['sent', 'refused', 'exception', 'error-event']) {
+  test('force ' + kill + ': do not restart until the original host actually closes', async t => {
+    const f = fixture(t);
+    const timeout = t.mock.method(globalThis, 'setTimeout', (fn, ms) => ({ fn, ms }));
+    t.mock.method(globalThis, 'clearTimeout', timer => { timer.cleared = true; });
+    const warnings = t.mock.method(console, 'warn', () => {});
+    let starts = 0, kills = 0;
+    const child = Object.assign(new EventEmitter(), { stderr: new EventEmitter(), exitCode: null,
+      stdin: { write() {}, end() {} }, kill() {
+        kills++;
+        if (kill === 'exception') throw Error('must not leak');
+        if (kill === 'error-event') child.emit('error', Error('must not leak'));
+        return kill === 'sent';
+      } });
+    f.controller.child = child;
+    f.controller.bootstrapRequested = true;
+    f.controller.start = () => { starts++; };
+    const pending = f.controller.restart();
+    const last = () => timeout.mock.calls.at(-1).result;
+    const original = last();
+    child.stderr.emit('data', Buffer.from('PSS_ELECTRON_FLUSH sc'));
+    child.stderr.emit('data', Buffer.from('an\n'));
+    assert.ok(original.cleared && last().ms === 25000);
+    const extended = last();
+    child.stderr.emit('data', Buffer.from('PSS_ELECTRON_FLUSH scan\n'));
+    assert.equal(last(), extended);
+    extended.fn();
+    await new Promise(setImmediate);
+    assert.equal(kills, 1);
+    assert.equal(starts, 0);
+    assert.equal(warnings.mock.calls.length, kill === 'sent' ? 0 : 1);
+    assert.ok(warnings.mock.calls.every(entry => !entry.arguments.join().includes('must not leak')));
+    child.emit('exit', null);
+    await new Promise(setImmediate);
+    assert.equal(starts, 0);
+    child.emit('close', null);
+    await pending;
+    assert.equal(starts, 1);
+    assert.ok(extended.cleared);
+    assert.equal(child.listenerCount('error'), 0);
+  });
+}
+
+test('all asynchronous page resources reject responses from a retired host', async t => {
+  for (const method of ['getLatest', 'getSettings', 'getAutomation', 'getDevices', 'getReplayFiles',
+      'getLogs', 'getTriggerConfig', 'getTriggerStatus', 'getTriggerCaptures']) {
+    const f = fixture(t);
+    const sent = Promise.withResolvers(), late = Promise.withResolvers();
+    f.bridge[method] = () => { sent.resolve(); return late.promise; };
+    const pending = f.api[method]();
+    await sent.promise;
+    f.controller.bridge = null;
+    late.resolve({});
+    await assert.rejects(pending, /宿主已切换/, method);
+  }
+});
+
+test('retiring the host during a scan preflight prevents the write altogether', async t => {
+  const sent = Promise.withResolvers(), late = Promise.withResolvers();
+  const f = fixture(t, () => { sent.resolve(); return late.promise; });
+  const pending = f.api.scanDevices(false);
+  await sent.promise;
+  f.controller.bridge = null;
+  late.resolve({ ...state, isScanning: true });
+  await assert.rejects(pending, /宿主已切换/);
+  assert.deepEqual(f.routes(), [getState]);
 });

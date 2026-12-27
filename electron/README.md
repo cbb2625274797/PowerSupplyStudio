@@ -34,7 +34,7 @@ Dashboard preview synthesizes data locally, even without a host. It does not run
 
 Both hosts support an Electron diagnostic window and stopping/resuming monitoring without turning off output. Neither exposes arbitrary GATT writes or raw frame sending.
 
-| Entry | Rust candidate · 迁移 4 | .NET 10 |
+| Entry | Rust candidate · 迁移 5 | .NET 10 |
 | --- | --- | --- |
 | 设备 → 设备诊断 | SDK status, data age and recovery counters over child stdio | Read-only GATT list and recent TX/RX frames via `DiagnosticPipe.cs` |
 | 设备 → 宿主仿真 | Inline constant-resistance, pulse and staircase controls; load changes blocked during recording, automation or a latched fault | WPF simulation tool (`simulation`) |
@@ -42,17 +42,25 @@ Both hosts support an Electron diagnostic window and stopping/resuming monitorin
 
 `RuntimeLog.tsx` polls only on the System page and displays 50 rows per page. With `logHistory`, `src/hostLogs.ts` caches incremental `log-page` replies (up to 100 per request) per host process. Older hosts use HTTP `GET /api/v1/logs` (maximum 200). Only .NET uses `window.pss.openDesktopTool` to dispatch WPF commands via `ElectronToolPipe.cs`.
 
-## Wave and capture transport (Rust 迁移 4)
+## Responsive discovery and page subscriptions (Rust 迁移 5)
+
+The Rust owner thread continues to handle state reads while a worker opens a device or while discovery is stopping. Wait for the actual confirmation, not just the end of a busy indicator. Never replay an uncertain write. The renderer keeps acquisition independent of the active page and subscribes separately to its resources. A late result cannot replace another visit or session. A cached selection, draft or archive can survive a failed read without authorizing a command. State and waveform transitions are reconciled in either order before showing a new live history. An outstanding meter failure disables ordinary actions without blocking emergency shutdown on a known session. Scanning sends an explicit start/stop intent. On shutdown or restart the host joins any scan or open worker; Electron waits for the actual child close event, not just a request to terminate it.
+
+## Wave and capture transport (Rust 迁移 4–5)
 
 The renderer owns its accepted acquisition epoch and next cursor. A refreshed or superseded read cannot consume a later page on its behalf. The HTTP adapter retains the implicit cursor only for legacy callers; .NET 10 and pre-v4 Rust continue to serve JSON pages of 2,000 points. This does not change the public API.
 
 When the child advertises `compactWave: 1`, `src/wavePipe.ts` reads length-delimited binary bodies mixed with the original control lines. Do not set stdout to a text encoding. If framing is lost, the bridge disables the pipe rather than guessing where the next line starts; state polling and JSON reads can continue without closing the device. `renderer/src/wavePage.ts` reconstructs samples after IPC. Live batches contain up to 8,192 points and exact six-channel summaries for each 128-point acquisition block. `telemetryHistory.ts` binds summaries to immutable history, not a process-wide sequence key. Partial blocks, invalid summaries, local preview and out-of-order data keep the raw calculation path. No requests are made by the chart per animation frame.
 
-`triggerTrace.ts` reads up to 16,384 points per block, keeps four full-resolution columns and preserves raw hover and peak positions. Changing selection cancels further pages and discards late results. See [the Rust host guide](../rust/host/README.md) for offline tests, benchmarks, shutdown handling and archive limits.
+Migration 5 keeps binary pages in 512-sample slabs with stable, lazy sample handles. A small live batch shares an append-only pool. Dense Canvas rebuilds reuse whole 128-sample summaries within a column; partial or edited blocks and missing values fall back to samples. Standard WebGL channels upload relative values from the packed data without converting history to JS records.
+
+With `capturePlot: 1`, the private `capture-plot` reply carries only time, voltage, current and power. Migration 4 uses the eight-column `capture-block` instead. `triggerTrace.ts` reads up to 16,384 points per block, keeps four full-resolution columns and preserves raw hover and peak positions. Changing selection cancels further pages and discards late results. See [the Rust host guide](../rust/host/README.md) for offline tests, benchmarks, shutdown handling and archive limits.
 
 ## Development and packaging
 
-Run these commands from this directory with Node.js 20+ and the .NET 10 LTS SDK on PATH. Publishing the host and packaging require Windows x64 Python 3.11+ and `python -I -m pip install PyInstaller==6.19.0` on the build machine. Neither the desktop app nor the packaged Agent client requires a system Python installation.
+Run these commands from this directory with Node.js 20+. For the standalone Windows x64 Rust candidate use a Rust MSVC toolchain, Visual Studio C++ tools and the Windows SDK. `npm run package:win:rust` builds the host and [native CLI](../rust/cli/README.md) in a new directory without invoking .NET, Python or PyInstaller. See the [host guide](../rust/host/README.md) for the isolated test commands.
+
+For the default .NET 10 package, use the .NET 10 SDK. Publishing this host with its fallback client and packaging require Windows x64 Python 3.11+ and `python -I -m pip install PyInstaller==6.19.0` on the build machine. Neither the desktop app nor the packaged Agent client requires a system Python installation.
 
 Use `npm run package:win:stage` to verify a candidate in `artifacts/stage-net10/win-unpacked` without replacing the live unpacked directory. From the repository root, run `dotnet run --project backend-check/ElectronHostCheck -c Release -- --packaged --staged` to check its actual child process and bundled Agent. The optional `PssRustReplay=true` MSBuild property requires Cargo and MSVC for Windows x64; it only accelerates recording playback, not hardware control. See the root README for the comparison and fallback commands.
 

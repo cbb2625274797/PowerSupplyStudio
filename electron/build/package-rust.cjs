@@ -1,13 +1,12 @@
-// Isolated Windows directory build. No dotnet publish, no WPF or CLR payload.
+// Isolated Windows directory build. No dotnet publish, no WPF, CLR, Python or PyInstaller.
 const { execFileSync } = require('node:child_process');
 const { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync } = require('node:fs');
 const { join, resolve } = require('node:path');
 const { Arch, build, Platform } = require('electron-builder');
-const { buildClient, checkSkillFiles, pythonEnv, root, source } = require('./build-skill.cjs');
+const { checkSkillFiles, pythonEnv, root, source } = require('./build-skill.cjs');
 const { verifyRust } = require('./verify-skill.cjs');
 
 const projectDir = resolve(__dirname, '..');
-const crate = join(root, 'rust/host');
 const exec = (exe, args, overrides = {}) => execFileSync(exe, args, {
   cwd: projectDir, env: { ...pythonEnv(), ...overrides }, windowsHide: true, stdio: 'inherit',
 });
@@ -20,25 +19,27 @@ async function main() {
   const candidate = mkdtempSync(join(artifacts, 'rust-' + stamp + '-'));
   console.log('Isolated Rust build:', candidate);
   const backend = join(candidate, 'stage/backend');
-  const staging = join(candidate, 'stage/dp200-staging');
-  const target = join(crate, 'target');
   const triple = 'x86_64-pc-windows-msvc';
-  const host = join(target, triple, 'release/pss-host.exe');
-  // Apply to target crates only: the standalone host should not require an installed VC redistributable.
-  exec('cargo', ['build', '--locked', '--release', '--target', triple, '--manifest-path', join(crate, 'Cargo.toml'), '--target-dir', target],
-    { CARGO_ENCODED_RUSTFLAGS: '-Ctarget-feature=+crt-static' });
+  function buildRust(crate, binary) {
+    const dir = join(root, 'rust', crate), target = join(dir, 'target');
+    // Apply only to target crates: neither EXE should need an installed VC redistributable.
+    exec('cargo', ['build', '--locked', '--release', '--target', triple, '--manifest-path', join(dir, 'Cargo.toml'), '--target-dir', target],
+      { CARGO_ENCODED_RUSTFLAGS: '-Ctarget-feature=+crt-static' });
+    return join(target, triple, 'release', binary);
+  }
+  const host = buildRust('host', 'pss-host.exe');
+  const client = buildRust('cli', 'dp200.exe');
   mkdirSync(join(backend, 'licenses'), { recursive: true });
   copyFileSync(host, join(backend, 'PowerSupplyStudio.exe'));
   copyFileSync(join(root, 'native/AtkDpNative.dll'), join(backend, 'AtkDpNative.dll'));
   for (const name of readdirSync(join(root, 'native/licenses')))
     copyFileSync(join(root, 'native/licenses', name), join(backend, 'licenses', name));
-  buildClient(staging);
   const skills = join(backend, 'skills');
   const bundle = join(skills, 'dp200-studio');
   for (const dir of ['references', 'bin']) mkdirSync(join(bundle, dir), { recursive: true });
   for (const name of ['SKILL.md', 'references/guide.md']) copyFileSync(join(source, name), join(bundle, name));
-  copyFileSync(join(staging, 'dist/dp200.exe'), join(bundle, 'bin/dp200.exe'));
-  checkSkillFiles(skills, staging);
+  copyFileSync(client, join(bundle, 'bin/dp200.exe'));
+  checkSkillFiles(skills, client);
 
   await build({
     projectDir,
@@ -50,7 +51,7 @@ async function main() {
       // FileSet to replace (not append to) the default .NET publish directory.
       extraResources: { from: backend, to: 'backend', filter: ['**/*'] },
       afterPack: async context => {
-        await verifyRust(context, { host, staging });
+        await verifyRust(context, { host, client });
         const asar = require('@electron/asar');
         const archive = join(context.appOutDir, 'resources/app.asar');
         const assets = readdirSync(join(projectDir, 'out/renderer/assets'), { withFileTypes: true })

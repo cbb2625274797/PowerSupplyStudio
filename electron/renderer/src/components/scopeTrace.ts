@@ -239,6 +239,87 @@ function readCell(view: ScopeTraceView, column: number, first: number, end: numb
   return { column, sample: view.samples.at(first)!, length: end - first, peaks };
 }
 
+// Only full, dense Canvas rebuilds pay for the wire-to-display mapping.
+// Keep the ordinary linear walk for short windows and rolling edge repairs.
+function denseReader(view: ScopeTraceView, columnAt: (index: number) => number) {
+  const { samples, end, channels } = view;
+  if (end - view.first < Math.max(4096, view.columns * STAT_SAMPLES / 2)
+    || Array.isArray(samples) || !samples.ordered || !samples.hasScopeBlocks) return;
+  const slots = { voltageV: -1, currentA: -1, powerW: -1, temperatureC: -1, energyWh: -1, capacityAh: -1 };
+  const offsets: number[] = [];
+  for (const def of channels) {
+    const offset = STAT_OFFSET[def.key];
+    if (def.selector !== SCOPE_CHANNEL_BY_KEY[def.key]?.selector || slots[def.key] !== -1) return;
+    slots[def.key] = offsets.length;
+    offsets.push(offset);
+  }
+  const { voltageV, currentA, powerW, temperatureC, energyWh, capacityAh } = slots;
+  return (column: number, first: number): Cell => {
+    // Search by the original projection, not its floating-point inverse.
+    let stop = first + 1;
+    let step = 1;
+    while (first + step < end && columnAt(first + step) === column) {
+      stop = first + step + 1;
+      step *= 2;
+    }
+    let high = Math.min(end, first + step);
+    while (stop < high) {
+      const mid = (stop + high) >>> 1;
+      if (columnAt(mid) === column) stop = mid + 1;
+      else high = mid;
+    }
+
+    const peaks = channels.map(() => ({ min: Infinity, max: -Infinity, minTime: 0, maxTime: 0 }));
+    const v = peaks[voltageV], a = peaks[currentA], w = peaks[powerW];
+    const t = peaks[temperatureC], wh = peaks[energyWh], ah = peaks[capacityAh];
+    for (let i = first; i < stop;) {
+      const row = samples.at(i)!;
+      const data = i + STAT_SAMPLES <= stop && row.sequence % STAT_SAMPLES === 0 && samples.scopeBlockAt(i);
+      if (data) {
+        const lastTime = samples.at(i + STAT_SAMPLES - 1)!.sampledAt!;
+        for (let j = 0; j < peaks.length; j++) {
+          const p = offsets[j], peak = peaks[j];
+          const min = data[p + 2], max = data[p + 3];
+          const lo = data[p + 8], hi = data[p + 9];
+          if (lo < row.sampledAt! || lo > lastTime || hi < row.sampledAt! || hi > lastTime) {
+            return readCell(view, column, first, stop);
+          }
+          // Rust statistics prefer -0 for min and +0 for max. Canvas uses
+          // strict comparisons: recover the first zero (both sign and time).
+          if ((min < peak.min && Object.is(min, -0)) || (max > peak.max && Object.is(max, 0))) {
+            for (let k = i; k < i + STAT_SAMPLES; k++) {
+              const sample = samples.at(k)!;
+              const value = sample[channels[j].key];
+              if (value === 0) { addPeak(peak, value, sample.sampledAt!); break; }
+            }
+          }
+          if (min < peak.min) { peak.min = min; peak.minTime = lo; }
+          if (max > peak.max) { peak.max = max; peak.maxTime = hi; }
+        }
+        i += STAT_SAMPLES;
+        continue;
+      }
+      // Direct field reads for the unaligned fragments. A gap requires the
+      // entire original column, including every point after the first break.
+      const time = row.sampledAt!;
+      if ((v && !addPeak(v, row.voltageV, time)) || (a && !addPeak(a, row.currentA, time))
+        || (w && !addPeak(w, row.powerW, time)) || (t && !addPeak(t, row.temperatureC, time))
+        || (wh && !addPeak(wh, row.energyWh, time)) || (ah && !addPeak(ah, row.capacityAh, time))) {
+        return readCell(view, column, first, stop);
+      }
+      i++;
+    }
+    return { column, sample: samples.at(first)!, length: stop - first, peaks };
+  };
+}
+
+function addPeak(peak: Peak, value: number | null | undefined, time: number): boolean {
+  if (value == null || !Number.isFinite(value)) return false;
+  if (value < peak.min) { peak.min = value; peak.minTime = time; }
+  if (value > peak.max) { peak.max = value; peak.maxTime = time; }
+  return true;
+}
+
 // The input contract is immutable samples, retained suffix + new batch. Compare
 // references only: sequence/time alone cannot identify a corrected reading.
 function retainedSamples(previous: ScopeTraceView, next: ScopeTraceView): number {
@@ -307,6 +388,7 @@ export class ScopeHistory {
     const old = reuse ? this.blocks : [];
     const blocks: Block[] = [];
     const columnAt = (index: number) => Math.floor((samples.at(index)!.sampledAt! - this.origin) / spanMs * (columns - 1));
+    const dense = reuse ? undefined : denseReader(next, columnAt);
     let prior = 0;
     let index = first;
     while (index < end) {
@@ -332,6 +414,10 @@ export class ScopeHistory {
             && index + cell.length <= end && (index + cell.length === end || columnAt(index + cell.length) !== column)) {
             cells.push(cell);
             index += cell.length;
+          } else if (dense) {
+            const fresh = dense(column, index);
+            cells.push(fresh);
+            index += fresh.length;
           } else {
             const lo = index++;
             while (index < end && columnAt(index) === column) index += 1;

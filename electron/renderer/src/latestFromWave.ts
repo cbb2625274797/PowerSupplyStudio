@@ -1,6 +1,8 @@
 import type { Telemetry, TelemetrySample } from '@shared/pss';
 import type { HostSnapshot } from './pageTypes';
 
+const readings = ['sequence', 'sampledAt', 'voltageV', 'currentA', 'powerW', 'temperatureC', 'outputOn', 'mode'] as const;
+
 // Wave batches can predate a statistics clear. The meter poll owns the counters
 // within one DP200 acquisition; wave points still drive the fast V/I display.
 export function latestFromWave(current: HostSnapshot, point: TelemetrySample | undefined, epoch: string): Telemetry | null {
@@ -13,5 +15,8 @@ export function latestFromWave(current: HostSnapshot, point: TelemetrySample | u
   const meter = current.latest;
   if (!point) return meter;
   if (meter?.workSeconds == null) return point;
-  return { ...point, workSeconds: meter.workSeconds, capacityAh: meter.capacityAh, energyWh: meter.energyWh };
+  // Compact points expose readings through prototype getters, not own keys.
+  const merged = { workSeconds: meter.workSeconds, capacityAh: meter.capacityAh, energyWh: meter.energyWh };
+  for (const key of readings) if (key in point) Reflect.set(merged, key, point[key]);
+  return merged as Telemetry;
 }

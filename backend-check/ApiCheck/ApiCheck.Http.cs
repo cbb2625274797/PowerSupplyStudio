@@ -97,6 +97,24 @@ internal static partial class Program
         Pass("OpenAPI routes match runtime methods and mutating operations declare Idempotency-Key");
     }
 
+    // A 50 ms UI tick can still be displaying the preceding 20 ms simulation
+    // sample after a successful manual change. Reproduce that skew without a
+    // real device, a wall-clock race or another write to the session.
+    private static async Task SimulationOutputSnapshot(PowerSupplyStudio.ViewModels.MainViewModel vm, bool enabled)
+    {
+        Check(vm.ApiSession is SimulatedSession sim && sim.OutputEnabled == enabled && !vm.IsReplaying,
+            "test requires a confirmed live simulation output");
+        var displayed = vm.OutputOn;
+        try
+        {
+            Put(vm, "_outputOn", !enabled);
+            var state = await new MainViewModelApiBackend(vm, hardwareEnabled: false).GetStateAsync(CancellationToken.None);
+            Check(state.OutputOn == enabled && vm.OutputOn != enabled,
+                "simulation readback must use the actual session switch, not an older display sample");
+        }
+        finally { Put(vm, "_outputOn", displayed); }
+    }
+
     private static async Task SimulationChecks(PowerSupplyStudio.ViewModels.MainViewModel vm, HttpClient http, string directory)
     {
         var state = await Send(http, "GET", "/api/v1/state");
@@ -121,12 +139,15 @@ internal static partial class Program
             && set.GetProperty("state").GetProperty("currentSetpoint").GetDouble() == 0.25, "simulation setpoint write/readback");
         var on = await Send(http, "PUT", "/api/v1/control/output", new { expectedSessionId = id, enabled = true });
         Check(on.GetProperty("state").GetProperty("outputOn").GetBoolean(), "simulation output confirmed");
+        await SimulationOutputSnapshot(vm, true);
         await Error(http, "POST", "/api/v1/control/emergency-stop", new { expectedSessionId = "malformed" }, 422, "invalid_request");
         await Error(http, "POST", "/api/v1/control/emergency-stop", new { expectedSessionId = Guid.NewGuid().ToString("N") }, 409, "stale_session");
         Check(vm.ApiSession is { OutputEnabled: true }, "malformed and stale emergency requests do not change output");
         var emergency = await Send(http, "POST", "/api/v1/control/emergency-stop", new { expectedSessionId = id });
         Check(emergency.GetProperty("outcome").GetString() == "confirmed"
             && !emergency.GetProperty("state").GetProperty("outputOn").GetBoolean(), "emergency shutdown cancels the current write path and confirms output off");
+        await SimulationOutputSnapshot(vm, false);
+        Pass("simulation ON/OFF snapshots ignore a stale UI timer sample after manual and emergency changes");
         var batch = await Send(http, "GET", "/api/v1/telemetry/samples?limit=32");
         Check(batch.GetProperty("samples").GetArrayLength() <= 32 && batch.GetProperty("sourceKind").GetString() == "simulation", "bounded simulated wave sample read");
         var epoch = batch.GetProperty("epoch").GetString();

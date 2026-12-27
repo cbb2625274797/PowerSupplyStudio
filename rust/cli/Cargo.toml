@@ -1,0 +1,23 @@
+[package]
+name = "dp200"
+version = "1.0.5"
+edition = "2024"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+chrono = "0.4"
+uuid = { version = "1", features = ["v4"] }
+httparse = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation", "Win32_System_Console", "Win32_System_Threading",
+    "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock",
+] }
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1

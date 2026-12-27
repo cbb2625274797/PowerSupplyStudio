@@ -65,7 +65,7 @@ function mount() {
     index, name: `组${index + 1}`, enabled: index !== 9, voltage: index + 6, current: 1.25,
   })).reverse() };
   const context = {
-    snapshot: { state, settings }, dp200: {}, canControl: true, canManualControl: true, hostAvailable: true,
+    snapshot: { state, settings }, pageReady: { settings: true }, dp200: {}, canControl: true, canManualControl: true, hostAvailable: true,
     isPreview: false, busyAction: null, canEmergencyStop: true,
     emergencyStop() { calls.push(['emergency']); },
     setPreviewSetpoint(pair) { calls.push(['preview', structuredClone(pair)]); },
@@ -446,4 +446,30 @@ test('recording exception does not extend to invalid sessions, disconnection, .N
     if (!('sessionId' in patch)) assert.ok(h.outputSwitch.disabled);
     assert.deepEqual(h.calls, []);
   }
+});
+
+test('last known local presets remain visible but cannot apply or save until refreshed', async () => {
+  const h = mount();
+  h.context.pageReady.settings = false;
+  h.render();
+  assert.equal(h.apply.length, 10);
+  assert.ok(h.apply.every(p => p.disabled));
+  assert.ok(h.field('编辑本地预设 01').disabled);
+  h.apply[0].onClick();
+  h.field('编辑本地预设 01').onClick();
+  h.context.pageReady.settings = true;
+  h.render();
+  h.click(h.field('编辑本地预设 01'));
+  h.edit('预设名称', '本地草稿');
+  h.context.pageReady.settings = false;
+  h.render();
+  assert.ok(h.button('保存本地预设').disabled);
+  h.button('保存本地预设').onClick();
+  assert.deepEqual(h.calls, []);
+  h.context.pageReady.settings = true;
+  h.render();
+  assert.equal(h.field('预设名称').value, '本地草稿');
+  h.click(h.button('保存本地预设'));
+  await h.finish();
+  assert.deepEqual(h.calls.map(([action, p]) => [action, p.name]), [['save', '本地草稿']]);
 });

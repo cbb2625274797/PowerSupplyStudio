@@ -190,7 +190,7 @@ async fn start(offline: bool) -> Result<()> {
     println!(
         "PSS_ELECTRON_BOOTSTRAP {}",
         json!({"endpoint":format!("http://{authority}"),"token":token,"desktopTools":false,"rustTools":true,
-            "logHistory":true,"compactWave":1,"managedSequence":!offline,"instanceId":reg.as_ref().map(|r|&r.id)})
+            "logHistory":true,"compactWave":1,"capturePlot":1,"managedSequence":!offline,"instanceId":reg.as_ref().map(|r|&r.id)})
     );
     io::stdout().flush()?;
     let app = axum::serve(server, app);

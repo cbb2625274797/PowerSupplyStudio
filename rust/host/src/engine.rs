@@ -2,6 +2,10 @@ use super::*;
 use config::{Config, Sim};
 use data::{Recorder, Replay};
 use http::Call;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 const HARDWARE_DISABLED: Error = Error(409, "hardware_disabled");
 const LOG_CAPACITY: usize = 1000;
 const LOG_PAGE: usize = 100;
@@ -10,6 +14,7 @@ pub enum Reply {
     Page(data::Page),
     Block(wave::Block),
     Pending(Value, trigger::Confirmation),
+    Discovery(tokio::sync::oneshot::Receiver<Result<Value>>),
 }
 impl Reply {
     pub fn into_json(self) -> Result<Value> {
@@ -20,11 +25,23 @@ impl Reply {
     }
 }
 const REFUSED: Error = Error(409, "not_controllable");
+const SCAN_FAILED: Error = Error(409, "operation_unconfirmed");
 struct Scan {
     startup: bool,
-    rx: mpsc::Receiver<Result<Vec<sdk::Device>>>,
+    stop: Option<DiscoveryReply>,
+    cancel: Arc<AtomicBool>,
+    worker: std::thread::JoinHandle<Result<Vec<sdk::Device>>>,
 }
-type Opening = mpsc::Receiver<Result<sdk::Session>>;
+// A manual POST keeps its own completion and absolute HTTP deadline. The
+// owner loop stays free to serve state reads; only it may install a new handle.
+struct DiscoveryReply {
+    tx: tokio::sync::oneshot::Sender<Result<Value>>,
+    expires: Instant,
+}
+struct Opening {
+    worker: std::thread::JoinHandle<Result<sdk::Session>>,
+    reply: Option<DiscoveryReply>,
+}
 pub struct Engine {
     pub interlock: http::Interlock,
     root: PathBuf,
@@ -236,9 +253,12 @@ impl Engine {
         }
     }
     fn session(&mut self) {
-        self.session = id();
-        self.interlock
-            .session(self.live().then_some(self.session.as_str()));
+        let next = id();
+        self.interlock.session(self.live().then_some(next.as_str()));
+        self.start_session(next);
+    }
+    fn start_session(&mut self, next: String) {
+        self.session = next;
         self.history = History::default();
         self.status = "就绪";
         if let Some(d) = &self.device {
@@ -271,6 +291,29 @@ impl Engine {
         // natural-completion restore or retry an ambiguous write on teardown.
         if self.run.is_some() && self.device.as_ref().is_none_or(|d| !d.uncertain) {
             let _ = self.stop_output(false);
+        }
+        // The interlock is stopped by the router. A late handle is dropped
+        // without publication. Keep the SDK loaded through its final close.
+        if let Some(opening) = self.opening.take() {
+            if !opening.worker.is_finished() {
+                eprintln!("PSS_ELECTRON_FLUSH connect");
+            }
+            drop(opening.worker.join());
+            if let Some(reply) = opening.reply {
+                let _ = reply.tx.send(Err(UNAVAILABLE));
+            }
+        }
+        if let Some(scan) = self.scanning.take() {
+            // The stop deadline bounds only the HTTP reply, not SDK cleanup.
+            // Discard late candidates instead of running discovery on exit.
+            scan.cancel.store(true, Ordering::Relaxed);
+            if !scan.worker.is_finished() {
+                eprintln!("PSS_ELECTRON_FLUSH scan");
+            }
+            if let Some(reply) = scan.stop {
+                let _ = reply.tx.send(Err(UNAVAILABLE));
+            }
+            drop(scan.worker.join());
         }
         self.detach("应用关闭");
         // Only shutdown waits for disk. A lost link must not block the next
@@ -589,14 +632,18 @@ impl Engine {
             return Err(HARDWARE_DISABLED);
         }
         self.ready()?;
-        let (tx, rx) = mpsc::channel();
-        std::thread::Builder::new()
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let worker = std::thread::Builder::new()
             .name("dp200-discovery".into())
-            .spawn(move || {
-                let _ = tx.send(sdk::scan());
-            })?;
+            .spawn(move || sdk::scan(|| flag.load(Ordering::Relaxed)))?;
         self.devices.clear();
-        self.scanning = Some(Scan { startup, rx });
+        self.scanning = Some(Scan {
+            startup,
+            cancel,
+            stop: None,
+            worker,
+        });
         Ok(())
     }
     fn auto_connect(&mut self) -> Result<()> {
@@ -610,51 +657,102 @@ impl Engine {
             }
             return Ok(());
         };
-        let gate = self.interlock.clone();
-        let hz = self.cfg.rate();
-        let ms = self.cfg.ms();
-        let (tx, rx) = mpsc::channel();
-        std::thread::Builder::new()
-            .name("dp200-connect".into())
-            .spawn(move || {
-                let _ = tx.send(sdk::Session::open(&device, hz, ms, gate));
-            })?;
-        self.opening = Some(rx);
+        self.begin_open(device, None)?;
         self.log("INFO", "发现唯一 DP200，正在连接并启动监控");
         Ok(())
     }
+    fn begin_open(&mut self, device: sdk::Device, reply: Option<DiscoveryReply>) -> Result<()> {
+        self.ready()?;
+        let gate = self.interlock.clone();
+        let hz = self.cfg.rate();
+        let ms = self.cfg.ms();
+        let worker = std::thread::Builder::new()
+            .name("dp200-connect".into())
+            .spawn(move || sdk::Session::open(&device, hz, ms, gate))?;
+        self.opening = Some(Opening { worker, reply });
+        Ok(())
+    }
+    fn finish_open(&mut self, opening: Opening) {
+        let Opening { worker, reply } = opening;
+        let result = worker.join().unwrap_or(Err(UNAVAILABLE));
+        if reply.as_ref().is_some_and(|r| r.tx.is_closed()) {
+            // The original manual request is gone. Drop even a successful
+            // late handle; there must be no ghost session or second attempt.
+            return;
+        }
+        let outcome = result.and_then(|device| {
+            // Do not rely solely on Tokio having polled the timeout yet.
+            if reply.as_ref().is_some_and(|r| Instant::now() >= r.expires) {
+                return Err(UNKNOWN);
+            }
+            self.ready()?;
+            let next = id();
+            self.interlock.try_session(Some(&next))?;
+            self.device = Some(device);
+            self.start_session(next);
+            Ok(())
+        });
+        if let Some(DiscoveryReply { tx, .. }) = reply {
+            let attached = outcome.is_ok();
+            let result = outcome.map(|()| self.receipt(None));
+            if tx.send(result).is_err() && attached {
+                self.close("手动连接请求已结束");
+            }
+        } else if outcome.is_err() {
+            self.log("WARN", "自动连接未确认，请手动选择设备");
+        }
+    }
+    fn receipt(&self, correlation: Option<&str>) -> Value {
+        json!({"operationId":Uuid::new_v4(),"sessionId":correlation.unwrap_or(&self.session),
+            "outcome":"confirmed","state":self.state()})
+    }
     fn discovery(&mut self) {
-        if let Some(scan) = &self.scanning {
-            let startup = scan.startup;
-            match scan.rx.try_recv() {
-                Ok(Ok(list)) => {
+        if let Some(scan) = &mut self.scanning {
+            // A stop suppresses auto-connect immediately, even if its HTTP
+            // caller leaves. Do not release the scan slot until the SDK ends.
+            if scan
+                .stop
+                .as_ref()
+                .is_some_and(|s| Instant::now() >= s.expires)
+                && let Some(stopped) = scan.stop.take()
+            {
+                let _ = stopped.tx.send(Err(SCAN_FAILED));
+            }
+            if scan.worker.is_finished() {
+                let Scan {
+                    startup,
+                    stop,
+                    worker,
+                    ..
+                } = self.scanning.take().unwrap();
+                let result = worker.join().unwrap_or(Err(SCAN_FAILED));
+                let success = result.is_ok();
+                if let Ok(list) = result {
                     self.devices = list;
-                    self.scanning = None;
                     self.log("INFO", "扫描完成");
                     if startup && self.auto_connect().is_err() {
                         self.log("WARN", "无法启动自动连接");
                     }
-                }
-                Err(mpsc::TryRecvError::Empty) => (),
-                _ => {
-                    self.scanning = None;
+                } else {
                     self.log("WARN", "设备扫描失败");
+                }
+                if let Some(stop) = stop {
+                    let response = if success {
+                        Ok(self.receipt(None))
+                    } else {
+                        Err(SCAN_FAILED)
+                    };
+                    let _ = stop.tx.send(response);
                 }
             }
         }
-        if let Some(opening) = &self.opening {
-            match opening.try_recv() {
-                Ok(Ok(d)) => {
-                    self.opening = None;
-                    self.device = Some(d);
-                    self.session();
-                }
-                Err(mpsc::TryRecvError::Empty) => (),
-                _ => {
-                    self.opening = None;
-                    self.log("WARN", "自动连接未确认，请手动选择设备");
-                }
-            }
+        if self
+            .opening
+            .as_ref()
+            .is_some_and(|o| o.worker.is_finished())
+        {
+            let opening = self.opening.take().unwrap();
+            self.finish_open(opening);
         }
     }
     // The read-only preset path may drain the monitor between SDK calls. Keep
@@ -879,6 +977,7 @@ impl Engine {
             query: _,
             body: b,
             replay,
+            expires,
         } = c;
         let mut confirmation = None;
         let mut correlation = None;
@@ -967,8 +1066,9 @@ impl Engine {
             ("DESKTOP", ["wave-block"]) => {
                 return wave::Block::live(&self.history, &b).map(Reply::Block);
             }
-            ("DESKTOP", ["capture-block"]) => {
-                return wave::Block::capture(&self.trigger, &b).map(Reply::Block);
+            ("DESKTOP", ["capture-block" | "capture-plot"]) => {
+                return wave::Block::capture(&self.trigger, &b, path == "capture-plot")
+                    .map(Reply::Block);
             }
             ("DESKTOP", ["log-page"]) => return self.log_page(&b).map(Reply::Json),
             ("DESKTOP", ["clear-host-logs"]) => {
@@ -1183,16 +1283,17 @@ impl Engine {
                     return Err(HARDWARE_DISABLED);
                 }
                 if let Some(scan) = &mut self.scanning {
-                    // SDK discovery is a bounded blocking call. Disable auto-connect
-                    // immediately; never report stopped while the SDK is still scanning.
-                    scan.startup = false;
-                    match scan.rx.recv_timeout(Duration::from_secs(6)) {
-                        Ok(Ok(list)) => {
-                            self.devices = list;
-                            self.scanning = None;
-                        }
-                        _ => return Err(Error(409, "operation_unconfirmed")),
+                    if scan.stop.is_some() {
+                        return Err(BUSY);
                     }
+                    scan.startup = false;
+                    scan.cancel.store(true, Ordering::Relaxed);
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    scan.stop = Some(DiscoveryReply {
+                        tx,
+                        expires: expires.min(Instant::now() + Duration::from_secs(6)),
+                    });
+                    return Ok(Reply::Discovery(rx));
                 }
             }
             ("POST", ["ble", "connect"]) => {
@@ -1208,10 +1309,9 @@ impl Engine {
                     .iter()
                     .find(|d| d.address.eq_ignore_ascii_case(address))
                     .ok_or(Error(409, "stale_device"))?;
-                let device =
-                    sdk::Session::open(d, self.cfg.rate(), self.cfg.ms(), self.interlock.clone())?;
-                self.device = Some(device);
-                self.session();
+                let (reply, completion) = tokio::sync::oneshot::channel();
+                self.begin_open(d.clone(), Some(DiscoveryReply { tx: reply, expires }))?;
+                return Ok(Reply::Discovery(completion));
             }
             ("POST", ["ble", "disconnect"]) => {
                 session_body()?;
@@ -1244,7 +1344,7 @@ impl Engine {
             }
             _ => return Err(NOT_FOUND),
         }
-        let mut response = json!({"operationId":Uuid::new_v4(),"sessionId":correlation.as_deref().unwrap_or(&self.session),"outcome":"confirmed","state":self.state()});
+        let mut response = self.receipt(correlation.as_deref());
         response
             .as_object_mut()
             .unwrap()
@@ -1275,6 +1375,7 @@ pub(crate) mod tests {
     }
     fn session_call(e: &mut Engine, method: &str, path: &str) -> Result<Value> {
         e.dispatch(Call {
+            expires: Instant::now() + Duration::from_secs(18),
             method: method.into(),
             path: path.into(),
             query: Default::default(),
@@ -1425,6 +1526,7 @@ pub(crate) mod tests {
         }
         let http = |e: &mut Engine, n: &str| {
             e.dispatch(Call {
+                expires: Instant::now() + Duration::from_secs(18),
                 method: "GET".into(),
                 path: "logs".into(),
                 query: HashMap::from([("limit".into(), n.to_owned())]),
@@ -1440,6 +1542,7 @@ pub(crate) mod tests {
         assert_eq!(rows[0].as_object().unwrap().len(), 3);
         assert_eq!(page(&e, end)["entries"], json!([]));
         e.dispatch(Call {
+            expires: Instant::now() + Duration::from_secs(18),
             method: "DESKTOP".into(),
             path: "clear-host-logs".into(),
             query: Default::default(),
@@ -1463,6 +1566,7 @@ pub(crate) mod tests {
             let sid = e.session.clone();
             let mut turns = 0;
             let call = Call {
+                expires: Instant::now() + Duration::from_secs(18),
                 method: "GET".into(),
                 path: "dp200/presets".into(),
                 query: HashMap::from([("expectedSessionId".into(), sid.clone())]),
@@ -1668,6 +1772,7 @@ pub(crate) mod tests {
         e.device.as_mut().unwrap().pause().unwrap();
         read_error(-4);
         let result = e.dispatch(Call {
+            expires: Instant::now() + Duration::from_secs(18),
             method: "DESKTOP".into(),
             path: "resume-measure".into(),
             query: Default::default(),
@@ -1677,5 +1782,173 @@ pub(crate) mod tests {
         assert!(result.is_err());
         assert!(!e.live());
         assert_eq!(write_count(), 0);
+    }
+
+    fn simulate_open(
+        e: &mut Engine,
+        res: Result<sdk::Session>,
+    ) -> tokio::sync::oneshot::Receiver<Result<Value>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        e.opening = Some(Opening {
+            worker: std::thread::spawn(move || res),
+            reply: Some(DiscoveryReply {
+                tx,
+                expires: Instant::now() + Duration::from_secs(18),
+            }),
+        });
+        rx
+    }
+    fn await_install(e: &mut Engine) {
+        let started = Instant::now();
+        while e.opening.is_some() {
+            e.discovery();
+            assert!(started.elapsed() < Duration::from_secs(3));
+            std::thread::yield_now();
+        }
+    }
+    #[test]
+    fn manual_open_only_confirms_an_installed_session() {
+        let mut e = Engine::new(std::env::temp_dir().join(id()), true);
+        let mut rx = simulate_open(&mut e, Ok(fake()));
+        assert_eq!(e.ready(), Err(BUSY));
+        assert_eq!(e.state()["isBusy"], true);
+        assert!(!e.live());
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        await_install(&mut e);
+        let result = rx.blocking_recv().unwrap().unwrap();
+        assert!(e.live());
+        assert_eq!(result["sessionId"], e.session);
+        assert_eq!(result["outcome"], "confirmed");
+        assert_eq!(result["state"]["isBusy"], false);
+        assert_eq!(result["state"]["isConnected"], true);
+    }
+    #[test]
+    fn manual_open_propagates_specific_error_without_session() {
+        let mut e = Engine::new(std::env::temp_dir().join(id()), true);
+        let reason = Error(409, "stale_device");
+        let rx = simulate_open(&mut e, Err(reason));
+        await_install(&mut e);
+        assert_eq!(rx.blocking_recv().unwrap(), Err(reason));
+        assert_eq!(e.ready(), Ok(()));
+        assert_eq!(e.session, "none");
+    }
+    #[test]
+    fn abandoned_open_drops_success_without_install_or_retry() {
+        let mut e = Engine::new(std::env::temp_dir().join(id()), true);
+        drop(simulate_open(&mut e, Ok(fake())));
+        await_install(&mut e);
+        assert!(!e.live());
+        assert_eq!(e.ready(), Ok(()));
+        assert_eq!(e.session, "none");
+    }
+    #[test]
+    fn expired_manual_open_is_rejected_even_if_http_has_not_polled_again() {
+        let mut e = Engine::new(std::env::temp_dir().join(id()), true);
+        let rx = simulate_open(&mut e, Ok(fake()));
+        e.opening.as_mut().unwrap().reply.as_mut().unwrap().expires = Instant::now();
+        await_install(&mut e);
+        assert_eq!(rx.blocking_recv().unwrap(), Err(UNKNOWN));
+        assert!(!e.live());
+        assert_eq!(e.session, "none");
+    }
+    #[test]
+    fn shutdown_cannot_adopt_an_opening_handle() {
+        let mut e = Engine::new(std::env::temp_dir().join(id()), true);
+        let rx = simulate_open(&mut e, Ok(fake()));
+        e.interlock.stop();
+        e.shutdown();
+        assert_eq!(rx.blocking_recv().unwrap(), Err(UNAVAILABLE));
+        assert!(!e.live());
+        assert!(e.opening.is_none());
+    }
+
+    #[test]
+    fn shutdown_drains_startup_scan_past_stop_deadline() {
+        let mut e = Engine::new(std::env::temp_dir().join(id()), true);
+        let (released, done) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        e.scanning = Some(Scan {
+            startup: true,
+            cancel: cancel.clone(),
+            stop: None,
+            worker: std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(6250));
+                released.send(cancel.load(Ordering::Relaxed)).unwrap();
+                Ok(vec![])
+            }),
+        });
+        e.interlock.stop();
+        e.shutdown();
+        assert_eq!(done.try_recv(), Ok(true));
+        assert!(e.scanning.is_none() && e.opening.is_none());
+        assert!(!e.live());
+    }
+
+    #[test]
+    fn scan_stop_does_not_confirm_early_or_block_state_and_never_reenables_startup() {
+        for outcome in ["ok", "failed", "timeout", "abandoned"] {
+            let mut e = Engine::new(std::env::temp_dir().join(id()), true);
+            // Gate a fake worker instead of loading the SDK.
+            let (tx, rx) = mpsc::channel();
+            e.scanning = Some(Scan {
+                startup: true,
+                cancel: Arc::default(),
+                worker: std::thread::spawn(move || rx.recv().unwrap()),
+                stop: None,
+            });
+            e.offline = false;
+            let stop = || Call {
+                expires: Instant::now() + Duration::from_secs(18),
+                method: "POST".into(),
+                path: "ble/scan/stop".into(),
+                body: json!({}),
+                query: Default::default(),
+                replay: None,
+            };
+            let Reply::Discovery(mut reply) = e.dispatch(stop()).unwrap() else {
+                panic!()
+            };
+            assert_eq!(e.state()["isScanning"], true);
+            assert!(!e.scanning.as_ref().unwrap().startup);
+            assert!(e.scanning.as_ref().unwrap().cancel.load(Ordering::Relaxed));
+            assert_eq!(e.dispatch(stop()).and_then(Reply::into_json), Err(BUSY));
+            e.discovery();
+            assert!(matches!(
+                reply.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+            if outcome == "timeout" {
+                e.scanning.as_mut().unwrap().stop.as_mut().unwrap().expires = Instant::now();
+                e.discovery();
+                assert_eq!(reply.try_recv(), Ok(Err(SCAN_FAILED)));
+                assert!(e.scanning.is_some());
+                assert_eq!(e.ready(), Err(BUSY));
+            } else if outcome == "abandoned" {
+                reply.close();
+            }
+            tx.send(if outcome == "failed" {
+                Err(UNAVAILABLE)
+            } else {
+                Ok(vec![])
+            })
+            .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while e.scanning.is_some() {
+                assert!(Instant::now() < deadline);
+                e.discovery();
+                std::thread::yield_now();
+            }
+            assert!(e.opening.is_none());
+            if outcome == "ok" {
+                let value = reply.blocking_recv().unwrap().unwrap();
+                assert_eq!(value["state"]["isScanning"], false);
+                assert_eq!(value["outcome"], "confirmed");
+            } else if outcome == "failed" {
+                assert_eq!(reply.blocking_recv().unwrap(), Err(SCAN_FAILED));
+            }
+        }
     }
 }

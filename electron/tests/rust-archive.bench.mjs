@@ -1,9 +1,9 @@
-// node electron/tests/rust-archive.bench.mjs <migration3.exe> <migration4.exe> [rounds=3]
+// node electron/tests/rust-archive.bench.mjs <previous-host.exe> <next-host.exe> [rounds=3]
 // Windows x64 + MSVC. Absolute Rust host paths only. All fixtures are retained.
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { copyFileSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync } from 'node:fs';
-import { get as httpGet } from 'node:http';
+import { Agent, get as httpGet } from 'node:http';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -22,10 +22,13 @@ function check(ok, reason) {
 }
 class CheckFailure extends Error {}
 
-// Direct IPv4 socket, no global agent, proxy, redirects, retries or request logging.
-function reader(port, token) {
+// A private two-connection pool per host keeps both polls concurrent. Avoid
+// measuring a new TCP handshake on every GET: on Windows we observed the
+// Node test runner itself exit during TCP connect.
+// No global agent, proxy, redirects, retries or request logging.
+function reader(port, token, agent, sockets) {
   return path => new Promise((resolve, reject) => {
-    const req = httpGet({ host: '127.0.0.1', port, path: '/api/v1/' + path, agent: false,
+    const req = httpGet({ host: '127.0.0.1', port, path: '/api/v1/' + path, agent,
       signal: AbortSignal.timeout(15000), headers: { Authorization: 'Bearer ' + token } }, res => {
       let body = '';
       res.setEncoding('utf8');
@@ -38,6 +41,7 @@ function reader(port, token) {
         } catch (error) { reject(error); }
       });
     });
+    req.on('socket', socket => sockets.add(socket));
     req.on('error', reject);
   });
 }
@@ -112,6 +116,8 @@ async function run(home, exe) {
   const env = { SystemRoot, PATH: join(SystemRoot, 'System32'), LOCALAPPDATA: cwd, APPDATA: cwd,
     USERPROFILE: cwd, HOME: cwd, TEMP: cwd, TMP: cwd };
   // --no-hardware chooses an unpredictable empty root instead of this seeded profile.
+  const agent = new Agent({ keepAlive: true, maxSockets: 2, maxFreeSockets: 2 });
+  const sockets = new Set();
   phase = 'bootstrap';
   const started = now();
   const host = spawn(exe, ['--electron-host'], { cwd, windowsHide: true, env, stdio: ['pipe', 'pipe', 'ignore'] });
@@ -136,12 +142,15 @@ async function run(home, exe) {
     const reg = JSON.parse(raw);
     check(reg.pid === host.pid && reg.instanceId === instanceId && reg.port === port &&
       !raw.includes(token) && !('token' in reg), 'runtime registration mismatch');
-    const get = reader(port, token);
+    const get = reader(port, token, agent, sockets);
     phase = 'state and capture visibility';
     metrics = { bootstrapMs, ...await measure(get, started) };
     phase = 'capture pagination';
     await verifyPages(get);
+    check(sockets.size === 2, 'expected two reusable connections for concurrent polls');
+    metrics.sockets = sockets.size;
   } finally {
+    agent.destroy();
     const stopping = now();
     host.stdin.end();
     const force = setTimeout(() => {

@@ -16,16 +16,17 @@ app.setPath('downloads', home);
 const windows = [];
 // Observe the actual renderer polls without creating a second consumer.
 const compatibility = process.env.PSS_COMPAT_TEST;
+const jsonWire = compatibility && compatibility !== 'compact-rust';
 let reads = 0;
 let wave;
 const handle = ipcMain.handle;
 ipcMain.handle = function (channel, listener) {
-  if (channel !== (compatibility ? 'pss:get-samples' : 'pss:get-wave-block')) return handle.call(this, channel, listener);
+  if (channel !== (jsonWire ? 'pss:get-samples' : 'pss:get-wave-block')) return handle.call(this, channel, listener);
   ipcMain.handle = handle;
   return handle.call(this, channel, async (event, ...args) => {
     const read = ++reads;
     const batch = await listener(event, ...args);
-    if (event.sender === windows[0]?.webContents && (compatibility ? batch.samples.length : batch.count)) {
+    if (event.sender === windows[0]?.webContents && (jsonWire ? batch.samples.length : batch.count)) {
       wave = { read, epoch: batch.epoch, sequence: batch.nextCursor - 1 };
     }
     return batch;
@@ -73,7 +74,15 @@ async function checkNavigation(run, sessionId) {
       return wave.sequence > (previous?.sequence ?? -1) && wave;
     }, label + ': new renderer samples');
     await until(() => run('!!document.querySelector(".topbar-link-connected")'), label + ' connected');
-    checkpoints.push({ page: label, sequence: current.sequence });
+    const checkpoint = { page: label, sequence: current.sequence };
+    if (label === '系统') {
+      const expected = compatibility === 'net10' ? '桌面版' : compatibility === 'legacy-rust'
+        ? 'Rust 候选版 · 迁移 3' : compatibility === 'compact-rust' ? 'Rust 候选版 · 迁移 4' : 'Rust 候选版 · 迁移 5';
+      const version = await run('document.querySelector(".system-version-row strong")?.textContent.trim()');
+      assert.equal(version, '1.0.5 · ' + expected);
+      checkpoint.version = version;
+    }
+    checkpoints.push(checkpoint);
     previous = current;
   }
   return checkpoints;
@@ -180,8 +189,9 @@ async function check(main) {
     return s.connection.hostBridge === 'ready' && s;
   }, 'Rust bootstrap');
   if (compatibility) {
-    assert.equal(!!initial.rustTools, compatibility === 'legacy-rust');
-    assert.ok(!initial.compactWave && !initial.isScanning && initial.sourceKind === 'none');
+    assert.equal(!!initial.rustTools, compatibility !== 'net10');
+    assert.equal(!!initial.compactWave, compatibility === 'compact-rust');
+    assert.ok(!initial.isScanning && initial.sourceKind === 'none');
     assert.ok((await run('window.pss.startSimulation()')).ok);
     const sim = await run('window.pss.getState()');
     assert.equal(sim.sourceKind, 'simulation');

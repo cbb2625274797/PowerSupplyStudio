@@ -9,6 +9,14 @@
 - 回退前确认面板上的实际输出，停止需要停止的任务，退出候选版后打开原 .NET 客户端。退出或断开手动会话不等于关断输出。两个版本不共享活动会话，不能在运行时切换。
 - Rust 本地目录为 `%LOCALAPPDATA%\PowerSupplyStudio-Rust`。没有 `settings.rust.json` 时尝试读取原目录 `PowerSupplyStudio\settings.json` 中的兼容偏好（不写设备），之后的设置保存到 Rust 目录。可读取原目录的兼容 CSV 和触发档案，新数据只写 Rust 目录；切回旧版不会自动导入新文件。实例发现仍使用原应用的 runtime 目录。
 
+## 迁移 5：连接响应、按页订阅、长窗口和原生客户端
+
+- **连接与停止扫描**：手动连接和启动自动连接共用一个后台打开槽。等待 SDK 时 `GET /api/v1/state` 仍可返回 `isBusy=true`。只有设备线程成功接管句柄后才确认连接。请求接收端已关闭、超过 18 秒期限或正在停机时丢弃迟到的句柄，不自动重开。按钮传递明确的开始或停止意图；扫描已结束时，迟到的停止操作不会反过来启动新扫描。收到停止请求后不再自动连接；在 USB、BLE 各次 SDK 调用之间检查取消，已打开的扫描句柄仍须关闭。停止请求最多等 6 秒，未确认时保留扫描槽，直到 SDK 结束才允许再次扫描。退出和重启会等待扫描或建链线程真正结束。Electron 收到 `PSS_ELECTRON_FLUSH scan` 或 `connect` 后将强制结束前的宽限延至 25 秒，触发档案收尾独立延至 60 秒。请求强制结束不等于子进程退出，未收到关闭事件前不会启动替代宿主。此优化不缩短物理建链时间，也没有并行化设备写事务。
+- **切页与恢复**：状态、仪表和采集游标与页面生命周期分离。设备、回放文件、自动化、触发和设置按页读取；各流失败独立处理，换页、换会话和回放切换使旧结果失效。本页的草稿、设备和文件选择可以跨会话保留，但须收到当前会话的新结果才重新允许操作；失效目标不会改选列表首项。状态或仪表请求失败时锁定普通操作，保留已知会话的紧急关断入口。回放与实时采集切换时，状态和波形的新一代数据相互核对；不会把上一来源的曲线标成当前实时读数。手动暂停的历史画面仍按用户选择冻结。
+- **历史与波形**：大批量原始双精度样本以 512 点页保存，常态小批量共用只追加的缓冲区。暂停快照不会被实时尾页覆盖。Canvas 长窗口按投影列聚合，整块复用 128 点摘要，边界、断点与失效摘要逐点计算；WebGL2 标准通道直接从紧凑页生成上传数据，仍先以双精度减去时间/数值原点。保留 JSON、缺少摘要和非标准通道路径。
+- **触发预览**：握手同时声明 `compactWave: 1` 和 `capturePlot: 1` 后，可使用只读私有 `capture-plot`。一行四个 `f64`（UTC 毫秒、V、A、W），每页最多 16384 点；实时页、完整档案和公共 JSON 不裁列。迁移 4 仍走八列 `capture-block`，更早的宿主走 JSON。单次预览不混合格式，失败后不自动重复整批读取。
+- **随包客户端**：[rust/cli](../cli/README.md) 实现全部 50 条 API 操作与 `inspect`，与宿主共用拒绝嵌套重复键的 JSON 解析器。公开 API 仍为 1.4.0；契约补记原有的可选统计秒数与已恢复档案的回放来源，未增加回放控制权限。
+
 ## 迁移 4：波形与触发档案
 
 - **传输**：启动握手 `compactWave: 1` 表示支持私有只读命令 `wave-block`（最多 8192 点）和 `capture-block`（最多 16384 点）。每条 `PSS_ELECTRON_BLOCK` 控制行后是指定字节数的小端二进制载荷（最大 1 MiB），不能整流按文本或换行分割。非波形工具仍用原来的逐行 JSON。两类命令只读当前缓存；实时环只复制本页及最多 127 个分块前缀，档案用 `Arc` 共享不可变数据，编码和统计在管道线程上执行，不增加 SDK 查询、不改变急停优先级。50 项 HTTP 契约、JSON 字段及每页 2000 点上限不变。
@@ -54,16 +62,19 @@ BLE 仪表的自动、5 Hz、10 Hz 三档均按 200 ms 间隔请求合并查询�
 
 ## 构建和离线验证
 
-从仓库根的 x64 MSVC 开发终端执行。需要 Rust（支持 edition 2024 的当前 MSVC 工具链）、Windows SDK、Node.js 及项目 Electron 依赖；打包还需 Windows x64 Python 3.11+ 和 PyInstaller 6.19.0。依赖已缓存时可设 `CARGO_NET_OFFLINE=true`。
+从仓库根的 x64 MSVC 开发终端执行。需要 Rust（支持 edition 2024 的当前 MSVC 工具链）、Windows SDK、Node.js 及项目 Electron 依赖；独立 Rust 包不需要 .NET、Python 或 PyInstaller。依赖已缓存时可设 `CARGO_NET_OFFLINE=true`。
 
 ```powershell
 cargo fmt --manifest-path rust/host/Cargo.toml -- --check
+cargo fmt --manifest-path rust/cli/Cargo.toml -- --check
 cd electron
 npm ci  # 首次安装依赖
 npm run typecheck
 npm test
 npm run test:rust         # 单测 + 无硬件子进程的回环 API
 npm run test:rust:ble     # MSVC 编译假 SDK，故障注入
+npm run test:rust:connect # 手动连接与停止扫描不阻塞状态读取
+npm run test:rust:cli     # 隔离的真实 CLI 进程、假 BLE 与 USB SDK
 npm run package:win:rust  # 只生成新目录，不覆盖 .NET 包或桌面快捷方式
 ```
 
@@ -73,16 +84,42 @@ npm run package:win:rust  # 只生成新目录，不覆盖 .NET 包或桌面快�
 # 当前目录仍为 electron，替换成构建日志中 Verified Rust directory 的路径
 $dir = '完整路径\win-unpacked'
 $hostExe = Join-Path $dir 'resources\backend\PowerSupplyStudio.exe'
+$client = Join-Path $dir 'resources\backend\skills\dp200-studio\bin\dp200.exe'
+node tests/rust-cli.check.mjs $hostExe $client
+node tests/rust-usb.check.mjs $hostExe $client
+node tests/rust-navigation.check.mjs $dir
+node tests/rust-navigation.check.mjs $dir --switch-stress  # 6 页 × 20 轮，同时注入三次读故障
+node tests/rust-navigation.check.mjs $dir --quit-opening
+node tests/rust-navigation.check.mjs $dir --restart-quit
+node tests/rust-navigation.check.mjs $dir --quit-scan
+node tests/rust-navigation.check.mjs $dir --restart-scan
+node tests/rust-navigation.check.mjs $dir --stop-scan
 node tests/rust-ble.check.mjs $hostExe
 node tests/rust-ble.check.mjs $hostExe 60000 intermittent
 node tests/rust-electron.check.mjs $dir
 node tests/rust-electron.check.mjs $dir --fake-ble-test
+node tests/rust-electron.check.mjs $dir --scope-test
+node tests/rust-electron.check.mjs $dir --scope-test --allow-gpu
+# 暂停时替换整段历史，分别检查两种渲染路径；实际后端以报告中的 renderer 为准
+node tests/rust-electron.check.mjs $dir --scope-wrap-test
+node tests/rust-electron.check.mjs $dir --scope-wrap-test --allow-gpu
 # 在同一源码构建的包中对照两种传输，生成 40 万点回放并逐字段比较
 node tests/rust-electron.check.mjs $dir --wave-test 7
-# 另用上一次迁移 3 的完整目录交替测冷启动和触发预览
-$old = '迁移3完整路径\win-unpacked'
-node tests/rust-archive.bench.mjs "$old\resources\backend\PowerSupplyStudio.exe" $hostExe 7
-node tests/rust-wave-ui.bench.mjs $old $dir 7
+# 与迁移 4 的完整目录交替测建链期间的状态请求、档案恢复和真实页面预览
+$old = '迁移4完整路径\win-unpacked'
+$oldHost = Join-Path $old 'resources\backend\PowerSupplyStudio.exe'
+node tests/rust-connect.check.mjs $hostExe $oldHost 7
+node tests/rust-archive.bench.mjs $oldHost $hostExe 7
+node tests/rust-wave-ui.bench.mjs $old $dir 7 --m5
+node tests/rust-electron.check.mjs $dir --compat-test $old --m4
+# .NET 10 或迁移 3 的完整旧包使用 --compat-test $older，不加 --m4
+node --expose-gc tests/packed-history.bench.mjs 5 bulk
+node --expose-gc tests/packed-history.bench.mjs 5 live
+node --expose-gc tests/packed-history.bench.mjs 7 webgl  # CPU 缓冲准备；逐字节核对上传，不测 GPU 帧率
 ```
 
-假 SDK 只放在新的临时目录，配合同一份宿主 EXE 的副本使用。不导入真实设备库，不修改发布目录或用户配置。覆盖单次错误、异常仪表/波形、仅波形、静默后恢复、持续失联、监控停滞与重启失败。长测 `intermittent` 在同一 100 Hz 波形会话中第 3、14、48 秒分别注入 -3、-7、-8；这些是测试输入，不是对历史掉线原因的推断。Electron 联调另检查每组预设延迟 350 ms 时的状态响应与新波形、切页、配置读取次数、会话与历史 epoch、过期时禁用普通控制、恢复与最终 -4。以上均不能替代真机 BLE 稳定性验证。
+`--scope-wrap-test` 使用 100 万行合成回放（含 1 行未来占位），暂停在最初 40 万点上，核对六通道末值与游标冻结。其后 599999 点覆盖原窗口，落后游标应只报告一次覆盖缺口，首次读取则从保留区最早一点开始。对剩余 40 万点按 200 页逐点校对 JSON、紧凑数据与已知输入，恢复跟随后确认已切到新的末值。这里的覆盖不是设备丢包。
+
+档案基准在每个新宿主中并发轮询状态和档案列表，使用本次实例独享的两条回环连接，分页核验后关闭；不跨实例复用，不重试失败的请求。不要直接与早期逐请求新建连接的耗时相减。
+
+假 SDK 只放在新的临时目录，配合同一份宿主 EXE 的副本使用。不导入真实设备库，不修改发布目录或用户配置。覆盖单次错误、异常仪表/波形、仅波形、静默后恢复、持续失联、监控停滞与重启失败。长测 `intermittent` 在同一 100 Hz 波形会话中第 3、14、48 秒分别注入 -3、-7、-8；这些是测试输入，不是对历史掉线原因的推断。`--switch-stress` 在隐藏的发行包副本中通过真实页面点击切换，约每 500 ms 一次，在相同的时间点附近注入相同读故障，并核对原会话、连续波形游标、零上报丢样及仅一次连接与收尾。Electron 联调另检查每组预设延迟 350 ms 时的状态响应与新波形、切页、配置读取次数、会话与历史 epoch、过期时禁用普通控制、恢复与最终 -4。以上均不能替代真机 BLE 稳定性验证。

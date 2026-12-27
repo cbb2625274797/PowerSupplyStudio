@@ -80,9 +80,11 @@ interface HostBootstrapCredentials {
   instanceId: string | null;
   diagPipe: string | null;
   rustTools: boolean;
+  rustMigration?: AppState['rustMigration'];
   logHistory?: RustLogHistory;
   managedSequence?: boolean;
   compactWave?: boolean;
+  capturePlot?: boolean;
   pipeBroken?: boolean;
 }
 
@@ -325,11 +327,13 @@ class HttpHostBridge implements HostBridge {
   async getSettings(): Promise<SystemSettings> {
     const [settings, state] = await Promise.all([this.request('/api/v1/settings'), this.request('/api/v1/state')]);
     const result = record(settings);
+    const validRate = (value: unknown) => value === 0 || value === 1 || value === 2;
+    if (!validRate(result.meterIndex) || !validRate(result.waveIndex)) throw new Error('采集档位无效，请重新读取。');
     const current = mapState(state);
     this.state = current;
     return {
       voltageSetpoint: Number(result.voltageSetpoint), currentSetpoint: Number(result.currentSetpoint),
-      meterIndex: Number(result.meterIndex), waveIndex: Number(result.waveIndex),
+      meterIndex: result.meterIndex, waveIndex: result.waveIndex,
       presets: (Array.isArray(result.presets) ? result.presets : []) as SystemSettings['presets'],
       sampleRateHz: Number.isFinite(Number((state as Record<string, unknown>).sampleRateHz)) ? Number((state as Record<string, unknown>).sampleRateHz) : null,
       transport: current.connection.mode === 'connected' ? String((state as Record<string, unknown>).transport ?? '') || null : null,
@@ -497,8 +501,17 @@ class HttpHostBridge implements HostBridge {
       case 'save-trigger-config': return this.mutate('/api/v1/trigger/config', 'PUT', action.config);
       case 'arm-trigger': return this.mutate(`/api/v1/trigger/${action.enabled ? 'arm' : 'disarm'}`, 'POST', { expectedSessionId: this.session() });
       case 'scan-devices': {
-        const state = await this.getState();
-        return this.mutate(`/api/v1/ble/scan/${state.isScanning ? 'stop' : 'start'}`, 'POST', {});
+        // Scan may have finished between the last render and this click.
+        // A stale stop must never initiate another discovery (or vice versa).
+        if (typeof this.state?.isScanning !== 'boolean' || this.state.isScanning === action.enabled)
+          throw new Error('扫描状态已变化，未执行操作，请刷新状态。');
+        const path = action.enabled ? '/api/v1/ble/scan/start' : '/api/v1/ble/scan/stop';
+        const result = record(await this.request(path, 'POST', {}, true));
+        const after = result.state ? mapState(result.state) : null;
+        if (result.outcome !== 'confirmed' || after?.isScanning !== action.enabled)
+          throw new Error('扫描操作未确认，请核对当前状态。未自动重试。');
+        this.state = after;
+        return { ok: true, message: '宿主已确认扫描状态。', commandSent: true };
       }
       case 'connect-device': return this.mutate('/api/v1/ble/connect', 'POST', { address: action.address });
       case 'disconnect-device': return this.mutate('/api/v1/ble/disconnect', 'POST', { expectedSessionId: this.session() });
@@ -588,7 +601,7 @@ class HostController {
       },
     );
     child.stdout?.on('data', (chunk: Buffer) => { if (this.child === child) reader.push(chunk); });
-    // Never forward raw stderr. Only stopChild recognises two fixed shutdown markers.
+    // Never forward raw stderr. Only stopChild recognises fixed shutdown markers.
     child.stderr?.on('data', () => undefined);
     child.once('spawn', () => {
       if (this.child !== child) return;
@@ -704,9 +717,18 @@ class HostController {
       const diagPipe = typeof record.diagPipeName === 'string' && /^PowerSupplyStudio\.Diag\.\d+$/.test(record.diagPipeName)
         ? record.diagPipeName : null;
       this.bootstrap = { endpoint: endpoint.toString(), token: record.token, desktopTools: record.desktopTools === true, instanceId, diagPipe, rustTools: record.rustTools === true };
-      if (this.bootstrap.rustTools && record.compactWave === 1) this.bootstrap.compactWave = true;
+      if (this.bootstrap.rustTools && record.compactWave === 1) {
+        this.bootstrap.compactWave = true;
+        this.bootstrap.capturePlot = record.capturePlot === 1;
+      }
       if (this.bootstrap.rustTools && record.logHistory === true) this.bootstrap.logHistory = new RustLogHistory();
       if (this.bootstrap.rustTools && record.managedSequence === true) this.bootstrap.managedSequence = true;
+      // Identify the paired host once. A later JSON fallback may disable
+      // binary reads or history, but does not replace the running version.
+      if (this.bootstrap.rustTools) {
+        this.bootstrap.rustMigration = this.bootstrap.capturePlot ? 5 : this.bootstrap.compactWave ? 4
+          : this.bootstrap.logHistory ? 3 : 2;
+      }
       this.bridge = new HttpHostBridge(this.bootstrap);
       this.autoRestartAttempts = 0;
       this.processExited = false;
@@ -721,7 +743,7 @@ class HostController {
     if (!child || child.exitCode !== null) return;
     await new Promise<void>((resolve) => {
       let settled = false;
-      let saving = false;
+      let saving = false, discovering = false, forcing = false;
       let saveFailed = false;
       let tail = '';
       const finish = () => {
@@ -729,6 +751,7 @@ class HostController {
         settled = true;
         globalThis.clearTimeout(forceCloseTimer);
         child.stderr?.off('data', onShutdown);
+        child.off('error', force);
         if (saveFailed) {
           const body = '部分触发档案未能确认保存，请检查磁盘空间和捕获目录。';
           console.warn(body);
@@ -739,17 +762,29 @@ class HostController {
         resolve();
       };
       const force = () => {
-        if (settled) return;
+        if (settled || forcing || child.exitCode !== null || child.signalCode != null) return;
+        // kill() only requests termination. Even a failed request can race a
+        // natural close. Never launch a replacement before 'close' drains.
+        forcing = true;
         if (saving) saveFailed = true;
-        try { child.kill(); } catch { /* already gone */ }
-        finish();
+        try { if (child.kill()) return; } catch { /* wait for actual close below */ }
+        this.statusDetail = '未能结束原宿主，仍在等待其退出。为避免重复连接，未启动新宿主。';
+        console.warn(this.statusDetail);
       };
       let forceCloseTimer = globalThis.setTimeout(force, timeoutMs);
       const onShutdown = (chunk: Buffer) => {
         // Keep only enough for a split marker, not arbitrary child output.
         const text = tail + chunk.toString('ascii');
         tail = text.slice(-48);
-        if (!saving && text.includes('PSS_ELECTRON_FLUSH captures')) {
+        // Neither an in-flight scan nor a native open can be interrupted.
+        // Let the host close the SDK handle, including on restart (normally 8 s).
+        if (!forcing && !saving && !discovering && (text.includes('PSS_ELECTRON_FLUSH connect')
+          || text.includes('PSS_ELECTRON_FLUSH scan'))) {
+          discovering = true;
+          globalThis.clearTimeout(forceCloseTimer);
+          forceCloseTimer = globalThis.setTimeout(force, 25_000);
+        }
+        if (!forcing && !saving && text.includes('PSS_ELECTRON_FLUSH captures')) {
           saving = true;
           globalThis.clearTimeout(forceCloseTimer);
           forceCloseTimer = globalThis.setTimeout(force, 60_000);
@@ -817,6 +852,9 @@ class HostController {
   async shutdown(): Promise<void> {
     this.shuttingDown = true;
     this.clearRestartTimer();
+    // A manual restart detaches the old child before waiting for its SDK
+    // handle and archive flush. Join that drain; do not spawn its replacement.
+    if (this.restartInProgress) await this.restartInProgress;
     const child = this.child;
     this.child = null;
     this.bootstrap = null;
@@ -835,6 +873,7 @@ class HostController {
     if (bridge) return bridge.getState().then(state => {
       if (bridge !== this.bridge) throw new Error('宿主已切换，请刷新状态。');
       return { ...state, desktopTools: !!this.bootstrap?.desktopTools,
+        ...(this.bootstrap?.rustMigration && { rustMigration: this.bootstrap.rustMigration }),
         ...(this.bootstrap?.logHistory && { logHistory: true }),
         ...(this.bootstrap?.compactWave && { compactWave: true }),
         ...(this.bootstrap?.managedSequence && { managedSequence: true }),
@@ -849,8 +888,16 @@ class HostController {
     });
   }
 
+  private async readPage<T>(read: (bridge: HostBridge) => Promise<T>, offline: T): Promise<T> {
+    const bridge = this.bridge;
+    if (!bridge) return offline;
+    const result = await read(bridge);
+    if (bridge !== this.bridge || this.shuttingDown) throw new Error('宿主已切换，请刷新状态。');
+    return result;
+  }
+
   getLatest(): Promise<Telemetry | null> {
-    return this.bridge?.getLatest() ?? Promise.resolve(null);
+    return this.readPage(bridge => bridge.getLatest(), null);
   }
 
   async getSamples(query?: SampleQuery) {
@@ -879,12 +926,13 @@ class HostController {
     checkCaptureId(captureId);
     if (!this.bootstrap?.compactWave || !validCursor(cursor) || cursor > 500000 || !Number.isInteger(limit) || limit < 1 || limit > 16384)
       throw new Error('无效的捕获批量读取请求。');
-    const data = await this.rustTool('capture-block', { captureId, cursor, limit });
+    const stride = this.bootstrap.capturePlot ? 4 : 8;
+    const data = await this.rustTool(stride === 4 ? 'capture-plot' : 'capture-block', { captureId, cursor, limit });
     const { rows, nextCursor, total } = data;
     if (data.captureId !== captureId || !validCursor(total) || total < cursor || total > 500000
-      || nextCursor !== Math.min(cursor + limit, total) || !(rows instanceof Float64Array) || rows.length !== (nextCursor - cursor) * 8)
+      || nextCursor !== Math.min(cursor + limit, total) || !(rows instanceof Float64Array) || rows.length !== (nextCursor - cursor) * stride)
       throw new Error('捕获数据不完整，请重新选择记录。');
-    return { captureId, nextCursor, total, rows };
+    return stride === 4 ? { captureId, nextCursor, total, rows, stride } : { captureId, nextCursor, total, rows };
   }
 
   get dp200(): Dp200Api {
@@ -893,11 +941,11 @@ class HostController {
   }
 
   getSettings(): Promise<SystemSettings | null> {
-    return this.bridge?.getSettings() ?? Promise.resolve(null);
+    return this.readPage(bridge => bridge.getSettings(), null);
   }
 
   getAutomation(statusOnly = false): Promise<AutomationSnapshot> {
-    return this.bridge?.getAutomation(statusOnly) ?? Promise.resolve({
+    return this.readPage(bridge => bridge.getAutomation(statusOnly), {
       available: false,
       isRunning: false,
       progress: 0,
@@ -909,18 +957,18 @@ class HostController {
   }
 
   getDevices(): Promise<import('./src/shared/pss').Device[]> {
-    return this.bridge?.getDevices() ?? Promise.resolve([]);
+    return this.readPage(bridge => bridge.getDevices(), []);
   }
 
   getReplayFiles(): Promise<import('./src/shared/pss').ReplayFile[]> {
-    return this.bridge?.getReplayFiles() ?? Promise.resolve([]);
+    return this.readPage(bridge => bridge.getReplayFiles(), []);
   }
 
   async getLogs(afterId?: unknown) {
     const history = this.bootstrap?.logHistory;
     if (afterId !== undefined && (!history || typeof afterId !== 'string' || afterId.length > 40))
       throw new Error('日志游标不可用。');
-    if (!history) return this.bridge?.getLogs() ?? [];
+    if (!history) return this.readPage(bridge => bridge.getLogs(), []);
     const rows = await history.read(cursor => {
       if (this.bootstrap?.logHistory !== history) throw new Error('日志已重置。');
       return this.rustTool('log-page', { cursor });
@@ -940,11 +988,11 @@ class HostController {
   }
 
   getTriggerConfig(): Promise<TriggerConfig | null> {
-    return this.bridge?.getTriggerConfig() ?? Promise.resolve(null);
+    return this.readPage(bridge => bridge.getTriggerConfig(), null);
   }
 
   getTriggerStatus(): Promise<TriggerStatus> {
-    return this.bridge?.getTriggerStatus() ?? Promise.resolve({
+    return this.readPage(bridge => bridge.getTriggerStatus(), {
       isArmed: false,
       isCapturing: false,
       progress: 0,
@@ -956,7 +1004,7 @@ class HostController {
   }
 
   getTriggerCaptures(): Promise<TriggerCapture[]> {
-    return this.bridge?.getTriggerCaptures() ?? Promise.resolve([]);
+    return this.readPage(bridge => bridge.getTriggerCaptures(), []);
   }
 
   async getTriggerSamples(id: string, cursor: number, limit: number) {
@@ -1040,13 +1088,16 @@ class HostController {
     }
     if (action.type === 'set-output' || action.type === 'set-setpoint' || action.type === 'apply-preset' || action.type === 'emergency-stop'
       || action.type === 'set-recording' || action.type === 'run-automation' || action.type === 'stop-automation'
-      || action.type === 'arm-trigger' || action.type === 'connect-device' || action.type === 'disconnect-device'
+      || action.type === 'arm-trigger' || action.type === 'scan-devices' || action.type === 'connect-device' || action.type === 'disconnect-device'
       || action.type === 'simulation-limits' || action.type === 'clear-simulation-fault'
       || action.type === 'start-simulation' || action.type === 'start-replay' || action.type === 'stop-replay') {
       await this.getState();
     }
-    if (this.bridge !== bridge) throw new Error('宿主已切换，操作取消。');
-    return bridge.action(action);
+    if (this.bridge !== bridge || this.shuttingDown) throw new Error('宿主已切换，操作取消。');
+    const result = await bridge.action(action);
+    if (this.bridge !== bridge || this.shuttingDown)
+      throw new Error('宿主已切换，操作结果未确认，请核对状态。未自动重试。');
+    return result;
   }
 }
 
@@ -1080,7 +1131,7 @@ function validateHostAction(input: unknown): HostAction {
     'stop-automation': ['type', 'expectedSessionId'],
     'save-trigger-config': ['type', 'config'],
     'arm-trigger': ['type', 'enabled'],
-    'scan-devices': ['type'],
+    'scan-devices': ['type', 'enabled'],
     'connect-device': ['type', 'address'],
     'disconnect-device': ['type'],
     'clear-host-logs': ['type'],
@@ -1112,7 +1163,7 @@ function validateHostAction(input: unknown): HostAction {
     preset.name = preset.name.trim();
   }
 
-  if (type === 'set-output' || type === 'set-recording' || type === 'arm-trigger') {
+  if (type === 'set-output' || type === 'set-recording' || type === 'arm-trigger' || type === 'scan-devices') {
     if (typeof value.enabled !== 'boolean') throw new Error('已拒绝非布尔类型的 IPC 操作值。');
   } else if (type === 'set-setpoint') {
     if (typeof value.expectedSessionId !== 'string' || !value.expectedSessionId || value.expectedSessionId === 'none')
@@ -1454,12 +1505,16 @@ app.whenReady().then(async () => {
   });
 });
 
-let shutdownInProgress = false;
+let shutdown: 'running' | 'draining' | 'done' = 'running';
 app.on('before-quit', (event) => {
-  if (shutdownInProgress) return;
+  if (shutdown === 'done') return;
   event.preventDefault();
-  shutdownInProgress = true;
-  void hostController.shutdown().finally(() => app.quit());
+  if (shutdown === 'draining') return;
+  shutdown = 'draining';
+  void hostController.shutdown().finally(() => {
+    shutdown = 'done';
+    app.quit();
+  });
 });
 
 app.on('window-all-closed', () => {
