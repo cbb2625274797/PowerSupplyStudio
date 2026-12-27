@@ -116,7 +116,7 @@ public sealed partial class MainViewModel
     {
         TriggerConditions.CollectionChanged += OnTriggerConditionsChanged;
         TriggerEngine.Changed += OnTriggerEngineChanged;
-        TriggerEngine.CaptureCompleted += capture => UiDispatcher.Post(() =>
+        TriggerEngine.CaptureCompleted += capture => Dispatcher.Post(() =>
         {
             if (TriggerCaptures.All(item => item.Id != capture.Id)) TriggerCaptures.Insert(0, capture);
             SelectedTriggerCapture = capture;
@@ -144,7 +144,7 @@ public sealed partial class MainViewModel
         try
         {
             var saved = await _captureStore.LoadRecentAsync(TelemetryTriggerEngine.MaximumRetainedCaptures, _lifetime.Token);
-            await UiDispatcher.InvokeAsync(() =>
+            await Dispatcher.InvokeAsync(() =>
             {
                 if (Volatile.Read(ref _disposed) != 0) return;
                 foreach (var capture in saved.Reverse()) TriggerEngine.RestoreCapture(capture);
@@ -229,7 +229,7 @@ public sealed partial class MainViewModel
                 if (capture is null || capture.CsvFileName is not null) continue;
                 var file = await _saveCaptureAsync(capture, CancellationToken.None).ConfigureAwait(false);
                 var updated = TriggerEngine.UpdateSavedFile(capture.Id, file);
-                if (updated is not null) UiDispatcher.Post(() =>
+                if (updated is not null) Dispatcher.Post(() =>
                 {
                     ReplaceCapture(updated);
                     TriggerSaveError = null;
@@ -240,7 +240,7 @@ public sealed partial class MainViewModel
             {
                 lock (_captureSaveGate) _failedCaptureSaves.Add(id);
                 AddLog("ERROR", $"故障捕获自动保存失败：{exception.Message}");
-                UiDispatcher.Post(() =>
+                Dispatcher.Post(() =>
                 {
                     TriggerSaveError = exception.Message;
                     TriggerCaptureStatus = $"保存失败 · {exception.Message}";
@@ -367,7 +367,7 @@ public sealed partial class MainViewModel
         {
             await Task.Delay(250, debounce.Token).ConfigureAwait(false);
             await _settingsStore.SaveAsync(settings, debounce.Token).ConfigureAwait(false);
-            await UiDispatcher.InvokeAsync(() =>
+            await Dispatcher.InvokeAsync(() =>
             {
                 if (version == _triggerSettingsVersion && !TriggerEngine.IsArmed && _triggerRulesValid
                     && RulesEqual(TriggerEngine.Configuration, settings.CaptureRules))
@@ -378,7 +378,7 @@ public sealed partial class MainViewModel
         catch (Exception exception)
         {
             AddLog("ERROR", $"保存触发规则失败：{exception.Message}");
-            UiDispatcher.Post(() =>
+            Dispatcher.Post(() =>
             {
                 if (version != _triggerSettingsVersion) return;
                 TriggerSaveError = exception.Message;
@@ -387,7 +387,7 @@ public sealed partial class MainViewModel
         }
         finally
         {
-            await UiDispatcher.InvokeAsync(() =>
+            await Dispatcher.InvokeAsync(() =>
             {
                 if (ReferenceEquals(_triggerSettingsDebounce, debounce)) _triggerSettingsDebounce = null;
             });
@@ -416,7 +416,7 @@ public sealed partial class MainViewModel
         rules.Validate();
         cancellationToken.ThrowIfCancellationRequested();
         AppSettings? snapshot = null;
-        await UiDispatcher.InvokeAsync(() =>
+        await Dispatcher.InvokeAsync(() =>
         {
             if (TriggerEngine.IsArmed) throw new InvalidOperationException("请先停止触发监听，再更新规则。");
             RestoreTriggerConfiguration(rules);
@@ -426,7 +426,7 @@ public sealed partial class MainViewModel
         try
         {
             await _settingsStore.SaveAsync(snapshot!, cancellationToken).ConfigureAwait(false);
-            await UiDispatcher.InvokeAsync(() =>
+            await Dispatcher.InvokeAsync(() =>
             {
                 TriggerSaveError = null;
                 if (!TriggerEngine.IsArmed) TriggerCaptureStatus = "规则已保存 · 未布防";
@@ -434,7 +434,7 @@ public sealed partial class MainViewModel
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
-            UiDispatcher.Post(() =>
+            Dispatcher.Post(() =>
             {
                 TriggerSaveError = exception.Message;
                 TriggerCaptureStatus = "规则已更新，但本地保存失败 · " + exception.Message;
@@ -505,7 +505,7 @@ public sealed partial class MainViewModel
         TriggerEngine.ObserveStatus(sample, Ring, protectionCode, connected);
     }
 
-    private void OnTriggerEngineChanged() => UiDispatcher.Post(() =>
+    private void OnTriggerEngineChanged() => Dispatcher.Post(() =>
     {
         var captures = TriggerEngine.Captures;
         var retained = captures.Select(capture => capture.Id).ToHashSet();

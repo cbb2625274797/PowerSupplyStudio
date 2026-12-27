@@ -1,12 +1,30 @@
 const { execFileSync } = require('node:child_process');
-const { readFileSync } = require('node:fs');
+const { existsSync, readdirSync, readFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join, resolve } = require('node:path');
 const { root, script, pythonEnv, checkSkillFiles } = require('./build-skill.cjs');
 
 // Check the actual unpacked resources before an installer can be generated.
 module.exports = async ({ appOutDir }) => {
-  const bundled = checkSkillFiles(resolve(appOutDir, 'resources/backend/skills'));
+  const backend = resolve(appOutDir, 'resources/backend');
+  const runtime = JSON.parse(readFileSync(join(backend, 'PowerSupplyStudio.runtimeconfig.json'), 'utf8')).runtimeOptions;
+  if (runtime.tfm !== 'net10.0' || ['Microsoft.NETCore.App', 'Microsoft.WindowsDesktop.App', 'Microsoft.AspNetCore.App']
+    .some(name => !runtime.includedFrameworks?.some(f => f.name === name && /^10\.0\.\d+$/.test(f.version))))
+    throw new Error('Expected the self-contained .NET 10 desktop and API runtimes');
+  if (!readFileSync(join(backend, 'AtkDpNative.dll')).equals(readFileSync(join(root, 'native/AtkDpNative.dll'))))
+    throw new Error('Packaged DP200 SDK does not match the source distribution');
+  const locales = readdirSync(join(appOutDir, 'locales')).filter(file => file.endsWith('.pak')).sort();
+  if (locales.join(',') !== 'en-US.pak,zh-CN.pak,zh-TW.pak')
+    throw new Error('Expected the English, Simplified Chinese and Traditional Chinese locale packs');
+  const replayDll = join(backend, 'pss_replay.dll');
+  if (runtime.configProperties?.['PowerSupplyStudio.RustReplay'] === true) {
+    const decoder = join(root, 'rust/replay/target/x86_64-pc-windows-msvc/release/pss_replay.dll');
+    if (!readFileSync(replayDll).equals(readFileSync(decoder)))
+      throw new Error('Packaged Rust replay decoder does not match this build');
+  } else if (existsSync(replayDll)) {
+    throw new Error('Unexpected Rust replay decoder in a managed build');
+  }
+  const bundled = checkSkillFiles(join(backend, 'skills'));
   const contract = join(root, 'Api/openapi.json');
   const version = JSON.parse(readFileSync(contract, 'utf8').replace(/^\uFEFF/, '')).info.version;
   const entry = readFileSync(join(bundled, 'SKILL.md'), 'utf8');

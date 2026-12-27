@@ -685,12 +685,26 @@ internal static partial class Program
                 engine.Arm(ring, "invalid-source-token", sourceKind: "replay")) && !engine.IsArmed,
             "capture acquisition rejects a replay source instead of relabelling it as live hardware");
         engine.Arm(ring, "snapshot-token-A", "snapshot-session-A", "simulation");
+        static void CheckFrozen(CaptureRuleSet rules)
+        {
+            if (rules.Conditions is IList<CaptureCondition> list)
+                Check(TriggerThrows<NotSupportedException>(() => list[0] = list[0] with { Threshold = 10 }),
+                    "a reader cannot mutate a configured or archived rule");
+            Check(rules.Conditions[0].Threshold == 5, "frozen threshold stays at 5 V");
+        }
+        CheckFrozen(engine.Configuration);
         Check(TriggerThrows<InvalidOperationException>(() => engine.Configure(
                 TriggerRules(new CaptureCondition(CaptureSignal.Current, CaptureComparison.GreaterThan, 1)))),
             "configuration cannot change while the trigger listener is armed");
         Check(TriggerObserve(engine, ring, TriggerPoint(TriggerCheckEpoch, voltage: 6)),
             "armed engine uses the frozen configured threshold");
         var first = engine.Captures.Single();
+        CheckFrozen(first.Configuration);
+        var restored = new TelemetryTriggerEngine();
+        var imported = first.Configuration.Conditions.ToArray();
+        restored.RestoreCapture(first with { Configuration = first.Configuration with { Conditions = imported } });
+        imported[0] = imported[0] with { Threshold = 10 };
+        CheckFrozen(restored.Find(first.Id)!.Configuration);
         Check(first.SourceKind == "simulation" && first.Configuration.Conditions[0].Threshold == 5,
             "capture records the source kind and configuration frozen for its acquisition");
 

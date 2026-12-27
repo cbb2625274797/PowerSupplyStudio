@@ -30,12 +30,11 @@ internal static class ElectronHostBootstrap
             viewModel = isolatedData is null ? new MainViewModel()
                 : new MainViewModel(new SettingsStore(isolatedData.FullName), static () => new OfflineDiscovery());
             apiHost = new ApiHost(new MainViewModelApiBackend(viewModel, !skipHardwareStartup));
-            await viewModel.InitializeAsync();
-            if (!skipHardwareStartup)
-                await viewModel.StartStartupScanAsync();
-
+            // Start Kestrel off the dispatcher while the VM loads settings and discovers devices.
+            // Neither the ready signal nor the runtime registration is published until both finish.
+            var initialize = skipHardwareStartup ? viewModel.InitializeAsync() : viewModel.StartStartupScanAsync();
+            await Task.WhenAll(initialize, Task.Run(() => apiHost.StartAsync()));
             viewModel.ApiMarkInitialized(true);
-            await apiHost.StartAsync();
             if (apiHost.Endpoint is not { } endpoint)
                 throw new InvalidOperationException("API host did not provide an endpoint.");
 

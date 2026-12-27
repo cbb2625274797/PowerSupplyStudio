@@ -537,6 +537,8 @@ public sealed class CsvTelemetryPlayer : ITelemetrySource, IAsyncDisposable
             throw new InvalidDataException($"CSV 缺少必要列：{string.Join(", ", missing)}。");
         }
 
+        var standard = headerLine == CsvTelemetryRecorder.Header;
+        var useNative = standard && ReplayRow.NativeAvailable;
         var samples = new List<TelemetrySample>();
         var skipped = 0;
         var dataRows = 0;
@@ -553,8 +555,8 @@ public sealed class CsvTelemetryPlayer : ITelemetrySource, IAsyncDisposable
                 throw new InvalidDataException($"CSV 数据行数超过 {MaximumReplaySamples:N0} 行上限。");
             }
 
-            var cells = ParseCsvLine(line);
-            if (!TryParseSample(cells, columns, out var sample))
+            if ((!standard || !ReplayRow.TryParse(line, useNative, out var sample))
+                && !TryParseSample(ParseCsvLine(line), columns, out sample))
             {
                 skipped++;
                 continue;

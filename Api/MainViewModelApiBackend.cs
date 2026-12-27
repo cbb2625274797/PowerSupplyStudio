@@ -2,7 +2,6 @@ using System.Collections.Immutable;
 using System.Collections.ObjectModel;
 using System.IO;
 using System.Text.RegularExpressions;
-using System.Windows;
 using PowerSupplyStudio.Automation;
 using PowerSupplyStudio.Bluetooth;
 using PowerSupplyStudio.Core;
@@ -11,7 +10,7 @@ using PowerSupplyStudio.ViewModels;
 
 namespace PowerSupplyStudio.Api;
 
-/// <summary>WPF-thread adapter. Call methods from the dispatcher; never returns mutable WPF objects.</summary>
+/// <summary>Dispatches requests to the view model's owner; never returns mutable UI objects.</summary>
 public sealed class MainViewModelApiBackend(MainViewModel viewModel, bool hardwareEnabled = true) : IApiBackend
 {
     private object? _lastSession;
@@ -983,12 +982,10 @@ public sealed class MainViewModelApiBackend(MainViewModel viewModel, bool hardwa
 
     private Task<T> OnDispatcherAsync<T>(Func<Task<T>> action, CancellationToken cancellationToken)
     {
-        var dispatcher = Application.Current?.Dispatcher;
-        if (dispatcher is null || dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished)
-            throw ApiRequestException.Unavailable("WPF dispatcher is unavailable or shutting down.");
-        if (dispatcher.CheckAccess()) return action();
-        return dispatcher.InvokeAsync(action, System.Windows.Threading.DispatcherPriority.DataBind, cancellationToken)
-            .Task.Unwrap();
+        var dispatcher = _vm.Dispatcher;
+        if (!dispatcher.IsAvailable)
+            throw ApiRequestException.Unavailable("Application dispatcher is unavailable or shutting down.");
+        return dispatcher.InvokeRequiredAsync(action, cancellationToken);
     }
 
     private void EnsureAvailable()

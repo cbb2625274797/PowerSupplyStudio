@@ -11,7 +11,8 @@
     "build": "electron-vite build",
     "test": "node --test tests/*.test.mjs",
     "build:skill": "node build/build-skill.cjs",
-    "publish:host": "dotnet publish ../PowerSupplyStudio.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=false -o ../bin/Release/publish && npm run build:skill",
+    "publish:host": "dotnet publish ../PowerSupplyStudio.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=false -o ../bin/Release/publish-net10 && npm run build:skill",
+    "package:win:stage": "npm run publish:host && npm run build && electron-builder --win dir --publish never --config.directories.output=artifacts/stage-net10",
     "package:win:dir": "npm run publish:host && npm run build && electron-builder --win dir --publish never",
     "package:win": "npm run publish:host && npm run build && electron-builder --win nsis --publish never"
   },
@@ -41,10 +42,11 @@
       "package.json",
       "build/icon.ico"
     ],
+    "electronLanguages": ["en-US", "zh-CN", "zh-TW"],
     "afterPack": "build/verify-skill.cjs",
     "extraResources": [
       {
-        "from": "../bin/Release/publish",
+        "from": "../bin/Release/publish-net10",
         "to": "backend",
         "filter": ["**/*"]
       }

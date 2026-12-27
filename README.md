@@ -1,11 +1,11 @@
 # Power Supply Studio
 
-面向 Windows 的 DP200 数控电源桌面软件。**主界面是 Electron，.NET 宿主默认无窗口，三个辅助工具按需打开原生 WPF 窗口**，并非所有界面都由 React 实现。
+面向 Windows 的 DP200 上位机软件。**主界面和设备诊断窗口使用 Electron，.NET 宿主默认无窗口**；仿真负载和运行日志仍使用按需打开的原生 WPF 工具。
 
 - **Electron 桌面客户端**（`electron/`）：Electron + React + TypeScript，提供仪表盘、交互式波形、触发、自动化、设备和系统页面，以及液态玻璃风格界面和非线性动效。
-- **.NET 9 宿主**（仓库根目录）：负责 BLE 与 USB HID 设备发现、DP200 协议、GATT 与原生 SDK 通信、遥测环形缓冲、输出与保护控制、宿主仿真、触发、自动化、录制/回放，以及仅监听本机回环地址的 HTTP API。
+- **.NET 10 宿主**（仓库根目录）：负责 BLE 与 USB HID 设备发现、DP200 协议、GATT 与原生 SDK 通信、遥测环形缓冲、输出与保护控制、宿主仿真、触发、自动化、录制/回放，以及仅监听本机回环地址的 HTTP API。
 
-Electron 进程不直接访问 BLE。硬件操作始终由 .NET 宿主在 WPF 调度线程上执行，Electron 主进程通过受保护的本地回环桥接与宿主通信；渲染进程只拿到白名单内的类型化 IPC 接口。
+Electron 不直接访问 BLE 或 USB HID。设备会话和写入事务仍由 .NET 宿主独占；Electron 主进程通过受保护的本地回环桥接与宿主通信，渲染进程只拿到白名单内的类型化 IPC 接口。
 
 当前版本：`1.0.5`
 
@@ -55,14 +55,14 @@ Electron 进程不直接访问 BLE。硬件操作始终由 .NET 宿主在 WPF �
                             │ http://127.0.0.1:<动态端口>
                             │ Bearer 令牌 + Idempotency-Key
 ┌───────────────────────────▼─────────────────────────────────┐
-│ .NET 9 WPF Host（PowerSupplyStudio.exe）                     │
+│ .NET 10 WPF Host（PowerSupplyStudio.exe）                     │
 │ MainViewModel · BLE/DP200 · 遥测环形缓冲 · 自动化 · 录制/回放  │
 │ 回环 Kestrel API（/openapi.json，API 1.4.0）                  │
 └─────────────────────────────────────────────────────────────┘
 ```
 
-- Electron 主进程以 `--electron-host` 启动 `PowerSupplyStudio.exe`。宿主使用 Dispatcher 运行共享后端，默认不创建窗口；仅通过私有父子进程管道向主进程报告本次回环地址和凭据。
-- 打开原生工具走单独的路径：`window.pss.openDesktopTool` → Electron 主进程 → 子进程标准输入 → `ElectronToolPipe.cs` → `DesktopToolWindows.cs`。只接受 `device`、`simulation`、`log` 三种工具，重复打开会激活已有窗口。工具入口不是 HTTP API。
+- Electron 主进程以 `--electron-host` 启动 `PowerSupplyStudio.exe`。宿主并行初始化本地 API 和应用状态；两者均完成后才通过私有父子进程管道报告回环地址和凭据。宿主和 Electron 界面按需分页保留当前采集会话最近 400,000 个原始点（100 Hz 时约 66 分 40 秒，覆盖 1 小时/屏），不改变 API 分页、epoch、游标及丢样语义。缓存不跨会话；需要长期保存时请使用 CSV 录制。
+- 仿真负载与日志工具由 `window.pss.openDesktopTool` 通过子进程标准输入打开。设备诊断位于独立 Electron 窗口，使用 `DiagnosticPipe.cs` 的私有命名管道。两者都不是 HTTP API。
 - 宿主意外退出时，主进程会按退避策略自动重启宿主（最多连续 3 次），渲染层持续轮询并在桥接恢复就绪后自动重新加载完整状态；也可以手动点击顶栏刷新。
 - 关闭窗口时，主进程向子进程标准输入写入换行并关闭，宿主据此优雅退出。
 - 从 Electron 启动应用，不要直接启动 `resources/backend/PowerSupplyStudio.exe`。宿主重启不代表设备已重新连接，应以当前会话和遥测为准。
@@ -98,7 +98,7 @@ PowerSupplyStudio/
 ## 环境要求
 
 - Windows 10 19041 及以上或 Windows 11，x64
-- 开发/构建 .NET 宿主：.NET 9 SDK（含 Windows SDK 投影包，项目固定 `WindowsSdkPackageVersion 10.0.26100.87`）
+- 开发/构建 .NET 宿主：.NET 10 SDK（含 Windows SDK 投影包，项目固定 `WindowsSdkPackageVersion 10.0.26100.87`）
 - 开发/构建 Electron 客户端：Node.js 20 或更高版本
 - 终端用户运行 Electron 和随包 `dp200.exe` 都无需安装 Python。构建 Windows 包时开发机需 x64 Python 3.11+，使用 `python -I -m pip install PyInstaller==6.19.0` 安装打包工具。源码客户端的离线自检只用标准库。
 - 真实设备：支持 BLE 的适配器与 DP200 电源；仅使用仿真/预览模式时不需要硬件
@@ -132,7 +132,7 @@ npm run dev
 
 ```powershell
 npm run publish:host
-$env:PSS_BACKEND_EXE = (Resolve-Path ..\bin\Release\publish\PowerSupplyStudio.exe)
+$env:PSS_BACKEND_EXE = (Resolve-Path ..\bin\Release\publish-net10\PowerSupplyStudio.exe)
 npm run dev
 ```
 
@@ -149,7 +149,25 @@ npm run package:win:dir   # 生成 release/win-unpacked/
 npm run package:win       # 生成 release/PowerSupplyStudio-1.0.5-Setup.exe
 ```
 
-两条打包命令都会先发布自包含宿主，再构建 Electron 并校验随包 Skill、客户端和契约版本。`package.json` 的 `extraResources` 会把 `../bin/Release/publish` 复制到安装包的 `resources/backend/`。发布目录和 Electron 构建产物不要提交到仓库，也不要提交任何运行时引导令牌。
+`npm run package:win:stage` 先生成 `electron/artifacts/stage-net10/win-unpacked/`，不覆盖正在使用的发布目录。在仓库根目录执行 `dotnet run --project backend-check/ElectronHostCheck -c Release -- --packaged --staged` 验证候选包。打包时只保留简中、繁中和英文资源；校验 .NET 10 自包含运行时、USB SDK 和随包 Skill。发布目录和 Electron 构建产物不要提交到仓库。
+
+### 5. CSV 回放与可选 Rust 模块
+
+默认构建不要求 Rust。`Recording/ReplayRow.cs` 按固定列读取本软件录制的 CSV；非标准表头、引号和其他不适用的行仍由兼容解析器处理。可选的 `rust/replay` 只解析回放行中的数值和状态，不接管文件访问、采样、设备连接、写入或触发档案校验。未启用、模块缺失或接口不匹配时使用托管解析器。
+
+```powershell
+# 在仓库根目录，.NET 10 SDK、Rust stable (MSVC x64)、Visual Studio C++ 工具与 Windows SDK
+cargo test --offline --locked --manifest-path rust/replay/Cargo.toml
+$env:PssRustReplay = 'true'
+dotnet run --project backend-check/ProtocolCheck -c Release -- --require-rust --bench-replay
+$env:PSS_REPLAY_MANAGED = '1'
+dotnet run --project backend-check/ProtocolCheck -c Release --no-build -- --bench-replay
+Remove-Item Env:PSS_REPLAY_MANAGED
+npm --prefix electron run package:win:stage
+Remove-Item Env:PssRustReplay
+```
+
+基准使用 10 万行合成录制、预热两轮、交替读取五轮取中位数，不连接设备。构建时的 `PssRustReplay` 决定是否编译并随包携带 DLL；运行时设置 `PSS_REPLAY_MANAGED=1` 后重启可切回托管路径。
 
 ## 使用说明
 
@@ -254,7 +272,7 @@ npm test
 npm run build
 ```
 
-`ElectronHostCheck` 默认使用 `bin/Release/net9.0-windows10.0.19041.0/PowerSupplyStudio.exe`，请先完成 Release 构建。在 `electron/` 完成 Windows 打包后，回到仓库根目录运行下列命令，改用 `win-unpacked` 中的宿主和随包 Skill，在隔离目录验证免 Python 的 `inspect`、多实例选择、重启、伪造记录拒绝和退出清理。只使用本次测试子进程的临时凭据，不读取剪贴板或已安装应用的令牌。
+`ElectronHostCheck` 默认使用 `bin/Release/net10.0-windows10.0.19041.0/PowerSupplyStudio.exe`，请先完成 Release 构建。在 `electron/` 完成 Windows 打包后，回到仓库根目录运行下列命令，改用 `win-unpacked` 中的宿主和随包 Skill，在隔离目录验证免 Python 的 `inspect`、多实例选择、重启、伪造记录拒绝和退出清理。只使用本次测试子进程的临时凭据，不读取剪贴板或已安装应用的令牌。
 
 ```powershell
 dotnet run --project backend-check/ElectronHostCheck/ElectronHostCheck.csproj -c Release -- --packaged

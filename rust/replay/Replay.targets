@@ -1,0 +1,17 @@
+<Project>
+  <!-- No Rust toolchain is required for the managed build. -->
+  <PropertyGroup Condition="'$(PssRustReplay)' == 'true'">
+    <ReplayRoot>$(MSBuildThisFileDirectory)</ReplayRoot>
+    <ReplayTarget>x86_64-pc-windows-msvc</ReplayTarget>
+    <ReplayDll>$(ReplayRoot)target\$(ReplayTarget)\release\pss_replay.dll</ReplayDll>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(PssRustReplay)' == 'true'">
+    <RuntimeHostConfigurationOption Include="PowerSupplyStudio.RustReplay" Value="true" />
+    <Content Include="$(ReplayDll)" Link="pss_replay.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="Always" />
+  </ItemGroup>
+  <Target Name="BuildReplayDecoder" BeforeTargets="PrepareForBuild"
+          Condition="'$(PssRustReplay)' == 'true' and '$(DesignTimeBuild)' != 'true'">
+    <Exec WorkingDirectory="$(ReplayRoot)"
+          Command="cargo build --offline --locked --release --target $(ReplayTarget) --target-dir &quot;$(ReplayRoot)target&quot;" />
+  </Target>
+</Project>

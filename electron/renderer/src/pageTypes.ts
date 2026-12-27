@@ -1,3 +1,4 @@
+import type { TelemetrySeries } from './telemetryHistory';
 import type {
   ActionResult,
   AppState,
@@ -8,7 +9,6 @@ import type {
   ReplayFile,
   SystemSettings,
   Telemetry,
-  TelemetrySample,
   TriggerCapture,
   TriggerConfig,
   TriggerStatus,
@@ -19,7 +19,7 @@ export type PageId = 'dashboard' | 'scope' | 'trigger' | 'automation' | 'device'
 export interface HostSnapshot {
   state: AppState | null;
   latest: Telemetry | null;
-  samples: TelemetrySample[];
+  samples: TelemetrySeries;
   sampleEpoch: string | null;
   settings: SystemSettings | null;
   automation: AutomationSnapshot | null;

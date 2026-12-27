@@ -1,5 +1,5 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
-import type { TelemetrySample } from '@shared/pss';
+import type { TelemetrySeries } from '../telemetryHistory';
 import {
   SCOPE_CHANNELS,
   SCOPE_CHANNEL_BY_KEY,
@@ -37,7 +37,7 @@ interface ScopeEngine extends ScopeChartHandle {
 }
 
 interface ScopeChartProps {
-  samples: TelemetrySample[];
+  samples: TelemetrySeries;
   sampleEpoch: string | null;
   visibleChannels: ScopeChannelKey[];
   enabledStatistics: ScopeStatisticKey[];
@@ -60,7 +60,7 @@ interface ScopeChartProps {
 // Pointer events can arrive between a telemetry batch and its next waveform paint.
 // Read against the exact samples and time bounds already visible on screen.
 interface PaintedView {
-  samples: TelemetrySample[];
+  samples: TelemetrySeries;
   first: number;
   end: number;
   viewStart: number;
@@ -121,35 +121,35 @@ function clampWindow(seconds: number): number {
   return clamp(seconds, TIME_BASES[0], TIME_BASES[TIME_BASES.length - 1]);
 }
 
-function lowerBound(samples: TelemetrySample[], time: number): number {
+function lowerBound(samples: TelemetrySeries, time: number): number {
   let low = 0;
   let high = samples.length;
   while (low < high) {
     const middle = (low + high) >> 1;
-    if (samples[middle].sampledAt! < time) low = middle + 1;
+    if (samples.at(middle)!.sampledAt! < time) low = middle + 1;
     else high = middle;
   }
   return low;
 }
 
-function upperBound(samples: TelemetrySample[], time: number): number {
+function upperBound(samples: TelemetrySeries, time: number): number {
   let low = 0;
   let high = samples.length;
   while (low < high) {
     const middle = (low + high) >> 1;
-    if (samples[middle].sampledAt! <= time) low = middle + 1;
+    if (samples.at(middle)!.sampledAt! <= time) low = middle + 1;
     else high = middle;
   }
   return low;
 }
 
-function floorIndex(samples: TelemetrySample[], first: number, end: number, time: number): number {
+function floorIndex(samples: TelemetrySeries, first: number, end: number, time: number): number {
   if (end <= first) return -1;
   let low = first;
   let high = end;
   while (low < high) {
     const middle = (low + high) >> 1;
-    if (samples[middle].sampledAt! <= time) low = middle + 1;
+    if (samples.at(middle)!.sampledAt! <= time) low = middle + 1;
     else high = middle;
   }
   return clamp(low - 1, first, end - 1);
@@ -158,13 +158,18 @@ function floorIndex(samples: TelemetrySample[], first: number, end: number, time
 // Immutable samples shared with the previous, already ordered window need no
 // timestamp reads. Validate new entries (including the splice boundary) before
 // using binary search; a valid first/last timestamp alone is not sufficient.
-function prepareSamples(input: TelemetrySample[], previous: TelemetrySample[] = []): TelemetrySample[] {
+function prepareSamples(input: TelemetrySeries, previous: TelemetrySeries = []): TelemetrySeries {
   if (!input.length || input === previous) return input;
+  if (!Array.isArray(input)) {
+    if (input.ordered) return input;
+    return input.toArray().filter(sample => Number.isFinite(sample.sampledAt))
+      .sort((left, right) => left.sampledAt! - right.sampledAt!);
+  }
   const from = previous.indexOf(input[0]);
   let index = 0;
   if (from >= 0) {
     const overlap = Math.min(previous.length - from, input.length);
-    while (index < overlap && input[index] === previous[from + index]) index += 1;
+    while (index < overlap && input[index] === previous.at(from + index)) index += 1;
   }
   let priorTime = index ? input[index - 1].sampledAt! : -Infinity;
   for (; index < input.length; index += 1) {
@@ -176,6 +181,10 @@ function prepareSamples(input: TelemetrySample[], previous: TelemetrySample[] = 
     priorTime = time;
   }
   return input;
+}
+
+function freezeView(samples: TelemetrySeries): TelemetrySeries {
+  return Array.isArray(samples) ? samples.slice() : samples;
 }
 
 function pointInTriangle(px: number, py: number, ax: number, ay: number, bx: number, by: number, cx: number, cy: number): boolean {
@@ -262,7 +271,7 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
     reducedMotionQuery.addEventListener?.('change', onReducedMotionChange);
 
     const initial = propsRef.current;
-    let samples: TelemetrySample[] = prepareSamples(initial.samples);
+    let samples: TelemetrySeries = prepareSamples(initial.samples);
     let paused = initial.paused;
     let showCursors = initial.showCursors;
     let cursorChannel = initial.cursorChannel;
@@ -277,9 +286,9 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
     let currentWindow = targetWindow;
     let offset = 0;
     let pausedEnd: number | null = null;
-    let displayEnd = samples.length ? samples[samples.length - 1].sampledAt! : Date.now();
-    let pausedSamples: TelemetrySample[] | null = paused ? samples.slice() : null;
-    if (paused) pausedEnd = samples.length ? samples[samples.length - 1].sampledAt! : null;
+    let displayEnd = samples.length ? samples.at(-1)!.sampledAt! : Date.now();
+    let pausedSamples: TelemetrySeries | null = paused ? freezeView(samples) : null;
+    if (paused) pausedEnd = samples.length ? samples.at(-1)!.sampledAt! : null;
 
     let overlay = stacked ? 0 : 1;
     let cursorAgeA = Number.NaN;
@@ -331,7 +340,7 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
     let disposed = false;
 
     const gpu = new ScopeWebGL(gpuRef.current!, scheduleDraw);
-    const latestTime = () => (samples.length ? samples[samples.length - 1].sampledAt! : null);
+    const latestTime = () => (samples.length ? samples.at(-1)!.sampledAt! : null);
     const viewSamples = () => paused ? pausedSamples ?? samples : samples;
 
     function plotGeometry() {
@@ -347,7 +356,7 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
       const view = viewSamples();
       if (!paused) return 0;
       if (pausedEnd == null || view.length === 0) return 0;
-      const oldest = view[0].sampledAt!;
+      const oldest = view.at(0)!.sampledAt!;
       const maxOffset = Math.max(0, (pausedEnd - oldest) / 1000 - windowWidth);
       return clamp(value, 0, maxOffset);
     }
@@ -480,15 +489,15 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
       zoomTo(TIME_BASES[nextIndex], 0.5);
     }
 
-    function setSamples(nextInput: TelemetrySample[]): void {
+    function setSamples(nextInput: TelemetrySeries): void {
       const previousSamples = samples;
       const hadSamples = previousSamples.length > 0;
-      const previousLatest = previousSamples.length ? previousSamples[previousSamples.length - 1].sampledAt! : null;
+      const previousLatest = previousSamples.length ? previousSamples.at(-1)!.sampledAt! : null;
       const next = prepareSamples(nextInput, previousSamples);
       if (paused) {
         samples = next;
         if (pausedEnd == null && next.length > 0) {
-          pausedSamples = next.slice();
+          pausedSamples = freezeView(next);
           pausedEnd = latestTime();
           history.reset();
           scheduleDraw();
@@ -525,7 +534,7 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
       endDrag();
       if (nextPaused) {
         paused = true;
-        pausedSamples = samples.slice();
+        pausedSamples = freezeView(samples);
         pausedEnd = latestTime();
         offset = 0;
         endAnim = null;
@@ -817,7 +826,7 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
           if (Math.abs(dx) < 3 || Math.abs(dx) < Math.abs(dy)) return;
           if (!paused) {
             paused = true;
-            pausedSamples = samples.slice();
+            pausedSamples = freezeView(samples);
             pausedEnd = latestTime() ?? displayEnd;
             offset = 0;
             endAnim = null;
@@ -1024,7 +1033,7 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
       const hasB = Number.isFinite(cursorAgeB);
       if (!hasA && !hasB) return '';
       if (end <= first) return '';
-      const historySeconds = newestRef != null ? Math.max(0, (newestRef - arr[0].sampledAt!) / 1000) : 0;
+      const historySeconds = newestRef != null ? Math.max(0, (newestRef - arr.at(0)!.sampledAt!) / 1000) : 0;
       const indexA = hasA && newestRef != null && cursorAgeA <= historySeconds + 1e-9
         ? floorIndex(arr, first, end, newestRef - cursorAgeA * 1000)
         : -1;
@@ -1038,8 +1047,8 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
         parts.push(`Δt ${Math.abs(cursorAgeA - cursorAgeB).toFixed(3)} s`);
       }
       if (indexA >= 0) {
-        const sampleA = arr[indexA];
-        const sampleB = indexB >= 0 ? arr[indexB] : null;
+        const sampleA = arr.at(indexA)!;
+        const sampleB = indexB >= 0 ? arr.at(indexB)! : null;
         for (const frame of view.frames) {
           const channel = SCOPE_CHANNEL_BY_KEY[frame.key];
           const valueA = channel.selector(sampleA);
@@ -1074,9 +1083,9 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
       const hoverTime = viewStart + ((hover.x - plot.x) / Math.max(1, plot.w)) * timeSpan;
       let nearest = lowerBound(arr, hoverTime);
       if (nearest >= end) nearest = end - 1;
-      else if (nearest > first && Math.abs(arr[nearest - 1].sampledAt! - hoverTime) < Math.abs(arr[nearest].sampledAt! - hoverTime)) nearest -= 1;
+      else if (nearest > first && Math.abs(arr.at(nearest - 1)!.sampledAt! - hoverTime) < Math.abs(arr.at(nearest)!.sampledAt! - hoverTime)) nearest -= 1;
       if (nearest < first || nearest >= end) return;
-      const sample = arr[nearest];
+      const sample = arr.at(nearest)!;
       const sampleTime = sample.sampledAt!;
       const markerX = plot.x + clamp((sampleTime - viewStart) / timeSpan, 0, 1) * plot.w;
       hoverBounds = [Math.min(hover.x, markerX) - 6, Math.max(hover.x, markerX) + 6];
@@ -1654,7 +1663,7 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
           }
 
           // Live head dot.
-          const headSample = arr[end - 1];
+          const headSample = arr.at(end - 1)!;
           const headValue = def.selector(headSample);
           if (headValue != null && headValue >= lane.low && headValue <= lane.high) {
             const headX = plot.x + clamp((headSample.sampledAt! - viewStart) / timeSpan, 0, 1) * plot.w;
@@ -1723,7 +1732,7 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
       drawInteraction(painted);
       if (visibleCount > 0 && canDraw) {
         const rate = range > 1
-          ? (range - 1) / Math.max(0.001, (arr[end - 1].sampledAt! - arr[first].sampledAt!) / 1000)
+          ? (range - 1) / Math.max(0.001, (arr.at(end - 1)!.sampledAt! - arr.at(first)!.sampledAt!) / 1000)
           : 0;
         const info = `${formatDuration(targetWindow)} / 屏${rate > 0 ? ` · ${Number(rate.toFixed(1))} Hz · ${range} 点` : ''}`;
         updateMeta(now, nextStats, info);

@@ -96,8 +96,9 @@ internal static partial class Program
 
     private sealed class OfflineDiscovery : IBleDiscoveryService
     {
-        public event Action<BleAdvertisement>? DeviceObserved;
-        public event Action<BluetoothLEAdvertisementWatcherStatus>? StatusChanged;
+        // This fixture never starts a watcher or publishes discovery callbacks.
+        public event Action<BleAdvertisement>? DeviceObserved { add { } remove { } }
+        public event Action<BluetoothLEAdvertisementWatcherStatus>? StatusChanged { add { } remove { } }
 
         public BluetoothLEAdvertisementWatcherStatus Status => BluetoothLEAdvertisementWatcherStatus.Stopped;
         public IReadOnlyList<BleAdvertisement> Snapshot() => [];

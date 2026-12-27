@@ -207,7 +207,7 @@ export class ScopeWebGL {
       const select = channels[channel].selector;
       let cursor = 0;
       for (let i = first + retained; i < end; i += 1) {
-        const sample = samples[i];
+        const sample = samples.at(i)!;
         const value = select(sample);
         this.staging[cursor++] = sample.sampledAt! - stream.timeOrigin;
         this.staging[cursor++] = value == null ? 0 : value - stream.valueOrigin;

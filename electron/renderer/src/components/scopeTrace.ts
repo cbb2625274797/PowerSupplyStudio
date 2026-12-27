@@ -1,3 +1,4 @@
+import type { TelemetrySeries } from '../telemetryHistory';
 import type { TelemetrySample } from '@shared/pss';
 import type { ScopeChannelDef, ScopeStatisticKey } from './scopeModel';
 
@@ -55,7 +56,7 @@ interface Calculations {
 }
 
 export interface ScopeTraceView {
-  samples: TelemetrySample[];
+  samples: TelemetrySeries;
   first: number;
   end: number;
   startMs: number;
@@ -128,18 +129,18 @@ function summarize(view: ScopeTraceView, previous: Map<TelemetrySample, StatBloc
   let index = first;
   while (index < end) {
     const start = index;
-    const sample = samples[start];
+    const sample = samples.at(start)!;
     const id = Math.floor(sample.sequence / STAT_SAMPLES);
     let block = previous?.get(sample);
     // The overlap was checked by retainedSamples. Only the two open ends of
     // the window can have gained or lost samples within an existing block.
     if (block && start + block.length <= end && (start + block.length === end
-      || Math.floor(samples[start + block.length].sequence / STAT_SAMPLES) !== id)) {
+      || Math.floor(samples.at(start + block.length)!.sequence / STAT_SAMPLES) !== id)) {
       index += block.length;
     } else {
       const sums = channels.map(emptySummary);
       do {
-        const current = samples[index++];
+        const current = samples.at(index++)!;
         for (let channel = 0; channel < channels.length; channel += 1) {
           const value = channels[channel].selector(current);
           if (value == null) continue;
@@ -157,7 +158,7 @@ function summarize(view: ScopeTraceView, previous: Map<TelemetrySample, StatBloc
             sum.m2 += delta * (value - sum.mean);
           }
         }
-      } while (index < end && Math.floor(samples[index].sequence / STAT_SAMPLES) === id);
+      } while (index < end && Math.floor(samples.at(index)!.sequence / STAT_SAMPLES) === id);
       block = { length: index - start, totals: sums };
     }
     blocks.set(sample, block);
@@ -169,7 +170,7 @@ function summarize(view: ScopeTraceView, previous: Map<TelemetrySample, StatBloc
 function readCell(view: ScopeTraceView, column: number, first: number, end: number): Cell {
   const peaks: Peak[] = view.channels.map(() => ({ min: Infinity, max: -Infinity, minTime: 0, maxTime: 0 }));
   for (let index = first; index < end; index += 1) {
-    const sample = view.samples[index];
+    const sample = view.samples.at(index)!;
     for (let channel = 0; channel < peaks.length; channel += 1) {
       const value = view.channels[channel].selector(sample);
       const peak = peaks[channel];
@@ -181,7 +182,7 @@ function readCell(view: ScopeTraceView, column: number, first: number, end: numb
       if (value > peak.max) { peak.max = value; peak.maxTime = sample.sampledAt!; }
     }
   }
-  return { column, sample: view.samples[first], length: end - first, peaks };
+  return { column, sample: view.samples.at(first)!, length: end - first, peaks };
 }
 
 // The input contract is immutable samples, retained suffix + new batch. Compare
@@ -189,12 +190,15 @@ function readCell(view: ScopeTraceView, column: number, first: number, end: numb
 function retainedSamples(previous: ScopeTraceView, next: ScopeTraceView): number {
   if (next.startMs < previous.startMs || next.first >= next.end) return 0;
   const from = previous.samples === next.samples ? next.first
-    : previous.samples.indexOf(next.samples[next.first], previous.first);
+    : previous.samples.indexOf(next.samples.at(next.first)!, previous.first);
   const overlap = previous.end - from;
   if (from < previous.first || overlap <= 0 || overlap > next.end - next.first) return 0;
   if (previous.samples !== next.samples) {
+    if (!Array.isArray(previous.samples) && !Array.isArray(next.samples)) {
+      return previous.samples.sharesRange(from, next.samples, next.first, overlap) ? overlap : 0;
+    }
     for (let i = from, j = next.first; i < previous.end; i += 1, j += 1) {
-      if (previous.samples[i] !== next.samples[j]) return 0;
+      if (previous.samples.at(i)! !== next.samples.at(j)!) return 0;
     }
   }
   return overlap;
@@ -247,7 +251,7 @@ export class ScopeHistory {
     }
     const old = reuse ? this.blocks : [];
     const blocks: Block[] = [];
-    const columnAt = (index: number) => Math.floor((samples[index].sampledAt! - this.origin) / spanMs * (columns - 1));
+    const columnAt = (index: number) => Math.floor((samples.at(index)!.sampledAt! - this.origin) / spanMs * (columns - 1));
     let prior = 0;
     let index = first;
     while (index < end) {
@@ -256,7 +260,7 @@ export class ScopeHistory {
       const cached = old[prior]?.id === id ? old[prior] : undefined;
       const limit = (id + 1) * BLOCK_COLUMNS;
       let block: Block;
-      if (cached && cached.first === samples[index] && cached.last === samples[index + cached.length - 1]
+      if (cached && cached.first === samples.at(index)! && cached.last === samples.at(index + cached.length - 1)!
         && index + cached.length <= end && (index + cached.length === end || columnAt(index + cached.length) >= limit)) {
         block = cached;
         index += cached.length;
@@ -269,7 +273,7 @@ export class ScopeHistory {
           if (column >= limit) break;
           while (cached && cursor < cached.cells.length && cached.cells[cursor].column < column) cursor += 1;
           const cell = cached?.cells[cursor];
-          if (cell && cell.column === column && cell.sample === samples[index]
+          if (cell && cell.column === column && cell.sample === samples.at(index)!
             && index + cell.length <= end && (index + cell.length === end || columnAt(index + cell.length) !== column)) {
             cells.push(cell);
             index += cell.length;
@@ -279,7 +283,7 @@ export class ScopeHistory {
             cells.push(readCell(next, column, lo, index));
           }
         }
-        block = { id, first: samples[start], last: samples[index - 1], length: index - start, cells };
+        block = { id, first: samples.at(start)!, last: samples.at(index - 1)!, length: index - start, cells };
       }
       blocks.push(block);
     }
@@ -304,7 +308,7 @@ export class ScopeHistory {
     const y = (value: number) => lane.bottom - (value - lane.low) / span * height;
     const lastBlock = this.blocks.at(-1)!;
     const lastCell = lastBlock.cells.at(-1)!;
-    const atHead = view.samples[view.end - 1].sampledAt === view.startMs + view.spanMs;
+    const atHead = view.samples.at(view.end - 1)!.sampledAt === view.startMs + view.spanMs;
     const stroke = (target: CanvasRenderingContext2D, from: number, to: number) => {
       target.beginPath();
       let started = false;

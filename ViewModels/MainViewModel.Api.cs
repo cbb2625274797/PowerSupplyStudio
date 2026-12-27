@@ -1,5 +1,4 @@
 using System.IO;
-using System.Windows;
 using PowerSupplyStudio.Api;
 using PowerSupplyStudio.Automation;
 using PowerSupplyStudio.Bluetooth;
@@ -110,8 +109,8 @@ public sealed partial class MainViewModel
 
     internal async Task ApiConnectDeviceAsync(string address, CancellationToken cancellationToken)
     {
-        if (Application.Current?.Dispatcher.CheckAccess() != true)
-            throw new InvalidOperationException("BLE connection must run on the WPF dispatcher.");
+        if (!Dispatcher.IsAvailable || !Dispatcher.CheckAccess())
+            throw new InvalidOperationException("BLE connection must run on the application dispatcher.");
         if (IsRecording)
             throw ApiRequestException.Conflict("recording_active", "Stop the active recording before replacing the telemetry session.");
         if (_session is { IsConnected: true })
@@ -151,15 +150,15 @@ public sealed partial class MainViewModel
 
     internal async Task ApiDisconnectSessionAsync(IDeviceSession expectedSession, CancellationToken cancellationToken)
     {
-        if (Application.Current?.Dispatcher.CheckAccess() != true)
-            throw new InvalidOperationException("Session disconnect must run on the WPF dispatcher.");
+        if (!Dispatcher.IsAvailable || !Dispatcher.CheckAccess())
+            throw new InvalidOperationException("Session disconnect must run on the application dispatcher.");
         await DisconnectCoreAsync(expectedSession, cancellationToken);
     }
 
     internal async Task ApiEmergencyOffAsync(IDeviceSession expectedSession, CancellationToken cancellationToken)
     {
-        if (Application.Current?.Dispatcher.CheckAccess() != true)
-            throw new InvalidOperationException("Emergency shutdown must run on the WPF dispatcher.");
+        if (!Dispatcher.IsAvailable || !Dispatcher.CheckAccess())
+            throw new InvalidOperationException("Emergency shutdown must run on the application dispatcher.");
         cancellationToken.ThrowIfCancellationRequested();
         if (!ReferenceEquals(_session, expectedSession) || !expectedSession.IsConnected)
             throw ApiRequestException.Conflict("stale_session", "The active session changed before emergency shutdown could begin.");
@@ -175,8 +174,8 @@ public sealed partial class MainViewModel
 
     internal async Task ApiStartSimulationAsync(CancellationToken cancellationToken)
     {
-        if (Application.Current?.Dispatcher.CheckAccess() != true)
-            throw new InvalidOperationException("Simulation start must run on the WPF dispatcher.");
+        if (!Dispatcher.IsAvailable || !Dispatcher.CheckAccess())
+            throw new InvalidOperationException("Simulation start must run on the application dispatcher.");
         if (_session is { IsConnected: true }) throw ApiRequestException.Conflict("session_exists", "Disconnect the current session before starting simulation.");
         if (IsRecording) throw ApiRequestException.Conflict("recording_active", "Stop the active recording before replacing the telemetry session.");
         await _sessionGate.WaitAsync(cancellationToken);
@@ -318,8 +317,8 @@ public sealed partial class MainViewModel
 
     internal async Task ApiStartReplayAsync(string fileName, CancellationToken cancellationToken)
     {
-        if (Application.Current?.Dispatcher.CheckAccess() != true)
-            throw new InvalidOperationException("CSV replay must run on the WPF dispatcher.");
+        if (!Dispatcher.IsAvailable || !Dispatcher.CheckAccess())
+            throw new InvalidOperationException("CSV replay must run on the application dispatcher.");
         if (_sending || _automation.IsRunning)
             throw ApiRequestException.Conflict("busy", "Wait for the current output operation or automation before replaying.");
         if (IsRecording)

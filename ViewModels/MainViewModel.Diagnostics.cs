@@ -27,7 +27,7 @@ public sealed partial class MainViewModel
 
             // Monitor-only startup grants the transport latch internally and never
             // unlocks raw writes. Run on the UI dispatcher so VM properties update safely.
-            await UiDispatcher.InvokeAsync(() =>
+            await Dispatcher.InvokeAsync(() =>
             {
                 IsBusy = true;
                 CancelAutomaticConnection();
@@ -35,11 +35,11 @@ public sealed partial class MainViewModel
             try
             {
                 await session.ConnectMonitorAsync(cancellationToken).ConfigureAwait(false);
-                await UiDispatcher.InvokeAsync(() => UpdateSessionState(session)).ConfigureAwait(false);
+                await Dispatcher.InvokeAsync(() => UpdateSessionState(session)).ConfigureAwait(false);
             }
             finally
             {
-                await UiDispatcher.InvokeAsync(() =>
+                await Dispatcher.InvokeAsync(() =>
                 {
                     IsBusy = false;
                     CommandManagerInvalidate();

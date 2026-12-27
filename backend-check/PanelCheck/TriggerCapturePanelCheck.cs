@@ -60,7 +60,7 @@ internal static partial class Program
             typeof(MainViewModel).GetMethod("AttachSession", Private)!.Invoke(vm, [session]);
             await Dispatcher.Yield(DispatcherPriority.ContextIdle);
             Check(ReferenceEquals(vm.TelemetrySource, session) && vm.IsSimulated && !vm.CanControl &&
-                vm.CanArmTrigger && armButton.IsEnabled && armButton.Command.CanExecute(null) &&
+                vm.CanArmTrigger && armButton.IsEnabled && armButton.Command?.CanExecute(null) == true &&
                 !disarmButton.IsEnabled && disarmButton.Command?.CanExecute(null) == false && session.ControlCalls == 0,
                 "fake simulated telemetry enables only the listener, without enabling device controls");
 
@@ -103,7 +103,7 @@ internal static partial class Program
             await Dispatcher.Yield(DispatcherPriority.ContextIdle);
             Check(duration.Text == "not-a-duration" && added.DurationMillisecondsText == "not-a-duration" &&
                 !added.IsValid && !vm.CanArmTrigger && !armButton.IsEnabled &&
-                armButton.Command.CanExecute(null) == false && !vm.IsTriggerArmed &&
+                armButton.Command?.CanExecute(null) == false && !vm.IsTriggerArmed &&
                 vm.TriggerEngine.Configuration.Conditions.Count == 2 &&
                 vm.TriggerEngine.Configuration.Conditions[1].DurationMilliseconds == 0,
                 "invalid duration remains a draft and blocks arming without replacing the last valid engine configuration");
@@ -125,10 +125,10 @@ internal static partial class Program
                 savedSettings.CaptureRules.Conditions[1].DurationMilliseconds == 250,
                 "valid trigger rules persist to the injected temporary SettingsStore");
 
-            Check(vm.CanArmTrigger && armButton.IsEnabled && armButton.Command.CanExecute(null) &&
+            Check(vm.CanArmTrigger && armButton.IsEnabled && armButton.Command?.CanExecute(null) == true &&
                 !disarmButton.IsEnabled && session.ControlCalls == 0,
                 "listener start is available only after the valid fake-telemetry configuration is saved");
-            armButton.Command.Execute(null);
+            (armButton.Command ?? throw new InvalidDataException("Missing trigger arm command.")).Execute(null);
             await Until(() => vm.IsTriggerArmed, "listener command did not arm the trigger engine");
             await Dispatcher.Yield(DispatcherPriority.ContextIdle);
             Check(!vm.CanEditTriggerConfiguration && !addCondition.IsEnabled &&
@@ -214,7 +214,7 @@ internal static partial class Program
                 session.ControlCalls == 0,
                 "new live telemetry does not replace or mutate another selected archived preview");
 
-            armButton.Command.Execute(null);
+            (armButton.Command ?? throw new InvalidDataException("Missing trigger arm command.")).Execute(null);
             await Until(() => vm.IsTriggerArmed, "listener did not re-arm before fake-session switching");
             var simulationToken = Field(vm, "_triggerSessionToken").GetValue(vm) as string;
             Check(!string.IsNullOrWhiteSpace(simulationToken) && session.ControlCalls == 0,
@@ -249,7 +249,7 @@ internal static partial class Program
                 fakeBle.CanEditOutput && vm.CanArmTrigger && armButton.IsEnabled &&
                 !string.IsNullOrWhiteSpace(fakeBleToken) && fakeBleToken != simulationToken && session.ControlCalls == 0,
                 "session switch uses a never-connected synthetic BleSession with a fresh token and no device controls");
-            armButton.Command.Execute(null);
+            (armButton.Command ?? throw new InvalidDataException("Missing trigger arm command.")).Execute(null);
             await Until(() => vm.IsTriggerArmed, "listener did not arm on the synthetic BLE telemetry session");
             Check((string?)Field(vm.TriggerEngine, "_sourceKind").GetValue(vm.TriggerEngine) == "hardware" &&
                 !vm.CanEditTriggerConfiguration && session.ControlCalls == 0,

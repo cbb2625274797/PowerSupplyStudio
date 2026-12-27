@@ -19,6 +19,7 @@ import { AutomationPage } from './pages/AutomationPage';
 import { TriggerPage } from './pages/TriggerPage';
 import { Dashboard } from './pages/Dashboard';
 import { latestFromWave } from './latestFromWave';
+import { MAX_RETAINED_SAMPLES, TelemetryHistory } from './telemetryHistory';
 import { useDp200Config } from './useDp200Config';
 import type { HostSnapshot, PageContext, PageId, PreviewState } from './pageTypes';
 import './styles/global.css';
@@ -32,10 +33,12 @@ const navigation: { id: PageId; label: string; icon: typeof LayoutDashboard; num
   { id: 'system', label: '系统', icon: Settings2, number: '06' },
 ];
 
-const initialSnapshot: HostSnapshot = {
+type LiveSnapshot = HostSnapshot & { samples: TelemetryHistory };
+
+const initialSnapshot: LiveSnapshot = {
   state: null,
   latest: null,
-  samples: [],
+  samples: TelemetryHistory.empty,
   sampleEpoch: null,
   settings: null,
   automation: null,
@@ -105,52 +108,32 @@ function previewSamples(clock: number, preview: PreviewState): TelemetrySample[]
   return list;
 }
 
-const MAX_RETAINED_SAMPLES = 100000;
+const SAMPLE_LIMIT = 2000;
 
-function mergeTelemetryBatch(current: TelemetrySample[], batch: TelemetryBatch, previousEpoch: string | null): { samples: TelemetrySample[]; epoch: string } {
-  const lastSequence = current.length ? current[current.length - 1].sequence : null;
-  const firstNewSequence = batch.samples.find((sample) => lastSequence === null || sample.sequence > lastSequence)?.sequence ?? null;
-  const reset = previousEpoch === null
-    || previousEpoch !== batch.epoch
-    || batch.lostSamples > 0
-    || (lastSequence !== null && firstNewSequence !== null && firstNewSequence > lastSequence + 1);
-  if (reset) return { samples: batch.samples.slice(-MAX_RETAINED_SAMPLES), epoch: batch.epoch };
-  if (batch.samples.length === 0) return { samples: current, epoch: batch.epoch };
-  const appended = batch.samples.filter((sample) => lastSequence === null || sample.sequence > lastSequence);
-  if (appended.length === 0) return { samples: current, epoch: batch.epoch };
-  const total = current.length + appended.length;
-  if (total <= MAX_RETAINED_SAMPLES) return { samples: current.concat(appended), epoch: batch.epoch };
-  const keepFromCurrent = Math.max(0, MAX_RETAINED_SAMPLES - appended.length);
-  const start = current.length - keepFromCurrent;
-  const next = new Array<TelemetrySample>(MAX_RETAINED_SAMPLES);
-  for (let index = 0; index < keepFromCurrent; index += 1) next[index] = current[start + index];
-  for (let index = 0; index < appended.length; index += 1) next[keepFromCurrent + index] = appended[index];
-  return { samples: next, epoch: batch.epoch };
+// A resume can have more than one page waiting. Keep the bridge cursor serial,
+// and don't flatten the pages into another full-size array before merging.
+async function readTelemetryHistory(keepReading: () => boolean): Promise<TelemetryBatch[]> {
+  const pages: TelemetryBatch[] = [];
+  do {
+    try {
+      const page = await window.pss.getSamples({ limit: SAMPLE_LIMIT });
+      pages.push(page);
+      if (page.samples.length < SAMPLE_LIMIT) break;
+    } catch (error) {
+      // The bridge has already advanced past every successful page.
+      if (!pages.length) throw error;
+      break;
+    }
+  } while (pages.length * SAMPLE_LIMIT < MAX_RETAINED_SAMPLES && keepReading());
+  return pages;
 }
 
-async function readTelemetryHistory(maxSamples: number): Promise<TelemetryBatch> {
-  const batches: TelemetryBatch[] = [];
-  let count = 0;
-  let lostSamples = 0;
-  let epoch = '';
-  while (count < maxSamples) {
-    const batch = await window.pss.getSamples({ limit: 2000 });
-    const previousBatch = batches[batches.length - 1];
-    const previousSequence = previousBatch?.samples[previousBatch.samples.length - 1]?.sequence;
-    const firstSequence = batch.samples[0]?.sequence;
-    const hasGap = previousSequence !== undefined && firstSequence !== undefined && firstSequence > previousSequence + 1;
-    if ((epoch && batch.epoch !== epoch) || batch.lostSamples > 0 || hasGap) {
-      batches.length = 0;
-      count = 0;
-    }
-    if (!epoch || batch.epoch !== epoch) count = 0;
-    epoch = batch.epoch;
-    lostSamples += batch.lostSamples;
-    batches.push(batch);
-    count += batch.samples.length;
-    if (batch.samples.length < 2000) break;
+function mergeHistory({ samples, sampleEpoch }: LiveSnapshot, pages: TelemetryBatch[]) {
+  for (const page of pages) {
+    samples = samples.merge(page, sampleEpoch);
+    sampleEpoch = page.epoch;
   }
-  return { epoch, lostSamples, samples: batches.flatMap((batch) => batch.samples).slice(-maxSamples) };
+  return { samples, sampleEpoch };
 }
 
 export function App() {
@@ -161,7 +144,7 @@ export function App() {
   const shellRef = useRef<HTMLDivElement>(null);
   const sidebarMotionTimer = useRef<number | null>(null);
   const sidebarTransition = useRef<ViewTransition | null>(null);
-  const [snapshot, setSnapshot] = useState<HostSnapshot>(initialSnapshot);
+  const [snapshot, setSnapshot] = useState<LiveSnapshot>(initialSnapshot);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
@@ -180,6 +163,8 @@ export function App() {
   const toastTimer = useRef<number | null>(null);
   const cursorGlowRef = useRef<HTMLDivElement>(null);
   const requestInFlight = useRef<symbol | null>(null);
+  const fastActive = useRef(false);
+  const requestSamples = useRef<((resume: boolean) => void) | null>(null);
   const setpointRevision = useRef(0);
 
   // Keep the moving backdrop out of the live scope's composition path.
@@ -315,16 +300,27 @@ export function App() {
     const revision = setpointRevision.current;
     let retryTimer: number | null = null;
     let slowTimer: number | null = null;
-    let fastTimer: number | null = null;
     let lastBridge: HostBridgeStatus | null = null;
     let bridgeReady = false;
     let statePollPending = false;
+    let samplePollPending = false;
+    let lastEpoch: string | null = null;
+    let lastState: AppState | null = null;
+
+    const releaseRequest = (justReadSamples = false) => {
+      if (requestInFlight.current === requestToken) requestInFlight.current = null;
+      if (!active) return;
+      if (statePollPending) void pollLive(justReadSamples);
+      else if (bridgeReady && samplePollPending) void pollSamples();
+    };
 
     const applyBridgeState = (state: AppState): boolean => {
       const bridge = state.connection.hostBridge;
       if (bridge !== 'ready') {
         lastBridge = bridge;
         bridgeReady = false;
+        lastState = null;
+        lastEpoch = null;
         setSnapshot({ ...initialSnapshot, state });
         setError(null);
         return false;
@@ -354,9 +350,9 @@ export function App() {
         lastBridge = state.connection.hostBridge;
         if (!applyBridgeState(state)) return;
         bridgeReady = true;
-        const [latest, samples, settings, automation, devices, replayFiles, logs, triggerConfig, triggerStatus, captures] = await Promise.all([
+        const [latest, pages, settings, automation, devices, replayFiles, logs, triggerConfig, triggerStatus, captures] = await Promise.all([
           window.pss.getLatest(),
-          readTelemetryHistory(MAX_RETAINED_SAMPLES),
+          readTelemetryHistory(() => active),
           window.pss.getSettings(),
           window.pss.getAutomation(),
           window.pss.getDevices(),
@@ -367,10 +363,10 @@ export function App() {
           window.pss.getTriggerCaptures(),
         ]);
         if (!active || revision !== setpointRevision.current) return;
-        setSnapshot((current) => {
-          const merged = mergeTelemetryBatch(current.samples, samples, current.sampleEpoch);
-          return { ...current, state, latest, samples: merged.samples, sampleEpoch: merged.epoch, settings, automation, devices, replayFiles, logs, triggerConfig, triggerStatus, captures };
-        });
+        lastState = state;
+        lastEpoch = pages.at(-1)!.epoch;
+        setSnapshot(current => ({ ...current, state, latest, ...mergeHistory(current, pages),
+          settings, automation, devices, replayFiles, logs, triggerConfig, triggerStatus, captures }));
         setError(null);
       } catch (loadError) {
         if (active) {
@@ -378,14 +374,13 @@ export function App() {
           await refreshOfflineState();
         }
       } finally {
-        if (requestInFlight.current === requestToken) requestInFlight.current = null;
         if (active) setLoading(false);
-        if (active && statePollPending) void pollLive();
+        releaseRequest();
       }
     };
 
     // Slow path: keep one pending refresh so sample requests cannot starve state updates.
-    const pollLive = async () => {
+    const pollLive = async (justReadSamples = false) => {
       if (!active) return;
       statePollPending = true;
       if (requestInFlight.current !== null) return;
@@ -414,6 +409,14 @@ export function App() {
           window.pss.getTriggerCaptures(),
         ]);
         if (!active || revision !== setpointRevision.current) return;
+        // Keep the cursor warm at the state cadence off-screen, including one
+        // final read on disconnect. A session change always warrants a read.
+        const sourceChanged = state.sessionId !== lastState?.sessionId || state.sourceKind !== lastState?.sourceKind
+          || state.hasTelemetry !== lastState?.hasTelemetry;
+        if (!justReadSamples && (sourceChanged || (!fastActive.current && (state.hasTelemetry || state.isReplaying)))) {
+          samplePollPending = true;
+        }
+        lastState = state;
         setSnapshot((current) => ({ ...current, state, latest, triggerStatus, captures }));
         setError(null);
       } catch (pollError) {
@@ -422,46 +425,77 @@ export function App() {
           await refreshOfflineState();
         }
       } finally {
-        if (requestInFlight.current === requestToken) requestInFlight.current = null;
+        releaseRequest();
       }
     };
 
-    // Fast path: pull only new telemetry samples (~30 Hz) so gauges and traces stay live.
-    const pollSamples = async () => {
-      if (!active || requestInFlight.current !== null) return;
-      if (statePollPending) {
-        void pollLive();
-        return;
-      }
-      if (!bridgeReady) return;
+    const pollSamples = async (resume = false) => {
+      if (!active || !bridgeReady) return;
+      if (resume) samplePollPending = true;
+      if (requestInFlight.current !== null) return;
+      samplePollPending = false;
       requestInFlight.current = requestToken;
+      let epochChanged = false;
       try {
-        const batch = await window.pss.getSamples({ limit: 2000 });
+        const pages = await readTelemetryHistory(() => active && !statePollPending);
         if (!active || revision !== setpointRevision.current) return;
-        setSnapshot((current) => {
-          const merged = mergeTelemetryBatch(current.samples, batch, current.sampleEpoch);
-          if (merged.samples === current.samples && merged.epoch === current.sampleEpoch) return current;
-          const latest = latestFromWave(current, merged.samples.at(-1), merged.epoch);
-          return { ...current, samples: merged.samples, sampleEpoch: merged.epoch, latest };
+        const last = pages.at(-1)!;
+        if (pages.length === 1 && !last.samples.length && !last.lostSamples && last.epoch === lastEpoch) return;
+        // An epoch change may precede the next state tick, and DP200 may
+        // already have a meter reading but no waveform. Reconcile both now.
+        epochChanged = lastEpoch !== null && last.epoch !== lastEpoch;
+        if (epochChanged) statePollPending = true;
+        lastEpoch = last.epoch;
+        if (statePollPending && last.samples.length === SAMPLE_LIMIT) samplePollPending = true;
+        setSnapshot(current => {
+          const merged = mergeHistory(current, pages);
+          if (merged.samples === current.samples && merged.sampleEpoch === current.sampleEpoch) return current;
+          const latest = latestFromWave(current, merged.samples.at(-1), last.epoch);
+          return { ...current, ...merged, latest };
         });
       } catch {
         // Transient fast-path failure; the slow poll reports connectivity and payload errors.
       } finally {
-        if (requestInFlight.current === requestToken) requestInFlight.current = null;
-        if (active && statePollPending) void pollLive();
+        releaseRequest(epochChanged);
       }
     };
 
+    requestSamples.current = pollSamples;
     void loadInitial();
     slowTimer = window.setInterval(() => void pollLive(), 1000);
-    fastTimer = window.setInterval(() => void pollSamples(), 33);
     return () => {
       active = false;
+      requestSamples.current = null;
       if (retryTimer !== null) window.clearTimeout(retryTimer);
       if (slowTimer !== null) window.clearInterval(slowTimer);
-      if (fastTimer !== null) window.clearInterval(fastTimer);
     };
   }, [refreshKey]);
+
+  // Automation reads live V/I/mode and Device reads the meter. Do not infer
+  // the next sample time from a measured rate or from an empty response.
+  const needsLive = !isPreview && activePage !== 'trigger' && activePage !== 'system';
+  useEffect(() => {
+    if (!needsLive) return;
+    let timer: number | undefined;
+    const stop = () => {
+      window.clearInterval(timer);
+      timer = undefined;
+      fastActive.current = false;
+    };
+    const update = () => {
+      if (document.hidden) return stop();
+      if (timer !== undefined) return;
+      fastActive.current = true;
+      requestSamples.current?.(true);
+      timer = window.setInterval(() => requestSamples.current?.(false), 33);
+    };
+    document.addEventListener('visibilitychange', update);
+    update();
+    return () => {
+      document.removeEventListener('visibilitychange', update);
+      stop();
+    };
+  }, [needsLive]);
 
   useEffect(() => {
     if (!isPreview) return undefined;

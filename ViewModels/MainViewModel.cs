@@ -8,7 +8,6 @@ using PowerSupplyStudio.Core;
 using PowerSupplyStudio.Recording;
 using PowerSupplyStudio.Storage;
 using System.Windows;
-using System.Windows.Threading;
 
 namespace PowerSupplyStudio.ViewModels;
 
@@ -48,7 +47,8 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
     private int _pendingLogCount;
     private int _pendingAutomationEventCount;
 
-    private DispatcherTimer? _uiTimer;
+    internal IUiDispatcherAdapter Dispatcher { get; }
+    private IDisposable? _uiTimer;
     private Task? _initializeTask;
     private Task? _startupScanTask;
     private int _startupScanSuppressed;
@@ -108,8 +108,9 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
         Func<TelemetryCapture, CancellationToken, Task<string>>? saveCaptureAsync = null,
         Func<CancellationToken, Task<SettingsLoadResult>>? loadSettingsAsync = null,
         TimeSpan? scanAutoStopTimeout = null, TimeSpan? scanStopConfirmationTimeout = null,
-        Func<IReadOnlyList<string>>? hidDiscovery = null)
+        Func<IReadOnlyList<string>>? hidDiscovery = null, IUiDispatcherAdapter? dispatcher = null)
     {
+        Dispatcher = dispatcher ?? UiDispatcher.Current;
         _settingsStore = settingsStore ?? throw new ArgumentNullException(nameof(settingsStore));
         _loadSettingsAsync = loadSettingsAsync ?? _settingsStore.LoadAsync;
         _scanAutoStopTimeout = scanAutoStopTimeout ?? DefaultScanAutoStopTimeout;
@@ -131,7 +132,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
         _discovery = CreateDiscoveryService();
         _automation = new AutomationEngine(() => IsReplaying ? null : Volatile.Read(ref _session),
             () => !IsBusy && !_sending && (!_apiUiOperationScheduler.IsBusy || _apiAutomationStartLease) && !IsReplaying &&
-                ReferenceEquals(TelemetrySource, _session) && Volatile.Read(ref _disposed) == 0);
+                ReferenceEquals(TelemetrySource, _session) && Volatile.Read(ref _disposed) == 0, Dispatcher);
         _automation.PropertyChanged += (_, e) =>
         {
             if (e.PropertyName == nameof(AutomationEngine.IsRunning)) SyncOutputPanel();
@@ -161,8 +162,8 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
         WriteCharacteristicCommand = CreateAsyncCommand(WriteCharacteristicAsync, parameter => ManualBleAvailable && RawWriteUnlocked && parameter is GattCharacteristicItem { CanWrite: true });
         ToggleSubscribeCommand = CreateAsyncCommand(ToggleSubscribeAsync, parameter => ManualBleAvailable && RawWriteUnlocked && parameter is GattCharacteristicItem { CanNotify: true });
         SendRawCommand = CreateAsyncCommand(SendRawAsync, () => ManualBleAvailable && RawWriteUnlocked);
-        ClearFramesCommand = new RelayCommand(() => UiDispatcher.Post(Frames.Clear));
-        ClearLogsCommand = new RelayCommand(() => UiDispatcher.Post(Logs.Clear));
+        ClearFramesCommand = new RelayCommand(() => Dispatcher.Post(Frames.Clear));
+        ClearLogsCommand = new RelayCommand(() => Dispatcher.Post(Logs.Clear));
         ApplyPresetCommand = CreateAsyncCommand(ApplyPresetAsync, parameter => parameter is PresetGroup);
         SavePresetsCommand = CreateAsyncCommand(SavePresetsAsync);
         StartRecordingCommand = CreateAsyncCommand(StartRecordingAsync, () => HasTelemetry && !IsRecording);
@@ -268,10 +269,9 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
         get => _selectedService;
         set
         {
-            var dispatcher = Application.Current?.Dispatcher;
-            if (dispatcher is not null && !dispatcher.CheckAccess())
+            if (!Dispatcher.CheckAccess())
             {
-                UiDispatcher.Post(() => SelectedService = value);
+                Dispatcher.Post(() => SelectedService = value);
                 return;
             }
 
@@ -361,7 +361,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
         try
         {
             await InitializeAsync().ConfigureAwait(false);
-            await UiDispatcher.InvokeAsync(async () =>
+            await Dispatcher.InvokeAsync(async () =>
             {
                 if (!CanStartStartupScan) return;
                 await _apiUiOperationScheduler.ExecuteAsync(async () =>
@@ -382,7 +382,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
         {
             try
             {
-                await UiDispatcher.InvokeAsync(() =>
+                await Dispatcher.InvokeAsync(() =>
                 {
                     if (Volatile.Read(ref _disposed) != 0 || _apiStopping) return;
                     StatusText = $"启动 BLE 扫描失败：{exception.Message}";
@@ -427,7 +427,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
         try
         {
             var result = await _loadSettingsAsync(_lifetime.Token).ConfigureAwait(false);
-            await UiDispatcher.InvokeAsync(() =>
+            await Dispatcher.InvokeAsync(() =>
             {
                 if (Volatile.Read(ref _disposed) != 0)
                 {
@@ -464,7 +464,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
         }
         catch (Exception exception)
         {
-            await UiDispatcher.InvokeAsync(() =>
+            await Dispatcher.InvokeAsync(() =>
             {
                 if (Volatile.Read(ref _disposed) != 0) return;
                 EnsureUiTimer();
@@ -480,7 +480,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
         CancelScanAutoStop();
         try
         {
-            await UiDispatcher.InvokeAsync(() =>
+            await Dispatcher.InvokeAsync(() =>
             {
                 if (Volatile.Read(ref _disposed) != 0 || _apiStopping) return;
                 // A new watcher per scan keeps late callbacks and previously cached
@@ -542,7 +542,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
             {
                 try
                 {
-                    await UiDispatcher.InvokeAsync(async () =>
+                    await Dispatcher.InvokeAsync(async () =>
                     {
                         await _apiUiOperationScheduler.ExecuteAsync(async () =>
                         {
@@ -578,7 +578,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
         catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
         catch (Exception exception)
         {
-            try { await UiDispatcher.InvokeAsync(() => AddLog("ERROR", $"BLE 扫描自动停止失败：{exception.Message}")).ConfigureAwait(false); }
+            try { await Dispatcher.InvokeAsync(() => AddLog("ERROR", $"BLE 扫描自动停止失败：{exception.Message}")).ConfigureAwait(false); }
             catch (Exception) { }
         }
     }
@@ -742,7 +742,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
                 var native = new Dp200NativeSession(Dp200NativeTransport.UsbHid, hidPath);
                 AttachSession(native);
                 await native.ConnectAsync(token);
-                await UiDispatcher.InvokeAsync(() =>
+                await Dispatcher.InvokeAsync(() =>
                 {
                     Services.Clear();
                     Characteristics.Clear();
@@ -755,7 +755,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
             var session = new BleSession(selected.Address, BleSession.Dp200ThroughputExperimentEnabled);
             AttachSession(session);
             await session.ConnectAsync(token);
-            await UiDispatcher.InvokeAsync(() =>
+            await Dispatcher.InvokeAsync(() =>
             {
                 var availableServices = session.Services;
                 Services.Clear();
@@ -771,7 +771,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
             if (monitorDp200 && BleSession.IsDp200Name(selected.Name))
             {
                 await session.ConnectMonitorAsync(token);
-                await UiDispatcher.InvokeAsync(() => UpdateSessionState(session));
+                await Dispatcher.InvokeAsync(() => UpdateSessionState(session));
             }
         }
         catch (ApiRequestException exception) when (exception.Code == "recording_active")
@@ -781,7 +781,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
         catch (Exception exception)
         {
             await RemoveCurrentSessionAsync();
-            await UiDispatcher.InvokeAsync(() =>
+            await Dispatcher.InvokeAsync(() =>
             {
                 ResetDisconnectedState();
                 StatusText = $"连接失败：{exception.Message}";
@@ -814,7 +814,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
             TriggerEngine.Disarm("用户主动断开设备");
             await _automation.StopAsync();
             await RemoveCurrentSessionAsync();
-            await UiDispatcher.InvokeAsync(() =>
+            await Dispatcher.InvokeAsync(() =>
             {
                 ResetDisconnectedState();
                 StatusText = "未连接";
@@ -848,7 +848,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
                 await session.SetVoltageAsync(requestedVoltage);
                 await session.SetCurrentAsync(requestedCurrent);
                 await session.SetLimitsAsync(requestedLimits);
-                await UiDispatcher.InvokeAsync(() =>
+                await Dispatcher.InvokeAsync(() =>
                 {
                     UpdateSessionState(session);
                     AddLog("INFO", "已启动内置仿真会话；数值明确标记为仿真数据。");
@@ -861,7 +861,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
             catch (Exception exception)
             {
                 await RemoveCurrentSessionAsync();
-                await UiDispatcher.InvokeAsync(() =>
+                await Dispatcher.InvokeAsync(() =>
                 {
                     ResetDisconnectedState();
                     StatusText = $"仿真启动失败：{exception.Message}";
@@ -906,7 +906,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
         try
         {
             var services = await session.RefreshServicesAsync();
-            await UiDispatcher.InvokeAsync(() =>
+            await Dispatcher.InvokeAsync(() =>
             {
                 SelectedService = null;
                 Services.Clear();
@@ -935,7 +935,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
         try
         {
             var values = await session.GetCharacteristicsAsync(service);
-            await UiDispatcher.InvokeAsync(() =>
+            await Dispatcher.InvokeAsync(() =>
             {
                 if (!ReferenceEquals(SelectedService, service))
                 {
@@ -1078,7 +1078,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
         finally
         {
             // The XAML toggle is OneWay and must snap back even when control is refused.
-            await UiDispatcher.InvokeAsync(() => OnPropertyChanged(nameof(OutputOn)));
+            await Dispatcher.InvokeAsync(() => OnPropertyChanged(nameof(OutputOn)));
         }
     }
 
@@ -1284,7 +1284,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
         catch (Exception exception)
         {
             AddLog("ERROR", $"遥测 CSV 写入线程已停止：{exception.Message}");
-            await UiDispatcher.InvokeAsync(async () =>
+            await Dispatcher.InvokeAsync(async () =>
             {
                 if (!ReferenceEquals(Volatile.Read(ref _recorder), recorder))
                 {
@@ -1314,7 +1314,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
             var recorder = Volatile.Read(ref _recorder);
             if (recorder is null)
             {
-                await UiDispatcher.InvokeAsync(() => IsRecording = false);
+                await Dispatcher.InvokeAsync(() => IsRecording = false);
                 return;
             }
 
@@ -1334,7 +1334,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
             }
             finally
             {
-                await UiDispatcher.InvokeAsync(() =>
+                await Dispatcher.InvokeAsync(() =>
                 {
                     Volatile.Write(ref _recorder, null);
                     RecordingPath = null;
@@ -1493,7 +1493,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
 
         try
         {
-            await UiDispatcher.InvokeAsync(async () =>
+            await Dispatcher.InvokeAsync(async () =>
             {
                 if (!ReferenceEquals(_player, player))
                 {
@@ -1525,7 +1525,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
             await player.DisposeAsync();
         }
 
-        await UiDispatcher.InvokeAsync(() =>
+        await Dispatcher.InvokeAsync(() =>
         {
             IsReplaying = false;
             ReplayFileName = null;
@@ -1544,7 +1544,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
         try
         {
             AppSettings? snapshot = null;
-            await UiDispatcher.InvokeAsync(() =>
+            await Dispatcher.InvokeAsync(() =>
             {
                 snapshot = new AppSettings(
                     VoltageSetpoint,
@@ -1591,7 +1591,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
         var session = Volatile.Read(ref _session);
         if (session is null)
         {
-            await UiDispatcher.InvokeAsync(() =>
+            await Dispatcher.InvokeAsync(() =>
             {
                 Services.Clear();
                 Characteristics.Clear();
@@ -1600,7 +1600,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
             return;
         }
 
-        await UiDispatcher.InvokeAsync(() => DetachSession(session, clearRing: true));
+        await Dispatcher.InvokeAsync(() => DetachSession(session, clearRing: true));
         try
         {
             await session.DisconnectAsync();
@@ -1727,7 +1727,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
 
     private void OnSessionStateChanged(IDeviceSession session)
     {
-        UiDispatcher.Post(() =>
+        Dispatcher.Post(() =>
         {
             if (!ReferenceEquals(_session, session))
             {
@@ -1755,7 +1755,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
                     return;
                 }
 
-                await UiDispatcher.InvokeAsync(() =>
+                await Dispatcher.InvokeAsync(() =>
                 {
                     DetachSession(session, clearRing: true);
                     StatusText = "设备连接已断开";
@@ -1852,7 +1852,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
     private void OnDiscoveryStatusChanged(IBleDiscoveryService source,
         Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus status)
     {
-        UiDispatcher.Post(() =>
+        Dispatcher.Post(() =>
         {
             if (!ReferenceEquals(source, _discovery) || !IsScanning || Volatile.Read(ref _disposed) != 0) return;
             IsScanning = status is Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStatus.Started
@@ -1873,7 +1873,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
 
     private void OnAutomationEvent(AutomationEvent automationEvent)
     {
-        if (Application.Current?.Dispatcher is { } dispatcher && !dispatcher.CheckAccess())
+        if (!Dispatcher.CheckAccess())
         {
             EnqueueBounded(_pendingAutomationEvents, automationEvent, ref _pendingAutomationEventCount, MaximumAutomationEvents);
             return;
@@ -1884,7 +1884,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
 
     private void AddFrame(RawFrameRecord frame)
     {
-        if (Application.Current?.Dispatcher is { } dispatcher && !dispatcher.CheckAccess())
+        if (!Dispatcher.CheckAccess())
         {
             EnqueueBounded(_pendingFrames, frame, ref _pendingFrameCount, MaximumFrames);
             return;
@@ -1896,7 +1896,7 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
     private void AddLog(string level, string message)
     {
         var entry = new LogEntry(DateTimeOffset.UtcNow, level, message);
-        if (Application.Current?.Dispatcher is { } dispatcher && !dispatcher.CheckAccess())
+        if (!Dispatcher.CheckAccess())
         {
             EnqueueBounded(_pendingLogs, entry, ref _pendingLogCount, MaximumLogs);
             return;
@@ -1934,29 +1934,14 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
     private void EnsureUiTimer()
     {
         if (Volatile.Read(ref _disposed) != 0) return;
-        var dispatcher = Application.Current?.Dispatcher;
-        if (dispatcher is null || dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished)
+        if (!Dispatcher.IsAvailable) return;
+        if (!Dispatcher.CheckAccess())
         {
+            Dispatcher.Post(EnsureUiTimer);
             return;
         }
 
-        if (!dispatcher.CheckAccess())
-        {
-            _ = dispatcher.BeginInvoke(EnsureUiTimer, DispatcherPriority.DataBind);
-            return;
-        }
-
-        if (_uiTimer is not null)
-        {
-            return;
-        }
-
-        _uiTimer = new DispatcherTimer(DispatcherPriority.Background, dispatcher)
-        {
-            Interval = TimeSpan.FromMilliseconds(50)
-        };
-        _uiTimer.Tick += OnUiTimerTick;
-        _uiTimer.Start();
+        _uiTimer ??= Dispatcher.StartPeriodicTimer(TimeSpan.FromMilliseconds(50), OnUiTimerTick);
     }
 
     private void OnUiTimerTick(object? sender, EventArgs e)
@@ -2212,12 +2197,12 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
     }
 
     private AsyncRelayCommand CreateAsyncCommand(Func<object?, Task> execute, Func<bool>? canExecute = null) =>
-        new(parameter => UiDispatcher.InvokeAsync(() => _apiUiOperationScheduler.ExecuteAsync(
+        new(parameter => Dispatcher.InvokeAsync(() => _apiUiOperationScheduler.ExecuteAsync(
                 () => execute(parameter), _lifetime.Token)),
             _ => Volatile.Read(ref _disposed) == 0 && (canExecute?.Invoke() ?? true));
 
     private AsyncRelayCommand CreateAsyncCommand(Func<object?, Task> execute, Func<object?, bool> canExecute) =>
-        new(parameter => UiDispatcher.InvokeAsync(() => _apiUiOperationScheduler.ExecuteAsync(
+        new(parameter => Dispatcher.InvokeAsync(() => _apiUiOperationScheduler.ExecuteAsync(
                 () => execute(parameter), _lifetime.Token)),
             parameter => Volatile.Read(ref _disposed) == 0 && canExecute(parameter));
 
@@ -2365,15 +2350,11 @@ public sealed partial class MainViewModel : ObservableObject, IMainViewModel, ID
 
         try
         {
-            await UiDispatcher.InvokeAsync(() =>
+            await Dispatcher.InvokeAsync(() =>
             {
                 IsScanning = false;
-                if (_uiTimer is not null)
-                {
-                    _uiTimer.Stop();
-                    _uiTimer.Tick -= OnUiTimerTick;
-                    _uiTimer = null;
-                }
+                _uiTimer?.Dispose();
+                _uiTimer = null;
             });
         }
         catch (Exception exception)

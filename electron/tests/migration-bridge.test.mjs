@@ -125,6 +125,31 @@ function fixture(t, ...replies) {
   };
 }
 
+test('telemetry IPC forwards the host cursor and epoch across empty, overwritten and restarted batches', async t => {
+  const sample = { timestamp: '2026-01-01T00:00:00.123Z', voltage: 0.123456789012345, current: 0.000000012345678,
+    power: 1.23456789012, temperature: 26.25, energyWh: 0.000000000123, capacityAh: 1.13123456789, mode: 1, workSeconds: 0 };
+  const page = (epoch, requestedCursor, oldestCursor, samples) => ({ epoch, requestedCursor, oldestCursor,
+    nextCursor: Math.max(requestedCursor, oldestCursor) + samples.length,
+    lostSamples: Math.max(0, oldestCursor - requestedCursor), samples });
+  const f = fixture(t, page(captureId, 101, 101, [sample, sample]), page(captureId, 103, 101, []),
+    page(captureId, 103, 150, [sample]), page(otherCapture, 0, 0, []), page(otherCapture, 0, 0, [sample]));
+  const read = () => f.api.getSamples({ limit: 2000 });
+  const first = await read();
+  assert.deepEqual(first.samples.map(s => s.sequence), [101, 102]);
+  assert.equal(first.samples[1].voltageV, sample.voltage);
+  assert.equal(first.samples[1].energyWh, sample.energyWh);
+  assert.equal(first.samples[1].currentA, sample.current);
+  assert.equal(first.samples[1].workSeconds, 0);
+  assert.deepEqual(await read(), { epoch: captureId, lostSamples: 0, samples: [] });
+  const reset = await read();
+  assert.equal(reset.lostSamples, 47);
+  assert.equal(reset.samples[0].sequence, 150);
+  assert.deepEqual(await read(), { epoch: otherCapture, lostSamples: 0, samples: [] });
+  assert.equal((await read()).samples[0].sequence, 0);
+  const route = (cursor, epoch) => `GET /api/v1/telemetry/samples?cursor=${cursor}&limit=2000${epoch ? '&epoch=' + epoch : ''}`;
+  assert.deepEqual(f.routes(), [route(0), route(103, captureId), route(103, captureId), route(151, captureId), route(0, otherCapture)]);
+});
+
 // Emergency stop: the dedicated route, a current session and two output-off confirmations.
 test('紧急关断：自动化/故障中仍使用专用路由，确认响应后独立回读输出', async t => {
   const active = { ...state, isAutomationRunning: true, isBusy: true, fault: 'offline fault' };

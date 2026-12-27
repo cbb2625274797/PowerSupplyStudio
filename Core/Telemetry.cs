@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+
 namespace PowerSupplyStudio.Core;
 
 public enum OperatingMode
@@ -35,23 +37,28 @@ public readonly record struct TelemetryChanges(TelemetryVersion Version, long Fi
 /// </summary>
 public sealed class TelemetryRing
 {
-    private readonly TelemetrySample[] _buffer;
+    // Allocate history as it arrives. A page of 1024 samples stays below the LOH threshold.
+    private const int PageSize = 1024;
+    private readonly TelemetrySample[]?[] _pages;
     private readonly object _gate = new();
+    private long _lastReversal;
     private long _writeIndex;
     private long _count;
     private Guid _epoch = Guid.NewGuid();
 
-    public TelemetryRing(int capacity = 100000)
+    // Keep the full 1 h scope window at 100 Hz (360,001 inclusive points), plus headroom for panning.
+    public TelemetryRing(int capacity = 400_000)
     {
         if (capacity < 16)
         {
             throw new ArgumentOutOfRangeException(nameof(capacity));
         }
 
-        _buffer = new TelemetrySample[capacity];
+        Capacity = capacity;
+        _pages = new TelemetrySample[(capacity - 1) / PageSize + 1][];
     }
 
-    public int Capacity => _buffer.Length;
+    public int Capacity { get; }
 
     public TelemetryVersion Version
     {
@@ -81,7 +88,9 @@ public sealed class TelemetryRing
         {
             lock (_gate)
             {
-                return _count == 0 ? null : _buffer[(int)((_writeIndex - 1) % _buffer.Length)];
+                if (_count == 0) return null;
+                var index = (int)((_writeIndex - 1) % Capacity);
+                return _pages[index / PageSize]![index % PageSize];
             }
         }
     }
@@ -90,59 +99,97 @@ public sealed class TelemetryRing
     {
         lock (_gate)
         {
-            _buffer[(int)(_writeIndex % _buffer.Length)] = sample;
+            if (_count > 0 && sample.Timestamp < TimestampAt(_writeIndex - 1)) _lastReversal = _writeIndex;
+            var index = (int)(_writeIndex % Capacity);
+            var pageIndex = index / PageSize;
+            var page = _pages[pageIndex] ??= new TelemetrySample[Math.Min(PageSize, Capacity - pageIndex * PageSize)];
+            page[index % PageSize] = sample;
             _writeIndex++;
-            if (_count < _buffer.Length)
-            {
-                _count++;
-            }
+            if (_count < Capacity) _count++;
         }
     }
 
-    /// <summary>
-    /// Copies up to <paramref name="destination"/>.Length newest samples, oldest first.
-    /// Returns the number of samples written.
-    /// </summary>
-    public int Snapshot(TelemetrySample[] destination)
+    // Callers hold _gate and only request retained cursors. The last page can be short.
+    private void CopyRange(long first, Span<TelemetrySample> destination)
     {
-        ArgumentNullException.ThrowIfNull(destination);
+        var index = (int)(first % Capacity);
+        while (!destination.IsEmpty)
+        {
+            var source = _pages[index / PageSize]!.AsSpan(index % PageSize);
+            var take = Math.Min(source.Length, destination.Length);
+            source[..take].CopyTo(destination);
+            destination = destination[take..];
+            index += take;
+            if (index == Capacity) index = 0;
+        }
+    }
 
+    // Cursors refer to logical order even when the storage wraps.
+    private DateTimeOffset TimestampAt(long cursor)
+    {
+        var index = (int)(cursor % Capacity);
+        return _pages[index / PageSize]![index % PageSize].Timestamp;
+    }
+
+    private long Bound(long lo, DateTimeOffset time, bool upper)
+    {
+        var hi = _writeIndex;
+        while (lo < hi)
+        {
+            var mid = lo + (hi - lo) / 2;
+            var at = TimestampAt(mid);
+            if (at < time || (upper && at == time)) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo;
+    }
+
+    internal List<TelemetrySample> SnapshotWindow(DateTimeOffset from, DateTimeOffset to)
+    {
+        if (from > to) return [];
+        TelemetrySample[] unsorted;
         lock (_gate)
         {
-            var take = (int)Math.Min(_count, destination.Length);
-            var start = _writeIndex - take;
-            for (var i = 0; i < take; i++)
+            var oldest = _writeIndex - _count;
+            // A backward step no longer matters once its left sample has expired.
+            if (_lastReversal <= oldest)
             {
-                destination[i] = _buffer[(int)((start + i) % _buffer.Length)];
+                var start = Bound(oldest, from, upper: false);
+                var length = (int)(Bound(start, to, upper: true) - start);
+                var points = new List<TelemetrySample>(length);
+                CollectionsMarshal.SetCount(points, length);
+                CopyRange(start, CollectionsMarshal.AsSpan(points));
+                return points;
             }
+            unsorted = SnapshotAll();
+        }
+        // Preserve arrival order for ties. Never sort under the writer lock.
+        return unsorted.Where(p => p.Timestamp >= from && p.Timestamp <= to)
+            .OrderBy(p => p.Timestamp).ToList();
+    }
 
-            return take;
+    internal TelemetrySample[] SnapshotAll()
+    {
+        lock (_gate)
+        {
+            if (_count == 0) return [];
+            var samples = new TelemetrySample[(int)_count];
+            CopyRange(_writeIndex - _count, samples);
+            return samples;
         }
     }
 
-    /// <summary>
-    /// Copies the newest <paramref name="maxCount"/> samples, oldest first, without
-    /// touching more of the ring than the caller asked for. Used by the scope so a
-    /// long time base does not copy the whole history every frame.
-    /// </summary>
+    /// <summary>Copies the newest samples that fit, oldest first.</summary>
+    public int Snapshot(TelemetrySample[] destination) => Snapshot(destination, int.MaxValue);
+
     public int Snapshot(TelemetrySample[] destination, int maxCount)
     {
         ArgumentNullException.ThrowIfNull(destination);
-
-        if (maxCount <= 0)
-        {
-            return 0;
-        }
-
+        if (maxCount <= 0) return 0;
         lock (_gate)
         {
             var take = (int)Math.Min(_count, Math.Min(destination.Length, maxCount));
-            var start = _writeIndex - take;
-            for (var i = 0; i < take; i++)
-            {
-                destination[i] = _buffer[(int)((start + i) % _buffer.Length)];
-            }
-
+            CopyRange(_writeIndex - take, destination.AsSpan(0, take));
             return take;
         }
     }
@@ -155,11 +202,10 @@ public sealed class TelemetryRing
         {
             var oldest = _writeIndex - _count;
             var requested = epoch == _epoch ? Math.Min(cursor, _writeIndex) : oldest;
-            var start = Math.Max(oldest, Math.Min(requested, _writeIndex));
+            var start = Math.Max(oldest, requested);
             var take = (int)Math.Min(limit, _writeIndex - start);
-            var samples = new TelemetrySample[take];
-            for (var i = 0; i < take; i++)
-                samples[i] = _buffer[(int)((start + i) % _buffer.Length)];
+            var samples = take == 0 ? Array.Empty<TelemetrySample>() : new TelemetrySample[take];
+            CopyRange(start, samples);
             return new TelemetryBatch(_epoch, requested, start + take, oldest,
                 Math.Max(0, oldest - requested), samples);
         }
@@ -169,6 +215,8 @@ public sealed class TelemetryRing
     {
         lock (_gate)
         {
+            Array.Clear(_pages);
+            _lastReversal = 0;
             _writeIndex = 0;
             _count = 0;
             _epoch = Guid.NewGuid();
@@ -189,11 +237,7 @@ public sealed class TelemetryRing
             var reset = version.Epoch != _epoch || version.NextCursor < oldest || version.NextCursor > _writeIndex;
             var first = reset ? oldest : version.NextCursor;
             var take = (int)(_writeIndex - first);
-            for (var i = 0; i < take; i++)
-            {
-                destination[i] = _buffer[(int)((first + i) % _buffer.Length)];
-            }
-
+            CopyRange(first, destination.AsSpan(0, take));
             return new TelemetryChanges(new TelemetryVersion(_epoch, _writeIndex), first, take, reset);
         }
     }

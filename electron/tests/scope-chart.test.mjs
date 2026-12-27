@@ -1595,6 +1595,29 @@ test('WebGL2: stacked and overlay draw raw segments, preserve gaps/statistics an
   }
 });
 
+test('paged live history: retention, GPU deltas, paused snapshots and out-of-order fallback', (t) => {
+  const { TelemetryHistory } = offlineLoader(vm.createContext({}))(compile('../telemetryHistory.ts'), {});
+  const initial = series(100_000, 10);
+  const samples = TelemetryHistory.empty.merge({ epoch: 'a', lostSamples: 0, samples: initial }, null);
+  for (const webgl of [false, true]) {
+    const chart = mountChart(t, { samples, sampleEpoch: 'a', windowSeconds: 60, visibleChannels: ['voltageV'] }, { webgl });
+    const writes = webgl ? chart.gl.uploads.length : 0;
+    const points = [sampleAt(100_000, 10), sampleAt(100_001, 10, { voltageV: 33 }), sampleAt(100_002, 10)];
+    const next = samples.merge({ epoch: 'a', lostSamples: 0, samples: points }, 'a');
+    chart.update({ samples: next });
+    assertStats(chart.stats, expectedStats(initial.slice(-6001).concat(points), chart.props));
+    if (webgl) assert.deepEqual(chart.gl.uploads.slice(writes).map(write => write.data.length), [9]);
+    chart.update({ paused: true });
+    const frozen = structuredClone(chart.stats);
+    const reset = series(1000, 10, i => i === 512 ? { sampledAt: null } : i === 700 ? { sampledAt: BASE_TIME + 10 } : {});
+    const replacement = next.merge({ epoch: 'b', lostSamples: 0, samples: reset }, 'a');
+    chart.update({ samples: replacement, sampleEpoch: 'b' });
+    assert.deepEqual(chart.stats, frozen);
+    chart.update({ paused: false });
+    assertStats(chart.stats, expectedStats(reset, chart.props));
+  }
+});
+
 test('WebGL2: overlapping rolling batches upload only new samples and retain one buffer per channel', (t) => {
   let samples = series(6001, 10);
   const watch = observeValue(samples[3000]);

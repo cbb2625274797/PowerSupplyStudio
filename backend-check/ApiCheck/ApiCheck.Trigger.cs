@@ -182,8 +182,9 @@ internal static partial class Program
         Check(File.Exists(csvPath), "capture CSV remains inside the temporary capture directory");
         var originalCsv = await File.ReadAllBytesAsync(csvPath);
         var savedAgain = await Send(http, "POST", "/api/v1/trigger/save", new { captureId });
+        var savedCsvContent = await File.ReadAllBytesAsync(csvPath);
         Check(savedAgain.GetProperty("outcome").GetString() == "confirmed"
-            && originalCsv.SequenceEqual(await File.ReadAllBytesAsync(csvPath)),
+            && originalCsv.SequenceEqual(savedCsvContent),
             "saving an existing capture is idempotent and cannot alter its existing CSV");
         Check(!(await Send(http, "GET", "/api/v1/trigger/status")).GetProperty("isArmed").GetBoolean(),
             "single-shot simulated capture completes by disarming the monitor");

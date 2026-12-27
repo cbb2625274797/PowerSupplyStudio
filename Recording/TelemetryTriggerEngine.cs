@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.IO;
 using System.Text.Json.Serialization;
 using PowerSupplyStudio.Core;
@@ -94,6 +95,12 @@ public sealed record CaptureRuleSet(
     bool SingleShot,
     bool AutoSave)
 {
+    internal CaptureRuleSet Snapshot()
+    {
+        ArgumentNullException.ThrowIfNull(Conditions);
+        return this with { Conditions = Conditions.ToImmutableArray() };
+    }
+
     public static CaptureRuleSet CreateDefault() => new(
         CaptureMatchMode.All,
         [new CaptureCondition(CaptureSignal.Current, CaptureComparison.GreaterThan, 2, DurationMilliseconds: 100)],
@@ -228,11 +235,12 @@ public sealed class TelemetryTriggerEngine
     public void Configure(CaptureRuleSet configuration)
     {
         ArgumentNullException.ThrowIfNull(configuration);
+        configuration = configuration.Snapshot();
         configuration.Validate();
         lock (_gate)
         {
             if (_armed) throw new InvalidOperationException("请先停止触发监听，再编辑规则。");
-            _configuration = configuration with { Conditions = configuration.Conditions.ToArray() };
+            _configuration = configuration;
             _conditions = new ConditionState?[configuration.Conditions.Count];
             _status = "规则已保存 · 未布防";
         }
@@ -411,7 +419,7 @@ public sealed class TelemetryTriggerEngine
             }
             else if (_armed)
             {
-                var states = new bool[_configuration.Conditions.Count];
+                Span<bool> states = stackalloc bool[_configuration.Conditions.Count];
                 for (var index = 0; index < _configuration.Conditions.Count; index++)
                 {
                     var condition = _configuration.Conditions[index];
@@ -429,7 +437,7 @@ public sealed class TelemetryTriggerEngine
                     state.Satisfied = UpdateDuration(condition, state, Matches(condition, gap, state), now);
                     states[index] = state.Satisfied;
                 }
-                var combined = _configuration.MatchMode == CaptureMatchMode.All ? states.All(value => value) : states.Any(value => value);
+                var combined = _configuration.MatchMode == CaptureMatchMode.All ? !states.Contains(false) : states.Contains(true);
                 if (_needsRearm)
                 {
                     if (!combined) { _needsRearm = false; _status = "已重新布防 · 等待下一次触发"; }
@@ -539,7 +547,7 @@ public sealed class TelemetryTriggerEngine
         lock (_gate)
         {
             if (_captures.Any(item => item.Id == capture.Id)) return;
-            _captures.Add(capture);
+            _captures.Add(capture with { Configuration = capture.Configuration.Snapshot() });
             _retainedSamples += capture.Samples.Length;
             while (_captures.Count > MaximumRetainedCaptures || _retainedSamples > MaximumRetainedSamples)
             {
@@ -577,7 +585,7 @@ public sealed class TelemetryTriggerEngine
     private string? ObserveCore(in TelemetrySample sample, TelemetryRing ring, DateTimeOffset at, int protectionCode, bool connected,
         double gapMilliseconds, bool statusOnly = false, bool observeStatus = true)
     {
-        var states = new bool[_configuration.Conditions.Count];
+        Span<bool> states = stackalloc bool[_configuration.Conditions.Count];
         var hasFutureState = false;
         for (var index = 0; index < _configuration.Conditions.Count; index++)
         {
@@ -604,7 +612,7 @@ public sealed class TelemetryTriggerEngine
             state.PreviousValue = value;
             state.HasPrevious = true;
         }
-        var combined = _configuration.MatchMode == CaptureMatchMode.All ? states.All(value => value) : states.Any(value => value);
+        var combined = _configuration.MatchMode == CaptureMatchMode.All ? !states.Contains(false) : states.Contains(true);
         if (_active is not null) return null;
         if (!_armed) return null;
         if (_needsRearm)
@@ -634,14 +642,10 @@ public sealed class TelemetryTriggerEngine
     private void StartCapture(in TelemetrySample sample, TelemetryRing ring, DateTimeOffset triggerAt, string reason,
         string? eventIntegrityReason = null)
     {
-        var buffer = new TelemetrySample[ring.Capacity];
-        var count = ring.Snapshot(buffer);
         var preStart = triggerAt - TimeSpan.FromSeconds(_configuration.PreTriggerSeconds);
-        var pre = buffer.AsSpan(0, count).ToArray()
-            .Where(point => point.Timestamp >= preStart && point.Timestamp <= triggerAt)
-            .OrderBy(point => point.Timestamp).ToList();
-        var preGapLimit = EstimateGapLimitMilliseconds(pre);
+        var pre = ring.SnapshotWindow(preStart, triggerAt);
         var medianInterval = EstimateMedianIntervalMilliseconds(pre);
+        var preGapLimit = Math.Max(50, medianInterval * 3.5);
         var preCoverageTolerance = TimeSpan.FromMilliseconds(Math.Max(20, medianInterval * 2));
         var hasPreGap = HasSampleGap(pre, preGapLimit)
             || pre.Count > 0 && (triggerAt - pre[^1].Timestamp).TotalMilliseconds > Math.Max(preGapLimit, 500);
@@ -769,9 +773,6 @@ public sealed class TelemetryTriggerEngine
         intervals.Sort();
         return intervals[intervals.Count / 2];
     }
-
-    private static double EstimateGapLimitMilliseconds(IReadOnlyList<TelemetrySample> samples) =>
-        Math.Max(50, EstimateMedianIntervalMilliseconds(samples) * 3.5);
 
     private static bool HasSampleGap(IReadOnlyList<TelemetrySample> samples, double gapLimitMilliseconds)
     {

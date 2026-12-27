@@ -7,9 +7,11 @@ using System.Text.Json;
 
 var projectRoot = FindProjectRoot(AppContext.BaseDirectory);
 var packaged = args.Contains("--packaged", StringComparer.Ordinal);
+var staged = args.Contains("--staged", StringComparer.Ordinal);
+if (staged && !packaged) throw new ArgumentException("--staged requires --packaged");
 var hostDirectory = packaged
-    ? Path.Combine(projectRoot, "electron", "release", "win-unpacked", "resources", "backend")
-    : Path.Combine(projectRoot, "bin", "Release", "net9.0-windows10.0.19041.0");
+    ? Path.Combine(projectRoot, "electron", staged ? "artifacts/stage-net10" : "release", "win-unpacked", "resources", "backend")
+    : Path.Combine(projectRoot, "bin", "Release", "net10.0-windows10.0.19041.0");
 var hostPath = Path.Combine(hostDirectory, "PowerSupplyStudio.exe");
 if (!File.Exists(hostPath)) throw new FileNotFoundException("Release backend executable was not built.", hostPath);
 
@@ -18,6 +20,16 @@ using (var stream = File.OpenRead(assemblyPath))
 using (var pe = new System.Reflection.PortableExecutable.PEReader(stream))
 {
     var metadata = System.Reflection.Metadata.PEReaderExtensions.GetMetadataReader(pe);
+    // Inspect the actual DLL being exercised, not the test project's reference assembly.
+    var ring = metadata.TypeDefinitions.Select(h => metadata.GetTypeDefinition(h)).Single(type =>
+        metadata.GetString(type.Namespace) == "PowerSupplyStudio.Core" && metadata.GetString(type.Name) == "TelemetryRing");
+    var parameter = ring.GetMethods().Select(h => metadata.GetMethodDefinition(h))
+        .Where(m => metadata.GetString(m.Name) == ".ctor").SelectMany(m => m.GetParameters())
+        .Select(h => metadata.GetParameter(h)).Single(p => metadata.GetString(p.Name) == "capacity");
+    var capacity = metadata.GetBlobReader(metadata.GetConstant(parameter.GetDefaultValue()).Value).ReadInt32();
+    if (capacity != 400_000) throw new InvalidDataException($"Unexpected host telemetry capacity: {capacity}.");
+    Console.WriteLine($"PASS: checked host DLL telemetry capacity: {capacity}.");
+
     foreach (var handle in metadata.TypeDefinitions)
     {
         var type = metadata.GetTypeDefinition(handle);
@@ -47,6 +59,7 @@ try
     if (visibleTopLevelWindows.Count != 0)
         throw new InvalidDataException($"Electron host created {visibleTopLevelWindows.Count} visible top-level window(s).");
     Console.WriteLine("PASS: Electron host creates no visible top-level WPF window.");
+    await CheckDiagnosticSnapshotsAsync(host);
 
     using var client = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false })
     {
@@ -107,6 +120,31 @@ try
 finally
 {
     runtimeDirectory.Delete(recursive: true);
+}
+
+static async Task CheckDiagnosticSnapshotsAsync(OfflineHost host)
+{
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+    for (var index = 0; index < 8; index++)
+    {
+        // Use only this test child's pipe, with a fresh connection for each read like Electron.
+        using var pipe = new System.IO.Pipes.NamedPipeClientStream(".", host.DiagnosticPipeName,
+            System.IO.Pipes.PipeDirection.InOut, System.IO.Pipes.PipeOptions.Asynchronous);
+        await pipe.ConnectAsync(timeout.Token);
+        var id = $"snapshot-{index}";
+        var request = JsonSerializer.Serialize(new { id, command = "snapshot" }) + "\n";
+        await pipe.WriteAsync(System.Text.Encoding.UTF8.GetBytes(request), timeout.Token);
+        using var reader = new StreamReader(pipe);
+        var line = await reader.ReadLineAsync(timeout.Token) ?? throw new InvalidDataException("Missing diagnostic snapshot.");
+        OfflineHost.CheckNoCredentials(line, [host.Token]);
+        using var reply = JsonDocument.Parse(line);
+        var root = reply.RootElement;
+        if (root.GetProperty("id").GetString() != id || !root.GetProperty("ok").GetBoolean()
+            || root.GetProperty("snapshot").GetProperty("connected").GetBoolean()
+            || root.GetProperty("snapshot").GetProperty("canManage").GetBoolean())
+            throw new InvalidDataException("Unexpected offline diagnostic response.");
+    }
+    Console.WriteLine("PASS: repeated read-only diagnostic snapshots from the isolated child, disconnected and read-only.");
 }
 
 static string FindBundledClient(string hostDirectory)
@@ -379,6 +417,7 @@ sealed class OfflineHost(Process process, Uri endpoint, string token, string ins
     string registrationPath, string registrationJson, Task<string> standardOutput, Task<string> standardError) : IAsyncDisposable
 {
     internal Process Process { get; } = process;
+    internal string DiagnosticPipeName => $"PowerSupplyStudio.Diag.{Process.Id}";
     internal Uri Endpoint { get; } = endpoint;
     internal string Token { get; private set; } = token;
     internal string InstanceId { get; } = instanceId;
@@ -439,6 +478,8 @@ sealed class OfflineHost(Process process, Uri endpoint, string token, string ins
                 output = process.StandardOutput.ReadToEndAsync();
                 var host = new OfflineHost(process, uri, token, instanceId!, process.StartTime.ToUniversalTime().ToFileTimeUtc(),
                     registrationPath, registrationJson, output, errors);
+                if (root.GetProperty("diagPipeName").GetString() != host.DiagnosticPipeName)
+                    throw new InvalidDataException("Diagnostic pipe does not belong to the offline child.");
                 host.ValidateRegistration();
                 return host;
             }

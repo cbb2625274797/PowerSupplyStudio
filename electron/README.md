@@ -1,6 +1,6 @@
 # Power Supply Studio · Electron
 
-Electron provides the main Windows UI. React and TypeScript implement the six pages plus a separate diagnostic window, while **two small utility windows remain native**. The .NET 9 host runs a WPF dispatcher without a window by default. It owns BLE, DP200 transactions, telemetry and automation.
+Electron provides the main Windows UI. React and TypeScript implement the six pages plus a separate diagnostic window, while **two small utility windows remain native**. The .NET 10 host runs a WPF dispatcher without a window by default. It owns BLE, DP200 transactions, telemetry and automation.
 
 See the [root README](../README.md) for the overall architecture, features, safety model and verification commands.
 
@@ -43,7 +43,9 @@ The Device page opens an Electron diagnostic window (`diagnostics.html`, `preloa
 
 ## Development and packaging
 
-Run these commands from this directory. Publishing the host and packaging require Windows x64 Python 3.11+ and `python -I -m pip install PyInstaller==6.19.0` on the build machine. Neither the desktop app nor the packaged Agent client requires a system Python installation.
+Run these commands from this directory with Node.js 20+ and the .NET 10 LTS SDK on PATH. Publishing the host and packaging require Windows x64 Python 3.11+ and `python -I -m pip install PyInstaller==6.19.0` on the build machine. Neither the desktop app nor the packaged Agent client requires a system Python installation.
+
+Use `npm run package:win:stage` to verify a candidate in `artifacts/stage-net10/win-unpacked` without replacing the live unpacked directory. From the repository root, run `dotnet run --project backend-check/ElectronHostCheck -c Release -- --packaged --staged` to check its actual child process and bundled Agent. The optional `PssRustReplay=true` MSBuild property requires Cargo and MSVC for Windows x64; it only accelerates recording playback, not hardware control. See the root README for the comparison and fallback commands.
 
 ```powershell
 npm ci
@@ -59,7 +61,7 @@ npm run package:win
 
 ```powershell
 npm run publish:host
-$env:PSS_BACKEND_EXE = (Resolve-Path ..\bin\Release\publish\PowerSupplyStudio.exe)
+$env:PSS_BACKEND_EXE = (Resolve-Path ..\bin\Release\publish-net10\PowerSupplyStudio.exe)
 npm run dev
 ```
 

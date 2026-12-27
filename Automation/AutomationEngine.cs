@@ -29,13 +29,18 @@ public sealed class SequenceProgram : ObservableObject, ISequenceProgram
     private int _loopCount = 1;
     private bool _outputOffAtEnd;
 
-    public SequenceProgram()
+    private readonly IUiDispatcherAdapter _dispatcher;
+
+    public SequenceProgram() : this(UiDispatcher.Current) { }
+
+    internal SequenceProgram(IUiDispatcherAdapter dispatcher)
     {
+        _dispatcher = dispatcher;
         Groups = [new OutputSequenceGroup()];
         Groups.CollectionChanged += OnGroupsChanged;
         SubscribeToGroupSteps();
 
-        AddGroupCommand = new RelayCommand(() => UiDispatcher.Post(() => Groups.Add(new OutputSequenceGroup())));
+        AddGroupCommand = new RelayCommand(() => _dispatcher.Post(() => Groups.Add(new OutputSequenceGroup())));
         RemoveGroupCommand = new RelayCommand(parameter => RemoveGroup(parameter as OutputSequenceGroup));
         MoveGroupUpCommand = new RelayCommand(parameter => MoveGroup(parameter as OutputSequenceGroup, -1));
         MoveGroupDownCommand = new RelayCommand(parameter => MoveGroup(parameter as OutputSequenceGroup, 1));
@@ -93,7 +98,7 @@ public sealed class SequenceProgram : ObservableObject, ISequenceProgram
     internal async Task<SequenceSnapshot> CreateSnapshotAsync()
     {
         SequenceSnapshot? snapshot = null;
-        await UiDispatcher.InvokeAsync(() =>
+        await _dispatcher.InvokeAsync(() =>
         {
             var groups = Groups.Select(group => group.CreateSnapshot()).ToImmutableArray();
             snapshot = new SequenceSnapshot(groups, Loop, LoopCount, OutputOffAtEnd);
@@ -175,7 +180,7 @@ public sealed class SequenceProgram : ObservableObject, ISequenceProgram
 
     private void AddStep(OutputSequenceGroup? group)
     {
-        UiDispatcher.Post(() =>
+        _dispatcher.Post(() =>
         {
             if (group is null)
             {
@@ -189,13 +194,13 @@ public sealed class SequenceProgram : ObservableObject, ISequenceProgram
 
     private void RemoveGroup(OutputSequenceGroup? group)
     {
-        if (group is not null) UiDispatcher.Post(() => Groups.Remove(group));
+        if (group is not null) _dispatcher.Post(() => Groups.Remove(group));
     }
 
     private void MoveGroup(OutputSequenceGroup? group, int offset)
     {
         if (group is null) return;
-        UiDispatcher.Post(() =>
+        _dispatcher.Post(() =>
         {
             var index = Groups.IndexOf(group);
             var target = index + offset;
@@ -206,7 +211,7 @@ public sealed class SequenceProgram : ObservableObject, ISequenceProgram
     private void DuplicateGroup(OutputSequenceGroup? group)
     {
         if (group is null) return;
-        UiDispatcher.Post(() =>
+        _dispatcher.Post(() =>
         {
             var index = Groups.IndexOf(group);
             if (index >= 0) Groups.Insert(index + 1, group.Clone());
@@ -216,13 +221,13 @@ public sealed class SequenceProgram : ObservableObject, ISequenceProgram
     private void RemoveStep(SequenceStep? step)
     {
         if (step is null) return;
-        UiDispatcher.Post(() => FindGroup(step)?.Steps.Remove(step));
+        _dispatcher.Post(() => FindGroup(step)?.Steps.Remove(step));
     }
 
     private void MoveStep(SequenceStep? step, int offset)
     {
         if (step is null) return;
-        UiDispatcher.Post(() =>
+        _dispatcher.Post(() =>
         {
             var group = FindGroup(step);
             if (group is null) return;
@@ -235,7 +240,7 @@ public sealed class SequenceProgram : ObservableObject, ISequenceProgram
     private void DuplicateStep(SequenceStep? step)
     {
         if (step is null) return;
-        UiDispatcher.Post(() =>
+        _dispatcher.Post(() =>
         {
             var group = FindGroup(step);
             if (group is null) return;
@@ -249,7 +254,7 @@ public sealed class SequenceProgram : ObservableObject, ISequenceProgram
 
     private void LoadExample()
     {
-        UiDispatcher.Post(() =>
+        _dispatcher.Post(() =>
         {
             Groups.Clear();
             var startup = new OutputSequenceGroup { Name = "启动阶段" };
@@ -311,7 +316,7 @@ public sealed class SequenceProgram : ObservableObject, ISequenceProgram
             return result;
         }).ToArray();
 
-        await UiDispatcher.InvokeAsync(() =>
+        await _dispatcher.InvokeAsync(() =>
         {
             Groups.Clear();
             foreach (var group in groups) Groups.Add(group);
@@ -500,7 +505,8 @@ public sealed class AutomationEngine : ObservableObject, IAutomationEngine, IAsy
     private readonly Func<IDeviceSession?> _sessionProvider;
     private readonly SemaphoreSlim _writeGate = new(1, 1);
     private readonly object _cancellationGate = new();
-    private readonly SequenceProgram _sequence = new();
+    private readonly IUiDispatcherAdapter _dispatcher;
+    private readonly SequenceProgram _sequence;
     private readonly SweepProgram _sweep = new();
     private readonly TimerProgram _timer = new();
     private readonly object _stepUiGate = new();
@@ -528,8 +534,11 @@ public sealed class AutomationEngine : ObservableObject, IAutomationEngine, IAsy
 
     public AutomationEngine(Func<IDeviceSession?> sessionProvider) : this(sessionProvider, () => true) { }
 
-    internal AutomationEngine(Func<IDeviceSession?> sessionProvider, Func<bool> canStart)
+    internal AutomationEngine(Func<IDeviceSession?> sessionProvider, Func<bool> canStart,
+        IUiDispatcherAdapter? dispatcher = null)
     {
+        _dispatcher = dispatcher ?? UiDispatcher.Current;
+        _sequence = new SequenceProgram(_dispatcher);
         _canStart = canStart;
         _sessionProvider = sessionProvider ?? throw new ArgumentNullException(nameof(sessionProvider));
         _sequence.Message += (level, message) => Publish(new AutomationEvent(DateTimeOffset.UtcNow, level, message));
@@ -1470,7 +1479,7 @@ public sealed class AutomationEngine : ObservableObject, IAutomationEngine, IAsy
             System.Diagnostics.Stopwatch.GetTimestamp(), duration, frequency);
         var label = stepLabel ?? CurrentStepText;
         Func<TimeSpan, CancellationToken, Task>? updateCountdown = duration.TotalSeconds >= 0.2
-            ? (remaining, cancellationToken) => UiDispatcher.InvokeAsync(() =>
+            ? (remaining, cancellationToken) => _dispatcher.InvokeAsync(() =>
             {
                 if (!cancellationToken.IsCancellationRequested)
                 {
@@ -1502,7 +1511,7 @@ public sealed class AutomationEngine : ObservableObject, IAutomationEngine, IAsy
 
         if (shouldPost)
         {
-            UiDispatcher.Post(() => FlushStepState(generation));
+            _dispatcher.Post(() => FlushStepState(generation));
         }
     }
 
@@ -1708,7 +1717,7 @@ public sealed class AutomationEngine : ObservableObject, IAutomationEngine, IAsy
     private async Task SetRunStateAsync(string status, double progress, string? step, bool running)
     {
         InvalidateStepUi();
-        await UiDispatcher.InvokeAsync(() =>
+        await _dispatcher.InvokeAsync(() =>
         {
             StatusText = status;
             Progress = progress;
@@ -1718,7 +1727,7 @@ public sealed class AutomationEngine : ObservableObject, IAutomationEngine, IAsy
     }
 
     private Task SetProgressAsync(double progress) =>
-        UiDispatcher.InvokeAsync(() => Progress = progress);
+        _dispatcher.InvokeAsync(() => Progress = progress);
 
     private void Publish(AutomationEvent automationEvent)
     {

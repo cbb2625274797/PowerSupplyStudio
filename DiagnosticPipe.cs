@@ -42,7 +42,8 @@ internal sealed class DiagnosticPipe : IDisposable
                 pipe = new NamedPipeServerStream(_pipeName, PipeDirection.InOut, NamedPipeServerStream.MaxAllowedServerInstances,
                     PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly, 8192, 65536);
                 await pipe.WaitForConnectionAsync(_lifetime.Token).ConfigureAwait(false);
-                _ = Task.Run(() => ServeConnectionAsync(pipe, _lifetime.Token));
+                // Pass the stream and token by value before releasing the listener's reference.
+                _ = ServeConnectionAsync(pipe, _lifetime.Token);
                 pipe = null; // Ownership moved to ServeConnectionAsync.
             }
             catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
@@ -155,19 +156,14 @@ internal sealed class DiagnosticPipe : IDisposable
         }
     }
 
-    private static async Task OnUiAsync(Action action)
+    private Task OnUiAsync(Action action) => OnUiAsync(() =>
     {
-        var dispatcher = System.Windows.Application.Current?.Dispatcher;
-        if (dispatcher is null || dispatcher.CheckAccess()) { action(); return; }
-        await dispatcher.InvokeAsync(action, System.Windows.Threading.DispatcherPriority.DataBind).Task.ConfigureAwait(false);
-    }
+        action();
+        return true;
+    });
 
-    private static async Task<T> OnUiAsync<T>(Func<T> action)
-    {
-        var dispatcher = System.Windows.Application.Current?.Dispatcher;
-        if (dispatcher is null || dispatcher.CheckAccess()) return action();
-        return await dispatcher.InvokeAsync(action, System.Windows.Threading.DispatcherPriority.DataBind).Task.ConfigureAwait(false);
-    }
+    private Task<T> OnUiAsync<T>(Func<T> action) =>
+        _viewModel.Dispatcher.InvokeRequiredAsync(() => Task.FromResult(action()), _lifetime.Token);
 
     private Task<DiagnosticSnapshot> SnapshotAsync(bool includeGatt) => OnUiAsync(() => BuildSnapshot(includeGatt));
 

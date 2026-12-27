@@ -121,6 +121,7 @@ internal static partial class Program
             Check(captureStore.DirectoryPath == Path.Combine(directory.FullName, "captures"),
                 "capture store is rooted under the injected temporary SettingsStore directory");
             await vm.InitializeAsync();
+            await DispatcherChecks(directory.FullName, vm);
             await AutomationTimingChecks();
             TriggerEngineChecks();
             await CaptureStoreChecks(directory.FullName);

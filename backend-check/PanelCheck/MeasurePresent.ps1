@@ -1,7 +1,7 @@
 # Opt-in synthetic foreground test. Counts D3D9 Present completions, not DWM display frames.
 param([string[]]$Views=@('dashboard','scope'), [string]$Phases='baseline,overlay')
 $ErrorActionPreference='Stop'
-$dll=Join-Path $PSScriptRoot 'bin\Release\net9.0-windows10.0.19041.0\PanelCheck.dll'
+$dll=Join-Path $PSScriptRoot 'bin\Release\net10.0-windows10.0.19041.0\PanelCheck.dll'
 if (!(Test-Path $dll)) {throw 'Build PanelCheck in Release first'}
 foreach ($view in $Views) {
     $name='PssMeasure'+[guid]::NewGuid().ToString('N')

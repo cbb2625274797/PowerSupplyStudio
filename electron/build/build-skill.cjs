@@ -46,7 +46,7 @@ function checkSkillFiles(skills) {
 }
 
 function buildSkill() {
-  const skills = join(root, 'bin/Release/publish/skills');
+  const skills = join(root, 'bin/Release/publish-net10/skills');
   const folder = join(skills, 'dp200-studio');
   const scripts = join(folder, 'scripts');
   const bin = join(folder, 'bin');

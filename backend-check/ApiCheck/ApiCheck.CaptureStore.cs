@@ -57,8 +57,10 @@ internal static partial class Program
             var conflictRejected = false;
             try { await store.SaveAsync(conflicting); }
             catch (IOException) { conflictRejected = true; }
-            Check(conflictRejected && originalCsv.SequenceEqual(await File.ReadAllBytesAsync(csvPath))
-                && originalJson == await File.ReadAllTextAsync(jsonPath),
+            var conflictingCsv = await File.ReadAllBytesAsync(csvPath);
+            var conflictingJson = await File.ReadAllTextAsync(jsonPath);
+            Check(conflictRejected && originalCsv.SequenceEqual(conflictingCsv)
+                && originalJson == conflictingJson,
                 "conflicting duplicate cannot overwrite or delete the earlier archive");
 
             var loaded = await store.LoadAsync(capture.Id);
@@ -184,7 +186,8 @@ internal static partial class Program
             var orphanRejected = false;
             try { await store.SaveAsync(isolated); }
             catch (IOException) { orphanRejected = true; }
-            Check(orphanRejected && orphanBytes.SequenceEqual(await File.ReadAllBytesAsync(orphanCsv)),
+            var orphanCsvContent = await File.ReadAllBytesAsync(orphanCsv);
+            Check(orphanRejected && orphanBytes.SequenceEqual(orphanCsvContent),
                 "failed save never deletes an existing orphan CSV");
 
             var invalidTime = capture with { Id = Guid.NewGuid(), TriggeredAt = DateTimeOffset.MinValue };

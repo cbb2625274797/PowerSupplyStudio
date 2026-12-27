@@ -16,7 +16,8 @@ import {
   Battery,
   Bolt,
 } from 'lucide-react';
-import type { OutputSetpoint, Telemetry, TelemetrySample } from '@shared/pss';
+import type { OutputSetpoint, Telemetry } from '@shared/pss';
+import type { TelemetrySeries } from '../telemetryHistory';
 import { InstrumentGauge, TrendCanvas } from '../components/TelemetryCanvas';
 import type { PageContext } from '../pageTypes';
 import { DashboardPresets, validSetpoint } from './DashboardPresets';
@@ -26,7 +27,35 @@ import '../styles/dashboard.css';
 interface DashboardProps {
   context: PageContext;
   telemetry: Telemetry | null;
-  samples: TelemetrySample[];
+  samples: TelemetrySeries;
+}
+
+// The chart and its rate label must use the same inclusive 60 s window. Only
+// ordered histories can skip the old prefix; preserve acquisition order otherwise.
+function selectTrendWindow(samples: TelemetrySeries) {
+  const ordered = !Array.isArray(samples) && samples.ordered;
+  const valid = ordered ? samples : (Array.isArray(samples) ? samples : samples.toArray())
+    .filter(sample => Number.isFinite(sample.sampledAt));
+  if (!valid.length) return { count: 0, rate: 0, windowSeconds: 60, visible: valid, first: 0 };
+  const latestAt = valid.at(-1)!.sampledAt!;
+  const windowSeconds = Math.min(60, Math.max(1, (latestAt - valid.at(0)!.sampledAt!) / 1000));
+  const start = latestAt - windowSeconds * 1000;
+  let first = 0;
+  let recent = valid;
+  if (Array.isArray(valid)) {
+    recent = valid.filter(sample => sample.sampledAt! >= start);
+  } else {
+    let end = valid.length;
+    while (first < end) {
+      const mid = (first + end) >>> 1;
+      if (valid.at(mid)!.sampledAt! < start) first = mid + 1;
+      else end = mid;
+    }
+  }
+  const count = recent.length - first;
+  const span = count > 1 ? (latestAt - recent.at(first)!.sampledAt!) / 1000 : 0;
+  const visible = Array.isArray(recent) ? recent.filter(sample => sample.sampledAt! <= latestAt) : recent;
+  return { count, rate: span > 0 ? (count - 1) / span : 0, windowSeconds, visible, first };
 }
 
 const formatValue = (value: number | null | undefined, decimals = 2) =>
@@ -155,17 +184,7 @@ export function Dashboard({ context, telemetry, samples }: DashboardProps) {
 
   const voltageValue = Number(voltageDraft);
   const currentValue = Number(currentDraft);
-  const trendWindow = useMemo(() => {
-    const valid = samples.filter((sample) => sample.sampledAt != null && Number.isFinite(sample.sampledAt));
-    if (!valid.length) return { count: 0, rate: 0, windowSeconds: 60 };
-    const latestAt = valid[valid.length - 1].sampledAt!;
-    const oldestAt = valid[0].sampledAt!;
-    const available = Math.max(0, (latestAt - oldestAt) / 1000);
-    const windowSeconds = Math.min(60, Math.max(1, available));
-    const recent = valid.filter((sample) => sample.sampledAt! >= latestAt - windowSeconds * 1000);
-    const span = recent.length > 1 ? (recent[recent.length - 1].sampledAt! - recent[0].sampledAt!) / 1000 : 0;
-    return { count: recent.length, rate: span > 0 ? (recent.length - 1) / span : 0, windowSeconds };
-  }, [samples]);
+  const trendWindow = useMemo(() => selectTrendWindow(samples), [samples]);
   const formatTrendSpan = (seconds: number) => {
     if (seconds < 1) return `${Math.round(seconds * 1000)} ms`;
     if (seconds <= 60) return `${seconds < 10 ? Number(seconds.toFixed(1)) : Math.round(seconds)} 秒`;
@@ -341,7 +360,8 @@ export function Dashboard({ context, telemetry, samples }: DashboardProps) {
             <span><i className="legend-amber" />W <b>{formatValue(telemetry?.powerW, 2)}</b></span>
             <span><i className="legend-green" />°C <b>{formatValue(telemetry?.temperatureC, 1)}</b></span>
           </div>
-          <TrendCanvas samples={samples} loading={loading && !isPreview} windowSeconds={trendWindow.windowSeconds} />
+          <TrendCanvas samples={trendWindow.visible} first={trendWindow.first} hasSamples={samples.length > 1}
+            loading={loading && !isPreview} windowSeconds={trendWindow.windowSeconds} />
           <div className="chart-axis-labels">
             <span>−{formatTrendSpan(trendWindow.windowSeconds)}</span>
             <span>−{formatTrendSpan(trendWindow.windowSeconds * 0.66)}</span>

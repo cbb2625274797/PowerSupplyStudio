@@ -1,0 +1,12 @@
+[package]
+name = "pss-replay"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[profile.release]
+panic = "abort"
+strip = "symbols"

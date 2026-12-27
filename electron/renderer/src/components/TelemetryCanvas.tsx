@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { CSSProperties, KeyboardEvent, PointerEvent } from 'react';
-import type { Telemetry, TelemetrySample } from '@shared/pss';
+import type { Telemetry } from '@shared/pss';
+import type { TelemetrySeries } from '../telemetryHistory';
 
 interface InstrumentGaugeProps {
   telemetry: Telemetry | null;
@@ -298,7 +299,9 @@ export function InstrumentGauge({ telemetry, voltageDraft, currentDraft, disable
 }
 
 interface TrendCanvasProps {
-  samples: TelemetrySample[];
+  samples: TelemetrySeries;
+  first: number;
+  hasSamples: boolean;
   loading: boolean;
   activeChannels?: string[];
   windowSeconds?: number;
@@ -341,9 +344,8 @@ function roundedRect(context: CanvasRenderingContext2D, x: number, y: number, wi
 const formatTrendValue = (value: number | null, decimals: number) =>
   value == null || !Number.isFinite(value) ? '--' : value.toFixed(decimals);
 
-export function TrendCanvas({ samples, loading, activeChannels, windowSeconds }: TrendCanvasProps) {
+export function TrendCanvas({ samples, first, hasSamples, loading, activeChannels, windowSeconds }: TrendCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const hasSamples = samples.length > 1;
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -396,15 +398,11 @@ export function TrendCanvas({ samples, loading, activeChannels, windowSeconds }:
         context.stroke();
       }
 
-      const validSamples = samples.filter((sample) => sample.sampledAt != null && Number.isFinite(sample.sampledAt));
-      const latestAt = validSamples.length ? validSamples[validSamples.length - 1].sampledAt! : null;
+      const latestAt = samples.at(-1)?.sampledAt ?? null;
       const windowLength = windowSeconds ?? 60;
       const endAt = latestAt ?? 1;
       const startAt = latestAt != null ? latestAt - windowLength * 1000 : 0;
       const timeSpan = Math.max(1, endAt - startAt);
-      const visible = latestAt != null
-        ? validSamples.filter((sample) => sample.sampledAt! >= startAt && sample.sampledAt! <= endAt)
-        : [];
       const activeTraces = trendTraces.filter((trace) => !activeChannels || activeChannels.includes(trace.key));
 
       if (activeTraces.length > 0) {
@@ -428,7 +426,8 @@ export function TrendCanvas({ samples, loading, activeChannels, windowSeconds }:
           let count = 0;
           let lastValue: number | null = null;
           let lastTime: number | null = null;
-          for (const sample of visible) {
+          for (let i = first; i < samples.length; i++) {
+            const sample = samples.at(i)!;
             const value = sample[trace.key];
             const sampledAt = sample.sampledAt;
             if (value == null || !Number.isFinite(value) || sampledAt == null) continue;
@@ -483,16 +482,17 @@ export function TrendCanvas({ samples, loading, activeChannels, windowSeconds }:
 
           context.beginPath();
           let started = false;
-          if (visible.length > columns * 2) {
+          if (samples.length - first > columns * 2) {
             const minValues = new Float64Array(columns).fill(Number.POSITIVE_INFINITY);
             const maxValues = new Float64Array(columns).fill(Number.NEGATIVE_INFINITY);
             const minIndices = new Int32Array(columns).fill(-1);
             const maxIndices = new Int32Array(columns).fill(-1);
             const counts = new Int32Array(columns);
-            visible.forEach((sample, index) => {
+            for (let index = first; index < samples.length; index++) {
+              const sample = samples.at(index)!;
               const value = sample[trace.key];
               const sampledAt = sample.sampledAt;
-              if (value == null || !Number.isFinite(value) || sampledAt == null) return;
+              if (value == null || !Number.isFinite(value) || sampledAt == null) continue;
               const column = clamp(Math.floor(((sampledAt - startAt) / timeSpan) * (columns - 1)), 0, columns - 1);
               if (counts[column] === 0) {
                 minValues[column] = value;
@@ -504,7 +504,7 @@ export function TrendCanvas({ samples, loading, activeChannels, windowSeconds }:
                 if (value > maxValues[column]) { maxValues[column] = value; maxIndices[column] = index; }
               }
               counts[column] += 1;
-            });
+            }
             for (let column = 0; column < columns; column += 1) {
               if (counts[column] === 0) continue;
               const x = plotX + (plotWidth * column) / Math.max(1, columns - 1);
@@ -521,7 +521,8 @@ export function TrendCanvas({ samples, loading, activeChannels, windowSeconds }:
               if (minIndices[column] !== maxIndices[column] && Math.abs(lastY - firstY) > 0.05) context.lineTo(x, lastY);
             }
           } else {
-            for (const sample of visible) {
+            for (let i = first; i < samples.length; i++) {
+              const sample = samples.at(i)!;
               const value = sample[trace.key];
               const sampledAt = sample.sampledAt;
               if (value == null || !Number.isFinite(value) || sampledAt == null) continue;
@@ -597,7 +598,7 @@ export function TrendCanvas({ samples, loading, activeChannels, windowSeconds }:
       window.clearTimeout(settleTimer);
       if (resizeFrame !== 0) window.cancelAnimationFrame(resizeFrame);
     };
-  }, [samples, activeChannels, windowSeconds]);
+  }, [samples, first, activeChannels, windowSeconds]);
 
   return (
     <div className="trend-stage">

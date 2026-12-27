@@ -11,6 +11,12 @@ static byte[] FixSum(byte[] frame)
     return frame;
 }
 
+if (args.Contains("--bench-replay"))
+{
+    await ReplayCheck.RunAsync(args.Contains("--require-rust"), benchmark: true);
+    return;
+}
+
 if (args.Contains("--startup-only"))
 {
     await StartupScanCheck.RunAsync();
@@ -73,6 +79,8 @@ Check(d.Feed([0xDF, 0xFF, .. damaged, .. info, .. realtime]).Select(x => x.Comma
 Check(d.Feed(Dp200Protocol.DeviceQuery()).Count == 0, "echo");
 Console.WriteLine("PASS: synthetic identity, BOOT, meter, 109 splits, echo, invalid type/length/checksum, resync and coalescing");
 
+TelemetryRingCheck.Run();
+await ReplayCheck.RunAsync(args.Contains("--require-rust"), benchmark: false);
 OutputCheck.Run();
 await DeviceSettingsCheck.RunAsync(device);
 await NativeSessionCheck.RunAsync();

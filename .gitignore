@@ -30,6 +30,9 @@ electron/release/
 electron/artifacts/
 bin/Release/publish/
 
+# Optional Rust replay accelerator
+/rust/replay/target/
+
 # OS/editor metadata
 .DS_Store
 Thumbs.db
