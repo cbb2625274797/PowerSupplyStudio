@@ -94,10 +94,9 @@ export interface AppState {
   transport?: string | null;
   maskedSerial?: string | null;
   sampleRateHz?: number | null;
-  desktopTools?: boolean;
   rustTools?: boolean;
   /** Display only: captured at bootstrap, not a runtime capability switch. */
-  rustMigration?: 2 | 3 | 4 | 5;
+  rustMigration?: 6;
   logHistory?: boolean;
   compactWave?: boolean;
   managedSequence?: boolean;
@@ -257,31 +256,10 @@ export interface DiagnosticDevice {
   transport: string;
 }
 
-export interface DiagnosticCharacteristic {
-  uuid: string;
-  handle: number;
-  properties: string;
-}
-
-export interface DiagnosticService {
-  name: string;
-  uuid: string;
-  handle: number;
-  characteristics: DiagnosticCharacteristic[];
-}
-
-export interface DiagnosticFrame {
-  timestamp: number;
-  direction: 'TX' | 'RX';
-  endpoint: string;
-  hex: string;
-  note: string | null;
-}
-
 export interface DiagnosticSnapshot {
   sessionId?: string;
-  supportsGatt?: boolean;
-  supportsRawFrames?: boolean;
+  supportsGatt: false;
+  supportsRawFrames: false;
   sampleRateHz?: number;
   sdk?: { droppedSamples: number; channelState: number; protection: number;
     meterAgeMs?: number; waveAgeMs?: number | null; lastSdkCode?: number | null;
@@ -298,11 +276,11 @@ export interface DiagnosticSnapshot {
   canManage: boolean;
   statusText: string;
   device: DiagnosticDevice;
-  services: DiagnosticService[];
-  frames: DiagnosticFrame[];
+  services: [];
+  frames: [];
 }
 
-export type DiagnosticCommand = 'snapshot' | 'gatt' | 'stop-measure' | 'resume-measure';
+export type DiagnosticCommand = 'snapshot' | 'stop-measure' | 'resume-measure';
 
 export interface DiagnosticApi {
   command(command: DiagnosticCommand, expectedSessionId?: string): Promise<{ ok: true; snapshot: DiagnosticSnapshot } | { ok: false; message: string }>;
@@ -314,7 +292,6 @@ declare global {
   }
 }
 
-export type DesktopTool = 'simulation' | 'log';
 export type ProgramKind = keyof AutomationPrograms;
 export type HostAction =
   | { type: 'simulation-load'; expectedSessionId: string; profile: number; ohms: number }
@@ -469,7 +446,6 @@ export interface PssApi extends Dp200Api {
   saveLocalPreset(preset: Preset): Promise<ActionResult>;
   getTriggerSamples(captureId: string, cursor: number, limit: number): Promise<TriggerSamples>;
   saveTriggerCapture(captureId: string): Promise<ActionResult>;
-  openDesktopTool(tool: DesktopTool): Promise<void>;
   openDiagnostics(): Promise<{ ok: true } | { ok: false; message: string }>;
   setSimulationLimits(expectedSessionId: string, ovp: number, ocp: number, opp: number): Promise<ActionResult>;
   clearSimulationFault(expectedSessionId: string): Promise<ActionResult>;
@@ -519,7 +495,6 @@ export const IPC_CHANNELS = {
   getTriggerStatus: 'pss:get-trigger-status',
   getTriggerCaptures: 'pss:get-trigger-captures',
   getTriggerSamples: 'pss:get-trigger-samples',
-  openDesktopTool: 'pss:open-desktop-tool',
   openDiagnostics: 'pss:open-diagnostics',
   diagCommand: 'pss:diag-command',
   copyAgentPrompt: 'pss:copy-agent-prompt',

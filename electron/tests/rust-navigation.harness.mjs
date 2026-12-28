@@ -10,7 +10,8 @@ const profile = join(home, 'profile');
 const backend = join(home, 'app/resources/backend');
 const report = join(home, 'result.json');
 const baseline = process.argv.includes('--baseline');
-const stress = process.argv.includes('--switch-stress');
+const soak = process.argv.includes('--switch-soak');
+const stress = soak || process.argv.includes('--switch-stress');
 const mode = process.argv.find(s => ['--quit-opening', '--restart-quit', '--quit-scan', '--restart-scan', '--stop-scan'].includes(s));
 const scanning = mode?.endsWith('-scan');
 const restarting = mode?.startsWith('--restart-');
@@ -58,7 +59,7 @@ function finish(ok) {
   app.quit();
 }
 const fail = () => finish(false);
-setTimeout(fail, stress ? 150000 : 70000).unref();
+setTimeout(fail, soak ? 2400000 : stress ? 150000 : 70000).unref();
 function events() {
   return readFileSync(join(backend, 'events.txt'), 'utf8').trim().split(/\r?\n/);
 }
@@ -187,11 +188,11 @@ async function switchStress() {
   phase = 'switching pages';
   const s = summary.stress = { switches: 0, injections: [], cycles: [] };
   const pages = ['dashboard', 'device', 'scope', 'trigger', 'system', 'automation'];
-  const faults = [[3000, 'flap-3'], [14000, 'flap-7'], [48000, 'flap-8']];
+  const faults = [[3000, 'flap-3'], [soak ? 600000 : 14000, 'flap-7'], [soak ? 1500000 : 48000, 'flap-8']];
   const inject = name => writeFileSync(join(backend, name), '', { flag: 'wx' });
   const start = performance.now(), initial = cursor, latencies = [];
   inject('intermittent');
-  for (let i = 0; i < 20; i++) {
+  for (let i = 0; i < (soak ? 600 : 20); i++) {
     counts = {};
     const before = cursor;
     for (const page of pages) {
@@ -213,6 +214,11 @@ async function switchStress() {
     const samples = cursor - before;
     check(samples >= 20 && counts.state > 0 && counts.latest > 0 && counts['wave-block'] > 0);
     s.cycles.push({ samples, state: counts.state, latest: counts.latest, waves: counts['wave-block'] });
+    if (soak && (i + 1) % 20 === 0) {
+      const snapshot = { switches: s.switches, ms: Math.round(performance.now() - start), samples: cursor - initial,
+        faults: s.injections.length, processes: app.getAppMetrics().map(({ type, memory }) => ({ type, workingSetKiB: memory.workingSetSize })) };
+      writeFileSync(join(home, 'progress.jsonl'), JSON.stringify(snapshot) + '\n', { flag: 'a' });
+    }
   }
   check(s.injections.length === 3 && cursor > s.injections.at(-1).cursor && healthy(await run('window.pss.getState()')));
   check(events().filter(x => x.startsWith('flap-')).join() === 'flap-3,flap-7,flap-8');

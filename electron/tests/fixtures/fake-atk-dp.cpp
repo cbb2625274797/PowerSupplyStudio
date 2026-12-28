@@ -134,6 +134,13 @@ DP(monitor_start)(H h, U ms, U wave, U hz, U capacity) {
         trace("unexpected:monitor-options"); return -1;
     }
     monitorMs = ms; monitorHz = hz;
+    // Hold the second start so the upgrade test can model an old client
+    // editing preferences while the new host reconfigures a live stream.
+    if (active("hold-refresh")) {
+        trace("refreshing");
+        for (int i = 0; i < 500 && !active("continue-refresh"); ++i) Sleep(10);
+        if (!active("continue-refresh")) return -3;
+    }
     if (stalled && active("restart-busy") && !startPending) {
         startPending = true; trace("restart-busy"); return fail(-7, "monitor busy");
     }

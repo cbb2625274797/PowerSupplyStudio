@@ -33,7 +33,10 @@ const captureId = '11111111-1111-4111-8111-111111111111';
 const otherCapture = '22222222-2222-4222-8222-222222222222';
 const endpoint = 'http://127.0.0.1:1/'; // Only passed to the fake fetch, never contacted.
 const fakeToken = '0'.repeat(64);
+const hello = { endpoint, token: fakeToken, rustTools: true, hostProtocol: 'PSS_RUST_HOST_M6', compactWave: 1,
+  capturePlot: 1, settingsGuard: 1, logHistory: true, managedSequence: false };
 const state = {
+  rustTools: true,
   sessionId, sourceKind: 'hardware', controlSurface: 'dp200-dedicated-edit', model: 'DP200', transport: 'offline',
   isConnected: true, isSimulated: false, isReplaying: false, canControl: false, hasTelemetry: true,
   isScanning: false, isBusy: false, isRecording: false, isAutomationRunning: false, maskedSerial: null, fault: null,
@@ -93,7 +96,7 @@ function fixture(t, ...replies) {
     if (reply && Object.hasOwn(reply, 'raw')) return new Response(reply.raw, { status: reply.status ?? 200 });
     return Response.json(reply?.body ?? reply, { status: reply?.status ?? 200 });
   }, { randomUUID: () => `00000000-0000-4000-8000-${(++nonce).toString(16).padStart(12, '0')}` });
-  const bridge = new HttpHostBridge({ endpoint, token: fakeToken, desktopTools: false });
+  const bridge = new HttpHostBridge({ endpoint, token: fakeToken });
   controller.bridge = bridge;
   registerIpcHandlers();
   loadPreload(imports);
@@ -121,10 +124,17 @@ function fixture(t, ...replies) {
     routes: () => requests.map(request => request.route),
     bodies: () => requests.filter(request => request.method !== 'GET').map(request => JSON.parse(request.body)),
     dispatch: action => electron.ipcRenderer.invoke(shared.IPC_CHANNELS.action, action),
-    desktop(capability = true, write = (text, callback) => { writes.push(text); callback(null); }) {
-      controller.consumeBootstrapLine('PSS_ELECTRON_BOOTSTRAP ' + JSON.stringify({ endpoint, token: fakeToken, desktopTools: capability }));
-      controller.child = { stdin: { writable: true, destroyed: false, write } };
-      return controller.child;
+    attach(greeting = hello) {
+      const child = Object.assign(new EventEmitter(), { exitCode: null, stderr: new EventEmitter() });
+      child.stdin = { writable: true, destroyed: false,
+        write(text, callback) { writes.push(text); callback?.(null); },
+        end() { child.exitCode = 0; child.emit('close', 0); },
+      };
+      controller.child = child;
+      controller.bridge = null;
+      controller.bootstrap = null;
+      controller.consumeBootstrapLine('PSS_ELECTRON_BOOTSTRAP ' + JSON.stringify(greeting));
+      return child;
     },
   };
 }
@@ -515,63 +525,174 @@ test('仿真限制/清故障：宿主拒绝或未确认时不改用其他控制�
   assert.deepEqual(clear.routes(), [getState, 'POST /api/v1/control/fault/clear']);
 });
 
-// Desktop tools use an in-memory writable pipe, never a real child or shell.
-test('宿主工具：仅三种固定命令，以单个换行结束，不发送 HTTP 或启动进程', async t => {
+test('M6：旧版桌面工具通道已撤销，诊断仅使用 Rust 私有命令', async t => {
   const f = fixture(t);
-  f.desktop();
-  for (const tool of ['log', 'simulation']) assert.equal(await f.api.openDesktopTool(tool), undefined);
-  assert.deepEqual(f.writes, ['open-log-tools\n', 'open-simulation-tools\n']);
-  assert.deepEqual(f.routes(), []);
-});
-
-test('宿主工具：拒绝任意命令、换行注入和错误类型，不写入管道', async t => {
-  const f = fixture(t);
-  f.desktop();
-  for (const tool of ['', 'shell', 'log\nopen-device-tools', 'device\r\n', '../simulation', '__proto__', null, 1, { tool: 'log' }])
-    await assert.rejects(f.api.openDesktopTool(tool), /未知的桌面工具/);
+  f.attach();
+  assert.equal(f.api.openDesktopTool, undefined);
+  assert.equal(shared.IPC_CHANNELS.openDesktopTool, undefined);
+  await assert.rejects(f.electron.ipcRenderer.invoke('pss:open-desktop-tool', 'log'));
+  await assert.rejects(f.controller.queryDiagnostics('gatt'), /未知/);
   assert.deepEqual(f.writes, []);
   assert.deepEqual(f.routes(), []);
 });
 
-test('宿主工具：能力必须严格为 true，状态对外报告同一能力且禁止不支持的工具', async t => {
-  for (const capability of [true, false, null, 1, 'true']) {
-    const f = fixture(t, state);
-    f.desktop(capability);
-    assert.equal((await f.api.getState()).desktopTools, capability === true);
-    if (capability === true) await f.api.openDesktopTool('log');
-    else await assert.rejects(f.api.openDesktopTool('log'), /不支持此工具/);
-    assert.deepEqual(f.writes, capability === true ? ['open-log-tools\n'] : []);
-    assert.deepEqual(f.routes(), [getState]);
+test('M6：拒绝旧宿主、不完整能力、无效回环及错误令牌；只关闭该进程一次，不重启或切换', async t => {
+  for (const bad of [
+    { hostProtocol: undefined }, { hostProtocol: 'PSS_RUST_HOST_M5' }, { rustTools: 1 }, { rustTools: false },
+    { desktopTools: true }, { diagPipeName: 'PowerSupplyStudio.Diag.123' }, { managedSequence: 'false' },
+    { compactWave: true }, { compactWave: '1' }, { compactWave: 0 }, { capturePlot: undefined }, { capturePlot: true },
+    { logHistory: false }, { settingsGuard: undefined }, { settingsGuard: '1' }, { settingsGuard: true },
+    { endpoint: 'http://127.0.0.1:99999/' }, { endpoint: 'http://localhost:1234/' },
+    { endpoint: 'http://127.0.0.1:8080/path' }, { endpoint: 'http://127.0.0.1:8080/?token' },
+    { token: '' }, { token: 'A'.repeat(63) },
+  ]) {
+    const f = fixture(t);
+    f.controller.bootstrapRequested = true;
+    f.attach({ ...hello, ...bad });
+    await f.controller.restartInProgress;
+    const state = await f.api.getState();
+    assert.equal(state.connection.hostBridge, 'offline');
+    assert.ok(state.connection.detail.includes('Rust') && !state.connection.detail.includes(fakeToken));
+    assert.equal(state.rustMigration, undefined);
+    assert.equal(f.controller.child, null);
+    assert.equal(f.controller.bootstrap, null);
+    assert.equal(f.controller.bridge, null);
+    assert.equal(f.controller.restartTimer, null);
+    assert.equal(f.controller.autoRestartAttempts, 0);
+    await assert.rejects(f.controller.queryDiagnostics('snapshot'));
+    assert.equal((await f.api.emergencyStop(sessionId)).ok, false);
+    assert.deepEqual(f.writes, ['\n']);
+    assert.deepEqual(f.routes(), []);
   }
-  const missing = fixture(t);
-  missing.controller.child = { stdin: { writable: true, destroyed: false, write: forbid('unadvertised tool') } };
-  await assert.rejects(missing.api.openDesktopTool('log'), /不支持此工具/);
 });
 
-test('宿主工具：无桥接、无子进程/管道、退出中或管道不可写时拒绝', async t => {
-  const changes = [f => { f.controller.bridge = null; }, f => { f.controller.child = null; },
+test('M6：握手后反复崩溃不能绕过三次重启预算，稳定运行满一分钟后才恢复', async t => {
+  const f = fixture(t);
+  const controller = f.controller;
+  controller.bootstrapRequested = true;
+  const timers = t.mock.method(globalThis, 'setTimeout', (fn, ms) => ({ fn, ms }));
+  let starts = 0;
+  controller.start = () => { starts++; f.attach(); };
+  f.attach();
+  function crash() { controller.handleUnexpectedExit(controller.child, 'unexpected exit'); }
+  for (const expected of [700, 1500, 3000]) {
+    crash();
+    const timer = controller.restartTimer;
+    assert.equal(timer?.ms, expected);
+    timer.fn();
+    assert.equal(controller.bootstrap.readyAt > 0, true);
+  }
+  crash();
+  assert.equal(starts, 3);
+  assert.equal(timers.mock.callCount(), 3);
+  assert.equal(controller.restartTimer, null);
+  const offline = await f.api.getState();
+  assert.equal(offline.connection.hostBridge, 'offline');
+  assert.match(offline.connection.detail, /停止自动重启/);
+  await controller.restart();
+  assert.equal(starts, 4);
+  assert.equal(controller.autoRestartAttempts, 0);
+  crash();
+  controller.restartTimer.fn();
+  controller.bootstrap.readyAt -= 60_000;
+  crash();
+  assert.equal(controller.restartTimer.ms, 700);
+  assert.equal(controller.autoRestartAttempts, 1);
+  assert.deepEqual(f.writes, []);
+  assert.deepEqual(f.routes(), []);
+});
+
+for (const when of ['restart', 'rejected-handshake', 'quit']) {
+  test('M6：强杀后无 close 回报，只有应用退出才结束等待，不重复启动：' + when, async t => {
+    const { controller, electron } = fixture(t);
+    controller.bootstrapRequested = true;
+    const notices = [];
+    electron.Notification = class {
+      static isSupported() { return true; }
+      constructor({ body }) { this.body = body; }
+      show() { notices.push(this.body); }
+    };
+    t.mock.method(console, 'warn', () => {});
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let starts = 0, kills = 0, unrefs = 0, closed = 0, drained = false;
+    controller.start = () => { starts++; };
+    const stream = () => Object.assign(new EventEmitter(), { destroy() { closed++; } });
+    const child = Object.assign(new EventEmitter(), {
+      stdout: stream(), stderr: stream(), exitCode: null, unref() { unrefs++; },
+      stdin: Object.assign(stream(), { write() {}, end() {} }),
+      kill() { kills++; return when === 'quit'; },
+    });
+    controller.child = child;
+    let pending;
+    if (when === 'rejected-handshake') {
+      controller.consumeBootstrapLine('PSS_ELECTRON_BOOTSTRAP {');
+      pending = controller.restartInProgress;
+    } else if (when === 'restart') pending = controller.restart();
+    if (pending) {
+      pending.then(() => { drained = true; });
+      t.mock.timers.tick(120000);
+      await new Promise(setImmediate);
+      assert.equal(drained, false);
+      assert.equal(kills, 1);
+      assert.equal(unrefs, 0);
+      assert.equal(starts, 0);
+    }
+    const exiting = controller.shutdown();
+    if (when === 'quit') t.mock.timers.tick(15000);
+    t.mock.timers.tick(4999);
+    assert.equal(unrefs, 0);
+    t.mock.timers.tick(1);
+    await exiting;
+    await pending;
+    assert.equal(kills, 1);
+    assert.equal(unrefs, 1);
+    assert.equal(closed, 3);
+    assert.equal(starts, 0);
+    assert.equal(notices.length, 1);
+    assert.match(notices[0], /无法确认 Rust 宿主/);
+    child.emit('close', 0);
+    assert.equal(starts, 0);
+    assert.equal(notices.length, 1);
+  });
+}
+
+test('M6：重复握手不会替换存活会话、泄漏权限或降级', async t => {
+  const f = fixture(t, state);
+  f.attach();
+  const first = f.controller.bridge;
+  f.controller.consumeBootstrapLine('PSS_ELECTRON_BOOTSTRAP ' + JSON.stringify({ ...hello, managedSequence: true }));
+  f.controller.consumeBootstrapLine('PSS_ELECTRON_BOOTSTRAP {');
+  assert.equal(f.controller.bridge, first);
+  const active = await f.api.getState();
+  assert.equal(active.rustMigration, 6);
+  assert.equal(active.managedSequence, undefined);
+  assert.deepEqual(f.writes, []);
+});
+
+test('M6：工具无可写管道、进程退出、私有帧损坏时不派发', async t => {
+  for (const change of [f => { f.controller.bridge = null; }, f => { f.controller.child = null; },
     f => { f.controller.child.stdin = null; }, f => { f.controller.shuttingDown = true; },
-    f => { f.controller.child.stdin.writable = false; }, f => { f.controller.child.stdin.destroyed = true; }];
-  for (const change of changes) {
+    f => { f.controller.child.stdin.writable = false; }, f => { f.controller.child.stdin.destroyed = true; },
+    f => { f.controller.bootstrap.pipeBroken = true; }]) {
     const f = fixture(t);
-    f.desktop();
+    f.attach();
     change(f);
-    await assert.rejects(f.api.openDesktopTool('log'), /不支持此工具/);
+    await assert.rejects(f.controller.queryDiagnostics('snapshot'), /未就绪/);
     assert.deepEqual(f.writes, []);
     assert.deepEqual(f.routes(), []);
   }
 });
 
-test('宿主工具：写入错误或回调前子进程被替换时，不伪报启动成功也不重发', async t => {
+test('M6：私有诊断管道写入失败或回复来自上个子进程时不自动重发', async t => {
   for (const replace of [false, true]) {
     const f = fixture(t);
-    f.desktop(true, (text, callback) => {
+    f.attach().stdin.write = (text, callback) => {
       f.writes.push(text);
       if (replace) f.controller.child = {};
-      callback(replace ? null : new Error('fake broken pipe'));
-    });
-    await assert.rejects(f.api.openDesktopTool('simulation'), /宿主工具未能启动/);
-    assert.deepEqual(f.writes, ['open-simulation-tools\n']);
+      callback(new Error('fake broken pipe'));
+    };
+    await assert.rejects(f.controller.queryDiagnostics('snapshot'), /未确认/);
+    assert.equal(f.writes.length, 1);
     assert.deepEqual(f.routes(), []);
   }
 });
@@ -579,12 +700,12 @@ test('宿主工具：写入错误或回调前子进程被替换时，不伪报�
 test('IPC 边界：外部页面或子框架不能执行迁移动作、读取捕获或打开工具', async t => {
   for (const foreign of ['url', 'subframe']) {
     const f = fixture(t);
-    f.desktop();
+    f.attach();
     if (foreign === 'url') f.event.senderFrame.url = 'https://example.invalid/';
     else f.event.senderFrame = { url: f.event.sender.mainFrame.url };
     await assert.rejects(f.api.emergencyStop(sessionId), /不受信任/);
     await assert.rejects(f.api.getTriggerSamples(captureId, 0, 1), /不受信任/);
-    await assert.rejects(f.api.openDesktopTool('log'), /不受信任/);
+    await assert.rejects(f.api.openDiagnostics(), /不受信任/);
     await assert.rejects(f.api.getLogs(), /不受信任/);
     await assert.rejects(f.api.readManagedSequence(), /不受信任/);
     assert.deepEqual(f.routes(), []);
@@ -596,8 +717,7 @@ test('IPC 边界：外部页面或子框架不能执行迁移动作、读取捕�
 // Rust desktop tools share a single private pipe with the bootstrap handshake.
 function rustFixture(t, ...responses) {
   const f = fixture(t, ...responses);
-  f.desktop(false);
-  f.controller.consumeBootstrapLine('PSS_ELECTRON_BOOTSTRAP ' + JSON.stringify({ endpoint, token: fakeToken, rustTools: true }));
+  f.attach();
   f.next = async (index = 0) => {
     for (let n = 0; n < 20 && f.writes.length <= index; n++) await new Promise(resolve => setImmediate(resolve));
     const line = f.writes[index];
@@ -642,7 +762,7 @@ test('Rust：只接受配对工具回复，乱序、错误、超时和换宿主�
   f.controller.consumeBootstrapLine('PSS_ELECTRON_TOOL_REPLY {');
   f.reply(b.id, { outcome: 'confirmed', state: simulation });
   assert.equal((await clear).ok, true);
-  f.reply(a.id, { connected: false, services: [], frames: [] });
+  f.reply(a.id, { connected: false, supportsGatt: false, supportsRawFrames: false, services: [], frames: [] });
   assert.equal((await query).snapshot.connected, false);
   const stale = f.controller.queryDiagnostics('stop-measure', sessionId);
   const c = await f.next(2);
@@ -660,7 +780,7 @@ test('Rust：只接受配对工具回复，乱序、错误、超时和换宿主�
   const timeout = assert.rejects(expired, /未确认/);
   t.mock.timers.tick(15001);
   await timeout;
-  f.reply(e.id, { connected: true, services: [], frames: [] });
+  f.reply(e.id, { connected: true, supportsGatt: false, supportsRawFrames: false, services: [], frames: [] });
   assert.equal(f.controller.toolReplies.size, 0);
   assert.deepEqual(f.routes(), []);
   assert.equal(f.writes.length, 5);
@@ -670,14 +790,14 @@ test('Rust：拒绝越界或过期操作，采集切换需要新的 sessionId �
   const f = rustFixture(t, { ...simulation, sessionId: otherSession });
   await assert.rejects(f.controller.queryDiagnostics('shell'));
   await assert.rejects(f.controller.queryDiagnostics('stop-measure', 'not-a-session'));
-  assert.equal((await f.controller.queryDiagnostics('gatt')).ok, false);
+  await assert.rejects(f.controller.queryDiagnostics('gatt'), /未知/);
   await assert.rejects(f.api.setSimulationLoad(sessionId, 3, 10));
   await assert.rejects(f.api.setSimulationLoad(sessionId, 0, NaN));
   await assert.rejects(f.api.stopSimulation(sessionId), /会话/);
   assert.deepEqual(f.writes, []);
   for (const [i, sid] of [sessionId, otherSession].entries()) {
     const pause = f.controller.queryDiagnostics('stop-measure', sessionId);
-    f.reply((await f.next(i)).id, { sessionId: sid, connected: true, measuring: false, services: [], frames: [] });
+    f.reply((await f.next(i)).id, { sessionId: sid, connected: true, measuring: false, supportsGatt: false, supportsRawFrames: false, services: [], frames: [] });
     if (i === 0) await assert.rejects(pause, /未确认/);
     else assert.equal((await pause).ok, true);
   }
@@ -693,15 +813,14 @@ test('Rust：仿真负载回读不一致不算成功，不重新派发', async t
   assert.equal(f.writes.length, 1);
 });
 
-function migrate(f) {
-  f.controller.consumeBootstrapLine('PSS_ELECTRON_BOOTSTRAP ' + JSON.stringify({ endpoint, token: fakeToken,
-    rustTools: true, logHistory: true, managedSequence: true }));
+function replaceChild(f) {
+  f.attach({ ...hello, managedSequence: true });
 }
 const log = i => ({ timestamp: '2026-12-27T12:23:45.1234567Z', level: 'INFO', message: '事件 ' + i });
 
 test('Rust 日志：一次读满 1000 条后只取增量，滚动与清空不重复或串宿主', async t => {
   const f = rustFixture(t);
-  migrate(f);
+  replaceChild(f);
   const read = f.api.getLogs(), sharedRead = f.api.getLogs();
   for (let n = 0; n < 10; n++) {
     const req = await f.next(n);
@@ -727,7 +846,7 @@ test('Rust 日志：一次读满 1000 条后只取增量，滚动与清空不重
   assert.deepEqual((await clear).map(x => x.message), ['事件 1022']);
   const stale = f.api.getLogs();
   const old = await f.next(12);
-  migrate(f);
+  replaceChild(f);
   f.reply(old.id, { oldest: 1022, end: 1023, entries: [] });
   await assert.rejects(stale, /未确认/);
   const next = f.api.getLogs();
@@ -741,7 +860,7 @@ test('Rust 日志：一次读满 1000 条后只取增量，滚动与清空不重
 
 test('Rust 日志：渲染进程只收增量；过期或进程切换后重取，同游标不串行', async t => {
   const f = rustFixture(t);
-  migrate(f);
+  replaceChild(f);
   await assert.rejects(f.api.getLogs(1), /日志游标/);
   await assert.rejects(f.api.getLogs('x'.repeat(41)), /日志游标/);
   let n = 0;
@@ -760,7 +879,7 @@ test('Rust 日志：渲染进程只收增量；过期或进程切换后重取，
   const expired = await poll(last, 4, 5, [log(4)]);
   assert.equal(expired.append, false);
   assert.deepEqual(expired.entries.map(x => x.message), ['事件 4']);
-  migrate(f);
+  replaceChild(f);
   const restarted = await poll(last, 0, 2, [log(0), log(1)]);
   assert.equal(restarted.append, false);
   assert.notEqual(restarted.entries.at(-1).id, last);
@@ -769,7 +888,7 @@ test('Rust 日志：渲染进程只收增量；过期或进程切换后重取，
 
 test('Rust 日志：分页响应损坏不会提交半页；清空期间不能重新发布旧缓存', async t => {
   const f = rustFixture(t);
-  migrate(f);
+  replaceChild(f);
   const read = f.api.getLogs();
   f.reply((await f.next(0)).id, { oldest: 0, end: 102, entries: Array.from({ length: 100 }, (_, i) => log(i)) });
   f.reply((await f.next(1)).id, { oldest: 0, end: 102, entries: [log(100)] });
@@ -803,7 +922,7 @@ test('Rust 日志：时间到毫秒，消除标识、路径、原始换行和多
 test('Rust 旧程序：固定私有读取命令，拒绝意外回包，不运行也不提交', async t => {
   const f = rustFixture(t, { ...state, rustTools: true });
   await assert.rejects(f.api.readManagedSequence(), /不支持/);
-  migrate(f);
+  replaceChild(f);
   const flags = await f.api.getState();
   assert.equal(flags.managedSequence, true);
   assert.equal(flags.logHistory, true);
@@ -819,18 +938,18 @@ test('Rust 旧程序：固定私有读取命令，拒绝意外回包，不运行
   assert.deepEqual(f.routes(), [getState]);
 });
 
-test('旧版 Rust 与 .NET 继续使用 HTTP 200 条日志，不调用新工具', async t => {
-  for (const legacy of [false, true]) {
-    const f = legacy ? rustFixture(t, [log(0)]) : fixture(t, [log(0)]);
-    if (!legacy) f.desktop();
-    const rows = await f.api.getLogs();
-    assert.equal(rows[0].message, '事件 0');
-    await assert.rejects(f.api.readManagedSequence(), /不支持/);
-    assert.deepEqual(f.routes(), ['GET /api/v1/logs?limit=200']);
-    assert.deepEqual(f.writes, []);
-  }
+test('Rust 私有管道失效只读当前会话 HTTP 日志，不换宿主或重发工具命令', async t => {
+  const f = rustFixture(t, [log(0)]);
+  const bridge = f.controller.bridge;
+  f.controller.bootstrap.pipeBroken = true;
+  f.controller.bootstrap.logHistory = undefined;
+  const rows = await f.api.getLogs();
+  assert.equal(rows[0].message, '事件 0');
+  await assert.rejects(f.api.readManagedSequence(), /不支持/);
+  assert.equal(f.controller.bridge, bridge);
+  assert.deepEqual(f.routes(), ['GET /api/v1/logs?limit=200']);
+  assert.deepEqual(f.writes, []);
 });
-
 
 const waveMeta = (epoch, requestedCursor, oldestCursor, count) => ({ epoch, requestedCursor, oldestCursor,
   nextCursor: Math.max(requestedCursor, oldestCursor) + count, lostSamples: Math.max(0, oldestCursor - requestedCursor) });
@@ -873,23 +992,14 @@ test('显式波形分页：非法 IPC 参数、页长不符、响应串线或切
 
 function compactFixture(t, ...responses) {
   const f = rustFixture(t, ...responses);
-  f.controller.consumeBootstrapLine('PSS_ELECTRON_BOOTSTRAP ' + JSON.stringify({ endpoint, token: fakeToken, rustTools: true, compactWave: 1 }));
   // Inject frames at the same reply boundary as WavePipe. Byte-level
   // fragmentation and data validation have separate wave-pipe coverage.
   f.block = (key, result) => f.controller.toolReplies.get(key)?.({ ok: true, result });
   return f;
 }
 
-test('迁移 4 标志严格协商，旧宿主或非法请求不接收二进制命令', async t => {
+test('M6 波形只接受有效请求，非法 IPC 参数不调用任何宿主命令', async t => {
   const start = { cursor: 0, epoch: null, limit: 8192 };
-  for (const [rustTools, compactWave] of [[false, 1], [true, true], [true, 2], [true, '1'], [true, undefined]]) {
-    const old = rustFixture(t, state);
-    old.controller.consumeBootstrapLine('PSS_ELECTRON_BOOTSTRAP ' + JSON.stringify({ endpoint, token: fakeToken, rustTools, compactWave }));
-    assert.equal((await old.api.getState()).compactWave, undefined);
-    await assert.rejects(old.api.getWaveBlock(start));
-    await assert.rejects(old.api.getCaptureBlock(captureId, 0, 16384));
-    assert.deepEqual(old.writes, []);
-  }
   const f = compactFixture(t, state);
   assert.equal((await f.api.getState()).compactWave, true);
   for (const bad of [null, {}, { ...start, limit: 8193 }, { ...start, since: 0 }, { ...start, cursor: 1 },
@@ -899,42 +1009,31 @@ test('迁移 4 标志严格协商，旧宿主或非法请求不接收二进制�
   assert.deepEqual(f.writes, []);
 });
 
-test('系统页版本来自当前宿主握手：区分 M3/M4/M5，降级传输不改变版本', async t => {
-  for (const [rustTools, logHistory, compactWave, capturePlot, expected] of [
-    [false, true, 1, 1, undefined], [true, false, undefined, 1, 2], [true, true, '1', 1, 3],
-    [true, true, 1, undefined, 4], [true, true, 1, true, 4], [true, true, 1, '1', 4], [true, true, 1, 1, 5],
-  ]) {
-    const current = { ...state, rustTools, rustMigration: 100 };
-    const f = fixture(t, current, current);
-    f.controller.consumeBootstrapLine('PSS_ELECTRON_BOOTSTRAP ' + JSON.stringify({ endpoint, token: fakeToken,
-      rustTools, logHistory, compactWave, capturePlot }));
-    assert.equal((await f.api.getState()).rustMigration, expected);
-    f.controller.bootstrap.compactWave = false;
-    f.controller.bootstrap.logHistory = undefined;
-    const degraded = await f.api.getState();
-    assert.equal(degraded.compactWave, undefined);
-    assert.equal(degraded.rustMigration, expected);
-  }
+test('系统页只信任配对的 M6 握手，传输异常不改变版本', async t => {
+  const current = { ...state, rustMigration: 100 };
+  const f = rustFixture(t, current, current);
+  assert.equal((await f.api.getState()).rustMigration, 6);
+  f.controller.bootstrap.compactWave = false;
+  f.controller.bootstrap.logHistory = undefined;
+  const degraded = await f.api.getState();
+  assert.equal(degraded.compactWave, undefined);
+  assert.equal(degraded.rustMigration, 6);
 });
 
-test('迁移 5 投影必须显式协商；列数错配直接拒绝且不会重放请求', async t => {
-  for (const capturePlot of [1, undefined, true, '1', 0, 2]) {
-    const f = compactFixture(t);
-    f.controller.consumeBootstrapLine('PSS_ELECTRON_BOOTSTRAP ' + JSON.stringify({ endpoint, token: fakeToken, rustTools: true, compactWave: 1, capturePlot }));
-    const stride = capturePlot === 1 ? 4 : 8;
-    for (const n of [stride, 12 - stride]) {
-      const idx = f.writes.length;
-      const call = f.api.getCaptureBlock(captureId, 0, 1);
-      const query = await f.next(idx);
-      assert.equal(query.command, stride === 4 ? 'capture-plot' : 'capture-block');
-      const page = { captureId, nextCursor: 1, total: 1, rows: new Float64Array(n) };
-      f.block(query.id, page);
-      if (n === stride) assert.deepEqual(await call, stride === 4 ? { ...page, stride } : page);
-      else await assert.rejects(call, /数据不完整/);
-    }
-    assert.equal(f.writes.length, 2);
-    assert.deepEqual(f.routes(), []);
+test('M6 只分派四列捕获投影；拒绝错配，不重放旧命令', async t => {
+  const f = compactFixture(t);
+  for (const n of [4, 8]) {
+    const idx = f.writes.length;
+    const call = f.api.getCaptureBlock(captureId, 0, 1);
+    const query = await f.next(idx);
+    assert.equal(query.command, 'capture-plot');
+    const page = { captureId, nextCursor: 1, total: 1, rows: new Float64Array(n) };
+    f.block(query.id, page);
+    if (n === 4) assert.deepEqual(await call, { ...page, stride: 4 });
+    else await assert.rejects(call, /数据不完整/);
   }
+  assert.equal(f.writes.length, 2);
+  assert.deepEqual(f.routes(), []);
 });
 
 test('波形及档案并发、乱序回复及重复读取：不改 HTTP 游标、不跨宿主复用', async t => {
@@ -944,12 +1043,12 @@ test('波形及档案并发、乱序回复及重复读取：不改 HTTP 游标�
   const a = await f.next(0), b = await f.next(1);
   assert.equal(a.command, 'wave-block');
   assert.deepEqual(a.body, { cursor: 0, limit: 8192 });
-  assert.equal(b.command, 'capture-block');
+  assert.equal(b.command, 'capture-plot');
   assert.deepEqual(b.body, { captureId, cursor: 3, limit: 16384 });
   const rows = new Float64Array(8);
-  const block = { captureId, total: 4, nextCursor: 4, rows };
+  const block = { captureId, total: 4, nextCursor: 4, rows: new Float64Array(4) };
   f.block(b.id, block);
-  assert.deepEqual(await capture, block);
+  assert.deepEqual(await capture, { ...block, stride: 4 });
   f.block(a.id, { ...waveMeta(captureId, 127, 127, 1), rows: new Float64Array(68) });
   assert.equal((await wave).count, 1);
   const query = { epoch: captureId, cursor: 128, limit: 1 };
@@ -968,7 +1067,7 @@ test('波形及档案并发、乱序回复及重复读取：不改 HTTP 游标�
 
 test('波形和档案数据块：长度、总数、ID、序号和统计尾巴必须一致', async t => {
   const f = compactFixture(t);
-  const rows = new Float64Array(8);
+  const rows = new Float64Array(4);
   for (const patch of [{ total: 500001 }, { captureId: otherCapture }, { nextCursor: 2 }, { rows: [] }, { rows: new Float64Array(9) }]) {
     const index = f.writes.length;
     const call = f.api.getCaptureBlock(captureId, 0, 1);

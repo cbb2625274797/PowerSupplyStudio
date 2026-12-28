@@ -101,6 +101,30 @@ test('WPF V2 PascalCase 和无版本扁平 Steps 兼容，保留旧策略字段�
   await assert.rejects(lib.readSequence(new Blob([new Uint8Array([255])])));
 });
 
+test('仅 WPF 文件补齐可空字段，扁平和 V2 导入一致，保留零及关断', () => {
+  const policy = { Loop: false, LoopCount: 1, OutputOffAtEnd: true };
+  const Steps = [{ DwellSeconds: 1 }, { Name: null, Voltage: null, Current: null, Output: null, DwellSeconds: 1 },
+    { Voltage: 0, Current: 0, Output: false, DwellSeconds: 2 }];
+  const hold = { name: '步骤', voltage: null, current: null, output: null, dwellSeconds: 1 };
+  const expected = { loop: false, loopCount: 1, outputOffAtEnd: true, groups: [{ name: '分组', repeatCount: 1,
+    steps: [hold, hold, { name: '步骤', voltage: 0, current: 0, output: false, dwellSeconds: 2 }] }] };
+  const grouped = Name => ({ ...policy, Version: 2, Groups: [{ Name, RepeatCount: 1, Steps }] });
+  for (const input of [{ ...policy, Steps }, grouped(undefined), grouped(null)]) {
+    assert.deepEqual(importSequence(JSON.stringify(input)), expected);
+  }
+  for (const key of ['name', 'voltage', 'current', 'output']) {
+    for (const editing of [false, true]) {
+      const draft = editing ? drafts(programs).sequence : structuredClone(example);
+      delete draft.groups[0].steps[0][key];
+      assert.throws(() => program('sequence', draft, editing));
+    }
+  }
+  for (const step of ['null', '[]', '{"DwellSeconds":1,"Output":null,"Out\\u0070ut":false}',
+    '{"DwellSeconds":1,"Extra":null}', '{"DwellSeconds":1,"Name":false}']) {
+    assert.throws(() => importSequence(JSON.stringify({ ...policy, Steps: [] }).replace('[]', '[' + step + ']')));
+  }
+});
+
 test('拒绝额外/重复/缺失/混用字段、未知版本、错误类型与越界值', () => {
   for (const bad of ['{', '[]', 'null', JSON.stringify(example), file.replace('"Loop":', '"L\\u006fop":true,"Loop":'),
     file.replace('"Output": true', '"Output": true,"Output":false'), file.replace('3.3', '1e999'),
@@ -109,7 +133,7 @@ test('拒绝额外/重复/缺失/混用字段、未知版本、错误类型与�
     assert.throws(() => importSequence(bad));
   }
   for (const patch of [{ Voltage: '3.3' }, { Current: 10.1 }, { Name: ' ' }, { Name: 'A'.repeat(65) }, { Output: 1 },
-    { Output: undefined }, { Foo: false }, { DwellSeconds: null }]) {
+    { DwellSeconds: undefined }, { Foo: false }, { DwellSeconds: null }]) {
     const invalid = structuredClone(wpf);
     Object.assign(invalid.Groups[0].Steps[0], patch);
     assert.throws(() => importSequence(JSON.stringify(invalid)));

@@ -5,8 +5,7 @@ import { WavePipe } from './src/wavePipe';
 import { createDp200Bridge, Dp200Error, dp200HostError } from './src/dp200Bridge';
 import type { AgentCopyStatus, Dp200Api, Dp200Reply } from './src/shared/pss';
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import net from 'node:net';
+import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import type {
   ActionResult,
   AppState,
@@ -76,15 +75,11 @@ interface HostBridge {
 interface HostBootstrapCredentials {
   endpoint: string;
   token: string;
-  desktopTools: boolean;
   instanceId: string | null;
-  diagPipe: string | null;
-  rustTools: boolean;
-  rustMigration?: AppState['rustMigration'];
+  readyAt: number;
   logHistory?: RustLogHistory;
   managedSequence?: boolean;
   compactWave?: boolean;
-  capturePlot?: boolean;
   pipeBroken?: boolean;
 }
 
@@ -523,14 +518,23 @@ class HttpHostBridge implements HostBridge {
 }
 
 
+// Prevent accidental mixing of releases before a stale executable can start
+// discovery. This build marker is a version check, not a code signature.
+const RUST_HOST_PROTOCOL = 'PSS_RUST_HOST_M6';
 function resolveBackendExecutable(): string | null {
-  const configuredPath = !app.isPackaged && process.env.PSS_BACKEND_EXE?.trim();
-  const candidate = configuredPath
-    ? path.resolve(configuredPath)
-    : app.isPackaged
-      ? path.join(process.resourcesPath, 'backend', 'PowerSupplyStudio.exe')
-      : null;
-  return candidate && existsSync(candidate) ? candidate : null;
+  const configured = !app.isPackaged && process.env.PSS_BACKEND_EXE?.trim();
+  const candidate = app.isPackaged ? path.join(process.resourcesPath, 'backend', 'PowerSupplyStudio.exe')
+    : configured ? path.resolve(configured) : null;
+  if (!candidate) return null;
+  try {
+    const stat = lstatSync(candidate);
+    if (!stat.isFile() || stat.size > 128 * 1024 * 1024) return null;
+    const mixed = readdirSync(path.dirname(candidate)).some(name =>
+      /^(?:(?:coreclr|clrjit|hostfxr|hostpolicy|mscoree|PowerSupplyStudio)\.dll|dotnet\.exe)$|\.(?:deps|runtimeconfig)\.json$/i.test(name));
+    if (mixed) return null;
+    const file = readFileSync(candidate);
+    return file.subarray(0, 2).toString('ascii') === 'MZ' && file.includes(RUST_HOST_PROTOCOL) ? candidate : null;
+  } catch { return null; }
 }
 
 class HostController {
@@ -541,7 +545,9 @@ class HostController {
   private processExited = false;
   private shuttingDown = false;
   private restartTimer: ReturnType<typeof setTimeout> | null = null;
+  private bootstrapTimer: ReturnType<typeof setTimeout> | null = null;
   private autoRestartAttempts = 0;
+  private readonly quitting = new AbortController();
   private readonly toolReplies = new Map<string, (reply?: Record<string, unknown>) => void>();
   private restartInProgress: Promise<void> | null = null;
 
@@ -561,7 +567,7 @@ class HostController {
     const executable = resolveBackendExecutable();
     if (!executable) {
       this.processExited = true;
-      this.statusDetail = '已请求启动宿主，但 PSS_BACKEND_EXE 或安装资源中没有找到后端可执行文件。';
+      this.statusDetail = 'Rust 宿主缺失、版本不匹配或安装目录混有其他运行时。请使用完整的 Rust 版本。';
       return;
     }
 
@@ -580,6 +586,9 @@ class HostController {
       return;
     }
     this.child = child;
+    this.bootstrapTimer = setTimeout(() => {
+      if (this.child === child && !this.bootstrap) this.rejectBootstrap();
+    }, 30_000);
     child.stdin?.on('error', () => undefined); // A host exiting during a write closes its pipe.
     this.statusDetail = '宿主进程正在启动，等待初始化信息。';
 
@@ -591,12 +600,12 @@ class HostController {
       () => {
         // Do not restart a live device on a framing error. The next state
         // tick switches the renderer to JSON at its last acknowledged cursor.
-        if (this.bootstrap) {
-          this.bootstrap.pipeBroken = true;
-          this.bootstrap.compactWave = false;
-          this.bootstrap.logHistory = undefined;
-          this.bootstrap.managedSequence = false;
-        }
+        if (this.child !== child) return;
+        if (!this.bootstrap) return this.rejectBootstrap();
+        this.bootstrap.pipeBroken = true;
+        this.bootstrap.compactWave = false;
+        this.bootstrap.logHistory = undefined;
+        this.bootstrap.managedSequence = false;
         this.cancelTools();
       },
     );
@@ -607,9 +616,11 @@ class HostController {
       if (this.child !== child) return;
       this.statusDetail = '宿主进程已启动，等待初始化信息。';
     });
-    child.once('error', () => {
-      if (this.child !== child) return;
-      this.handleUnexpectedExit(child, '宿主进程启动失败或意外退出。');
+    child.on('error', () => {
+      // Only a failed spawn proves that no host is running. Other process
+      // errors must never dispatch a replacement while the child is alive.
+      if (this.child === child && child.pid === undefined)
+        this.handleUnexpectedExit(child, 'Rust 宿主进程启动失败。');
     });
     child.once('exit', () => {
       if (this.child !== child) return;
@@ -619,6 +630,10 @@ class HostController {
 
   private handleUnexpectedExit(child: ReturnType<typeof spawn>, detail: string): void {
     if (this.child !== child) return;
+    this.clearBootstrapTimer();
+    // Count rapid post-handshake crashes too: SDK discovery can fail just
+    // after bootstrap. Only stable uptime earns a fresh retry budget.
+    if (this.bootstrap && performance.now() - this.bootstrap.readyAt >= 60_000) this.autoRestartAttempts = 0;
     this.cancelTools();
     this.child = null;
     this.bootstrap = null;
@@ -635,7 +650,7 @@ class HostController {
     }
     if (this.autoRestartAttempts >= 3) {
       this.processExited = true;
-      this.statusDetail = '宿主进程多次退出；请点击“重新启动宿主”。';
+      this.statusDetail = 'Rust 宿主连续异常退出，已停止自动重启。请核对设备面板后再点击刷新。';
       return;
     }
     // Report bootstrap-requested while waiting so the renderer keeps polling and recovers automatically.
@@ -671,7 +686,7 @@ class HostController {
     const child = this.child;
     const pipe = child?.stdin;
     const bootstrap = this.bootstrap;
-    if (!bootstrap?.rustTools || bootstrap.pipeBroken || !this.bridge || this.shuttingDown || !pipe?.writable || pipe.destroyed)
+    if (!bootstrap || bootstrap.pipeBroken || !this.bridge || this.shuttingDown || !pipe?.writable || pipe.destroyed)
       throw new Error('Rust 宿主工具未就绪。');
     if (this.toolReplies.size >= 6) throw new Error('工具正忙，请稍后检查状态。');
     const id = crypto.randomUUID().replaceAll('-', '');
@@ -694,9 +709,27 @@ class HostController {
     });
   }
 
+  private clearBootstrapTimer(): void {
+    if (this.bootstrapTimer) clearTimeout(this.bootstrapTimer);
+    this.bootstrapTimer = null;
+  }
+
+  // Never retry a mismatched protocol or leave its discovery worker running.
+  // Detach before closing, so the normal crash handler cannot restart it.
+  private rejectBootstrap(): void {
+    const child = this.child;
+    if (!child || this.bootstrap || this.shuttingDown) return;
+    this.child = null;
+    this.bridge = null;
+    this.processExited = true;
+    this.statusDetail = 'Rust 宿主握手失败。请检查应用和后端是否来自同一版本。';
+    this.restartInProgress = this.stopChild(child).finally(() => { this.restartInProgress = null; });
+  }
+
   private consumeBootstrapLine(line: string): void {
+    if (!this.child || this.shuttingDown) return;
     const replyPrefix = 'PSS_ELECTRON_TOOL_REPLY ';
-    if (line.startsWith(replyPrefix) && this.bootstrap?.rustTools) {
+    if (line.startsWith(replyPrefix) && this.bootstrap) {
       try {
         const reply = JSON.parse(line.slice(replyPrefix.length)) as Record<string, unknown>;
         if (typeof reply.id === 'string') this.toolReplies.get(reply.id)?.(reply);
@@ -704,41 +737,32 @@ class HostController {
       return;
     }
     const prefix = 'PSS_ELECTRON_BOOTSTRAP ';
-    if (!line.startsWith(prefix)) return;
+    // A running child's second greeting must never replace the live bridge.
+    if (this.bootstrap || !line.startsWith(prefix)) return;
     try {
-      const payload: unknown = JSON.parse(line.slice(prefix.length));
-      if (typeof payload !== 'object' || payload === null) return;
-      const record = payload as Record<string, unknown>;
-      if (typeof record.endpoint !== 'string' || typeof record.token !== 'string' || !/^[0-9a-fA-F]{64}$/.test(record.token)) return;
-      const endpoint = new URL(record.endpoint);
-      if (endpoint.protocol !== 'http:' || endpoint.hostname !== '127.0.0.1' || endpoint.port === ''
-        || endpoint.pathname !== '/' || endpoint.search !== '' || endpoint.hash !== '' || endpoint.username !== '' || endpoint.password !== '') return;
-      const instanceId = typeof record.instanceId === 'string' && /^[a-f0-9]{32}$/.test(record.instanceId) ? record.instanceId : null;
-      const diagPipe = typeof record.diagPipeName === 'string' && /^PowerSupplyStudio\.Diag\.\d+$/.test(record.diagPipeName)
-        ? record.diagPipeName : null;
-      this.bootstrap = { endpoint: endpoint.toString(), token: record.token, desktopTools: record.desktopTools === true, instanceId, diagPipe, rustTools: record.rustTools === true };
-      if (this.bootstrap.rustTools && record.compactWave === 1) {
-        this.bootstrap.compactWave = true;
-        this.bootstrap.capturePlot = record.capturePlot === 1;
-      }
-      if (this.bootstrap.rustTools && record.logHistory === true) this.bootstrap.logHistory = new RustLogHistory();
-      if (this.bootstrap.rustTools && record.managedSequence === true) this.bootstrap.managedSequence = true;
-      // Identify the paired host once. A later JSON fallback may disable
-      // binary reads or history, but does not replace the running version.
-      if (this.bootstrap.rustTools) {
-        this.bootstrap.rustMigration = this.bootstrap.capturePlot ? 5 : this.bootstrap.compactWave ? 4
-          : this.bootstrap.logHistory ? 3 : 2;
-      }
+      const hello = record(JSON.parse(line.slice(prefix.length)));
+      if (hello.hostProtocol !== RUST_HOST_PROTOCOL || hello.rustTools !== true || hello.logHistory !== true
+        || hello.compactWave !== 1 || hello.capturePlot !== 1 || hello.settingsGuard !== 1
+        || typeof hello.managedSequence !== 'boolean' || hello.desktopTools !== undefined || hello.diagPipeName !== undefined
+        || typeof hello.token !== 'string' || !/^[0-9a-fA-F]{64}$/.test(hello.token)
+        || typeof hello.endpoint !== 'string' || !/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}\/?$/.test(hello.endpoint))
+        return this.rejectBootstrap();
+      const endpoint = new URL(hello.endpoint);
+      if (!endpoint.port) return this.rejectBootstrap();
+      const instanceId = typeof hello.instanceId === 'string' && /^[a-f0-9]{32}$/.test(hello.instanceId) ? hello.instanceId : null;
+      this.clearBootstrapTimer();
+      this.bootstrap = { endpoint: endpoint.toString(), token: hello.token, instanceId, readyAt: performance.now(),
+        compactWave: true, logHistory: new RustLogHistory(), managedSequence: hello.managedSequence };
       this.bridge = new HttpHostBridge(this.bootstrap);
-      this.autoRestartAttempts = 0;
       this.processExited = false;
       this.statusDetail = '本地宿主桥接已就绪。';
     } catch {
-      // Ignore malformed or incomplete bootstrap lines without exposing their content.
+      this.rejectBootstrap(); // Never expose the contents of the greeting.
     }
   }
 
   private async stopChild(child: ReturnType<typeof spawn>, timeoutMs = 15000): Promise<void> {
+    this.clearBootstrapTimer();
     this.cancelTools();
     if (!child || child.exitCode !== null) return;
     await new Promise<void>((resolve) => {
@@ -746,26 +770,46 @@ class HostController {
       let saving = false, discovering = false, forcing = false;
       let saveFailed = false;
       let tail = '';
+      let quitTimer: ReturnType<typeof setTimeout> | undefined;
+      const warn = (body: string) => {
+        console.warn(body);
+        try {
+          if (Notification.isSupported()) new Notification({ title: 'Power Supply Studio', body }).show();
+        } catch { /* No desktop notification service; never block exit. */ }
+      };
       const finish = () => {
         if (settled) return;
         settled = true;
         globalThis.clearTimeout(forceCloseTimer);
+        if (quitTimer) globalThis.clearTimeout(quitTimer);
+        this.quitting.signal.removeEventListener('abort', limitQuit);
         child.stderr?.off('data', onShutdown);
         child.off('error', force);
-        if (saveFailed) {
-          const body = '部分触发档案未能确认保存，请检查磁盘空间和捕获目录。';
-          console.warn(body);
-          try {
-            if (Notification.isSupported()) new Notification({ title: 'Power Supply Studio', body }).show();
-          } catch { /* No desktop notification service; never block exit. */ }
-        }
+        if (saveFailed) warn('部分触发档案未能确认保存，请检查磁盘空间和捕获目录。');
         resolve();
       };
+      // Only an application quit may abandon the wait for a failed kill.
+      // A restart must still wait for close, even after this deadline.
+      const limitQuit = () => {
+        if (settled || quitTimer) return;
+        quitTimer = globalThis.setTimeout(() => {
+          if (settled) return;
+          warn('无法确认 Rust 宿主是否已退出。请核对设备面板和进程，勿重复启动客户端。');
+          child.unref();
+          child.stdin?.destroy();
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          finish();
+        }, 5000);
+      };
       const force = () => {
-        if (settled || forcing || child.exitCode !== null || child.signalCode != null) return;
+        if (settled || forcing) return;
+        forcing = true;
+        if (this.quitting.signal.aborted) limitQuit();
+        else this.quitting.signal.addEventListener('abort', limitQuit, { once: true });
+        if (child.exitCode !== null || child.signalCode != null) return;
         // kill() only requests termination. Even a failed request can race a
         // natural close. Never launch a replacement before 'close' drains.
-        forcing = true;
         if (saving) saveFailed = true;
         try { if (child.kill()) return; } catch { /* wait for actual close below */ }
         this.statusDetail = '未能结束原宿主，仍在等待其退出。为避免重复连接，未启动新宿主。';
@@ -851,6 +895,7 @@ class HostController {
 
   async shutdown(): Promise<void> {
     this.shuttingDown = true;
+    this.quitting.abort();
     this.clearRestartTimer();
     // A manual restart detaches the old child before waiting for its SDK
     // handle and archive flush. Join that drain; do not spawn its replacement.
@@ -872,8 +917,8 @@ class HostController {
     const bridge = this.bridge;
     if (bridge) return bridge.getState().then(state => {
       if (bridge !== this.bridge) throw new Error('宿主已切换，请刷新状态。');
-      return { ...state, desktopTools: !!this.bootstrap?.desktopTools,
-        ...(this.bootstrap?.rustMigration && { rustMigration: this.bootstrap.rustMigration }),
+      return { ...state,
+        ...(this.bootstrap && { rustMigration: 6 as const }),
         ...(this.bootstrap?.logHistory && { logHistory: true }),
         ...(this.bootstrap?.compactWave && { compactWave: true }),
         ...(this.bootstrap?.managedSequence && { managedSequence: true }),
@@ -926,13 +971,13 @@ class HostController {
     checkCaptureId(captureId);
     if (!this.bootstrap?.compactWave || !validCursor(cursor) || cursor > 500000 || !Number.isInteger(limit) || limit < 1 || limit > 16384)
       throw new Error('无效的捕获批量读取请求。');
-    const stride = this.bootstrap.capturePlot ? 4 : 8;
-    const data = await this.rustTool(stride === 4 ? 'capture-plot' : 'capture-block', { captureId, cursor, limit });
+    const stride = 4;
+    const data = await this.rustTool('capture-plot', { captureId, cursor, limit });
     const { rows, nextCursor, total } = data;
     if (data.captureId !== captureId || !validCursor(total) || total < cursor || total > 500000
       || nextCursor !== Math.min(cursor + limit, total) || !(rows instanceof Float64Array) || rows.length !== (nextCursor - cursor) * stride)
       throw new Error('捕获数据不完整，请重新选择记录。');
-    return stride === 4 ? { captureId, nextCursor, total, rows, stride } : { captureId, nextCursor, total, rows };
+    return { captureId, nextCursor, total, rows, stride };
   }
 
   get dp200(): Dp200Api {
@@ -1015,47 +1060,23 @@ class HostController {
     return result;
   }
 
-  async openDesktopTool(tool: unknown): Promise<void> {
-    if (tool !== 'log' && tool !== 'simulation') throw new Error('未知的桌面工具。');
-    const child = this.child;
-    const pipe = child?.stdin;
-    if (!this.bootstrap?.desktopTools || !this.bridge || this.shuttingDown || !pipe?.writable || pipe.destroyed)
-      throw new Error('当前宿主不支持此工具，请检查版本。');
-    await new Promise<void>((resolve, reject) => {
-      pipe.write(`open-${tool}-tools
-`, error => {
-        if (error || this.child !== child) reject(new Error('宿主工具未能启动。'));
-        else resolve();
-      });
-    });
-  }
-
   async queryDiagnostics(command: string, expectedSessionId?: unknown): Promise<unknown> {
-    if (!['snapshot', 'gatt', 'stop-measure', 'resume-measure'].includes(command))
-      throw new Error('未知的诊断命令。');
-    const child = this.child;
-    if (this.bootstrap?.rustTools) {
-      if (command === 'gatt') return { ok: false, message: '当前 SDK 不提供 GATT 服务。' };
-      if (command !== 'snapshot' && (typeof expectedSessionId !== 'string' || !/^[a-f0-9]{32}$/.test(expectedSessionId)))
-        throw new Error('请先刷新设备诊断状态。');
-      const snapshot = await this.rustTool(command, command === 'snapshot' ? {} : { expectedSessionId });
-      if (typeof snapshot.connected !== 'boolean' || !Array.isArray(snapshot.services) || !Array.isArray(snapshot.frames))
-        throw new Error('诊断响应无效，请刷新状态。');
-      if (command !== 'snapshot' && (snapshot.connected !== true || snapshot.sessionId === expectedSessionId
-        || typeof snapshot.sessionId !== 'string' || !/^[a-f0-9]{32}$/.test(snapshot.sessionId)
-        || snapshot.measuring !== (command === 'resume-measure')))
-        throw new Error('未确认采集状态变化，请刷新诊断。');
-      return { ok: true, snapshot };
-    }
-    const pipeName = this.bootstrap?.diagPipe;
-    if (!child || this.shuttingDown || !pipeName) throw new Error('诊断桥接未就绪，请确认宿主正在运行。');
-    const result = await sendDiagnosticRequest(pipeName, { id: crypto.randomUUID().replaceAll('-', ''), command });
-    if (child !== this.child || this.bootstrap?.diagPipe !== pipeName) throw new Error('宿主已切换，请重新读取。');
-    return result;
+    if (!DIAG_COMMANDS.has(command)) throw new Error('未知的诊断命令。');
+    if (command !== 'snapshot' && (typeof expectedSessionId !== 'string' || !/^[a-f0-9]{32}$/.test(expectedSessionId)))
+      throw new Error('请先刷新设备诊断状态。');
+    const snapshot = await this.rustTool(command, command === 'snapshot' ? {} : { expectedSessionId });
+    if (typeof snapshot.connected !== 'boolean' || snapshot.supportsGatt !== false || snapshot.supportsRawFrames !== false
+      || !Array.isArray(snapshot.services) || snapshot.services.length || !Array.isArray(snapshot.frames) || snapshot.frames.length)
+      throw new Error('诊断响应无效，请刷新状态。');
+    if (command !== 'snapshot' && (snapshot.connected !== true || snapshot.sessionId === expectedSessionId
+      || typeof snapshot.sessionId !== 'string' || !/^[a-f0-9]{32}$/.test(snapshot.sessionId)
+      || snapshot.measuring !== (command === 'resume-measure')))
+      throw new Error('未确认采集状态变化，请刷新诊断。');
+    return { ok: true, snapshot };
   }
 
   openDiagnostics(): { ok: true } | { ok: false; message: string } {
-    if (!this.child || !(this.bootstrap?.diagPipe || this.bootstrap?.rustTools) || this.shuttingDown)
+    if (!this.child || !this.bootstrap || this.bootstrap.pipeBroken || this.shuttingDown)
       return { ok: false, message: '本机宿主未就绪，无法打开设备诊断窗口。' };
     try {
       openDiagnosticsWindow();
@@ -1290,7 +1311,6 @@ function registerIpcHandlers(): void {
   on(IPC_CHANNELS.getTriggerConfig, () => hostController.getTriggerConfig());
   on(IPC_CHANNELS.getTriggerStatus, () => hostController.getTriggerStatus());
   on(IPC_CHANNELS.getTriggerSamples, (id: string, cursor: number, limit: number) => hostController.getTriggerSamples(id, cursor, limit));
-  on(IPC_CHANNELS.openDesktopTool, (tool: unknown) => hostController.openDesktopTool(tool));
   on(IPC_CHANNELS.openDiagnostics, () => hostController.openDiagnostics());
   ipcMain.handle(IPC_CHANNELS.diagCommand, (event, command: unknown, expectedSessionId?: unknown) => {
     if (event.senderFrame !== event.sender.mainFrame || !diagnosticsWindow
@@ -1355,47 +1375,8 @@ async function registerApplicationProtocol(): Promise<void> {
   });
 }
 
-const DIAGNOSTIC_MAX_RESPONSE = 4 * 1024 * 1024;
 let diagnosticsWindow: BrowserWindow | null = null;
-let diagRequestPending = 0;
-const DIAG_COMMANDS = new Set(['snapshot', 'gatt', 'stop-measure', 'resume-measure']);
-
-function sendDiagnosticRequest(pipeName: string, payload: { id: string; command: string }): Promise<unknown> {
-  return new Promise((resolve, reject) => {
-    if (diagRequestPending >= 6) { reject(new Error('诊断请求较多，请稍后再试。')); return; }
-    diagRequestPending += 1;
-    const socket = net.createConnection({ path: `\\\\.\\pipe\\${pipeName}` });
-    let buffer = '';
-    let settled = false;
-    const finish = (error?: Error, value?: unknown) => {
-      if (settled) return;
-      settled = true;
-      diagRequestPending -= 1;
-      socket.destroy();
-      if (error) reject(error); else resolve(value);
-    };
-    socket.setTimeout(15000, () => finish(new Error('诊断请求超时。')));
-    socket.on('error', () => finish(new Error('诊断连接不可用。')));
-    socket.on('connect', () => {
-      socket.write(JSON.stringify(payload) + '\n', 'utf8', error => {
-        if (error) finish(new Error('诊断请求发送失败。'));
-      });
-    });
-    socket.on('data', (chunk: Buffer) => {
-      buffer += chunk.toString('utf8');
-      if (buffer.length > DIAGNOSTIC_MAX_RESPONSE) { finish(new Error('诊断响应过大。')); return; }
-      const newline = buffer.indexOf('\n');
-      if (newline < 0) return;
-      try {
-        const parsed = JSON.parse(buffer.slice(0, newline)) as { id?: string; ok?: boolean; snapshot?: unknown; message?: string };
-        if (parsed.id !== payload.id) { finish(new Error('诊断响应不匹配。')); return; }
-        finish(undefined, parsed.ok ? { ok: true, snapshot: parsed.snapshot } : { ok: false, message: parsed.message || '诊断操作未完成。' });
-      } catch {
-        finish(new Error('诊断响应格式无效。'));
-      }
-    });
-  });
-}
+const DIAG_COMMANDS = new Set(['snapshot', 'stop-measure', 'resume-measure']);
 
 function openDiagnosticsWindow(): void {
   if (diagnosticsWindow && !diagnosticsWindow.isDestroyed()) {
@@ -1541,7 +1522,6 @@ app.on('will-quit', () => {
   ipcMain.removeHandler(IPC_CHANNELS.getTriggerStatus);
   ipcMain.removeHandler(IPC_CHANNELS.getTriggerCaptures);
   ipcMain.removeHandler(IPC_CHANNELS.getTriggerSamples);
-  ipcMain.removeHandler(IPC_CHANNELS.openDesktopTool);
   ipcMain.removeHandler(IPC_CHANNELS.openDiagnostics);
   ipcMain.removeHandler(IPC_CHANNELS.diagCommand);
   ipcMain.removeHandler(IPC_CHANNELS.copyAgentPrompt);

@@ -1,4 +1,4 @@
-// Windows x64 + MSVC: node electron/tests/rust-cli.check.mjs <host.exe> <dp200.exe> [--legacy-m4]
+// Windows x64 + MSVC: node electron/tests/rust-cli.check.mjs <host.exe> <dp200.exe>
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -11,8 +11,6 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fakeSdk, verifyHost } from './fixtures/fake-atk-dp.mjs';
 
 const args = process.argv.slice(2);
-const legacy = args.includes('--legacy-m4');
-if (legacy) args.splice(args.indexOf('--legacy-m4'), 1);
 const [source, client] = args.map(p => resolve(p));
 assert.equal(process.platform, 'win32');
 assert.ok(args.length === 2 && [source, client].every(p => /^[a-z]:[\\/].+\.exe$/i.test(p)));
@@ -21,20 +19,14 @@ console.log('Offline CLI evidence:', root);
 const contract = JSON.parse(readFileSync(new URL('../../Api/openapi.json', import.meta.url), 'utf8').replace(/^\uFEFF/, ''));
 const report = row => appendFileSync(join(root, 'checks.jsonl'), JSON.stringify(row) + '\n');
 const hex = bytes => randomBytes(bytes).toString('hex');
-// Frozen Python on Chinese Windows can ignore PYTHONUTF8 and emit CP936 on pipes.
-// Keep UTF-8 strict for the Rust client.
-report({ mode: legacy ? 'legacy-m4' : 'strict' });
+report({ mode: 'strict' });
 function decode(bytes) {
-  try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
-  catch (error) {
-    if (!legacy) throw error;
-    return new TextDecoder('gb18030', { fatal: true }).decode(bytes);
-  }
+  return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
 }
 const actions = new Set();
 let count = 0, phase = 'setup';
 
-// Legacy stdout is a stream of pretty-printed JSON values (preview, then receipt).
+// CLI stdout is a stream of pretty-printed JSON values (preview, then receipt).
 // Do not include child output, process options or JSON parser errors in diagnostics.
 function documents(text) {
   const values = [];
@@ -63,7 +55,7 @@ async function suite(fake, test) {
   copyFileSync(client, cli);
   const { SystemRoot } = process.env;
   const env = { SystemRoot, PATH: join(SystemRoot, 'System32'), LOCALAPPDATA: cwd, APPDATA: cwd,
-    USERPROFILE: cwd, HOME: cwd, TEMP: cwd, TMP: cwd, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' };
+    USERPROFILE: cwd, HOME: cwd, TEMP: cwd, TMP: cwd };
   const runtime = join(cwd, 'PowerSupplyStudio/runtime');
   if (fake) {
     // No --no-hardware here: exercise only the newly compiled fixture, never a packaged DLL.
@@ -120,16 +112,7 @@ async function suite(fake, test) {
       assert.equal(docs.length, 1);
       return docs[0];
     };
-    // Diagnostic only for the old strict Python sample validator. No fallback for native CLI failures.
-    async function legacyPage(query) {
-      const url = new URL('/api/v1/trigger/samples', endpoint);
-      url.search = new URLSearchParams(query);
-      const res = await fetch(url, { headers: { Authorization: 'Bearer ' + token },
-        redirect: 'error', signal: AbortSignal.timeout(5000) });
-      assert.equal(res.status, 200);
-      return res.json();
-    }
-    await test({ run, read, cli, instanceId, endpoint, record, registry, cwd, legacyPage });
+    await test({ run, read, cli, instanceId, endpoint, record, registry, cwd });
   } finally {
     child.stdin.end('\n');
     const timeout = setTimeout(() => child.kill(), 8000);
@@ -157,7 +140,7 @@ function httpError(value, status, code) {
   assert.match(value.requestId, /^[a-f0-9]{32}$/);
 }
 
-async function offline({ run, read, cli, instanceId, endpoint, record, registry, cwd, legacyPage }) {
+async function offline({ run, read, cli, instanceId, endpoint, record, registry, cwd }) {
   const inspect = { apiVersion: contract.info.version, sourceKind: 'none', isConnected: false,
     hasTelemetry: false, outputOn: null };
   assert.deepEqual(read('inspect'), inspect);
@@ -233,7 +216,7 @@ async function offline({ run, read, cli, instanceId, endpoint, record, registry,
 
   write(['refresh', '--meter-index', '1', '--wave-index', '2'], 'PUT settings/refresh', { meterIndex: 1, waveIndex: 2 });
   const preset = { name: '仿真 A', voltage: 4, current: 1, enabled: true };
-  write(['preset-update', '--index', '2', '--name', legacy ? preset.name : ' 仿真 A ', '--voltage', '4', '--current', '1', '--enabled', 'true'],
+  write(['preset-update', '--index', '2', '--name', ' 仿真 A ', '--voltage', '4', '--current', '1', '--enabled', 'true'],
     'PUT settings/presets/2', preset);
   write(['settings-save'], 'POST settings/save', {});
   const settings = read('settings');
@@ -273,14 +256,7 @@ async function offline({ run, read, cli, instanceId, endpoint, record, registry,
   assert.equal(capture.sessionId, sessionId);
   const id = ['--capture-id', capture.id];
   const sampleArgs = ['trigger-samples', ...id, '--cursor', String(capture.triggerIndex), '--limit', '1'];
-  let page;
-  if (legacy) {
-    // M4 serializes workSeconds, which is outside the old Python client's nine-field allowlist.
-    assert.deepEqual(run(sampleArgs, 5), []);
-    page = await legacyPage({ captureId: capture.id, cursor: capture.triggerIndex, limit: 1 });
-    assert.ok(Number.isInteger(page.samples[0].workSeconds));
-    report({ legacyMismatch: 'trigger-samples: workSeconds', exit: 5 });
-  } else page = read(...sampleArgs);
+  const page = read(...sampleArgs);
   assert.equal(page.captureId, capture.id);
   assert.equal(page.samples.length, 1);
   assert.ok(Number.isInteger(page.samples[0].mode));
@@ -329,7 +305,7 @@ async function offline({ run, read, cli, instanceId, endpoint, record, registry,
   programs.sequence.groups[0].steps = [{ name: '恒压', voltage: 3, current: 0.8, output: true, dwellSeconds: 30 }];
   programs.sweep = { target: 'Voltage', start: 2, stop: 3, step: 0.5, dwellSeconds: 30, outputOffAtEnd: true };
   programs.timer = { totalSeconds: 60, outputOffAtEnd: true };
-  if (!legacy) {
+  {
     // A partial last interval is not an extra point. Save this boundary program but never run it.
     const edge = { ...programs.sweep, start: 0, stop: 19.9995, step: 0.001 };
     const saveSweep = sweep => write(['automation-sweep-update', '--program-json', JSON.stringify(sweep)],

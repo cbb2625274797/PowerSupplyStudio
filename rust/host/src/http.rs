@@ -126,6 +126,13 @@ impl Error {
             "invalid_request" => "参数或范围无效。",
             "not_controllable" => "当前会话不可控制。",
             "storage_failed" => "本地文件读写失败。",
+            "settings_unreadable" => {
+                "设置文件读取失败，已阻止覆盖。请备份并检查设置文件，修复后重启客户端。"
+            }
+            "settings_changed" => {
+                "设置文件已在其他地方更改，未覆盖。请在安全退出后重新打开客户端。"
+            }
+            "refresh_not_saved" => "采集参数已调整，但本地保存失败。请核对当前档位，未自动重试。",
             _ => self.1,
         };
         (

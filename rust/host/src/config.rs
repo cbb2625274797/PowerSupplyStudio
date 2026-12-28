@@ -2,6 +2,8 @@ use super::*;
 use std::{fs::File, io::Write, path::Path, sync::Arc};
 const SETTINGS: &str = "settings.rust.json";
 const MAX_CONFIG: u64 = 1024 * 1024;
+pub const CHANGED: Error = Error(409, "settings_changed");
+pub const UNREADABLE: Error = Error(409, "settings_unreadable");
 
 // Remember exactly which file was loaded. A late exit from an older instance
 // must not revert another instance's edits or a newly repaired settings file.
@@ -13,21 +15,47 @@ enum Origin {
 }
 impl Origin {
     fn read(root: &Path, legacy: Option<&Path>) -> Result<Self> {
-        let local = root.join(SETTINGS);
-        if local.try_exists()? {
-            return Ok(Self::Local(data::read_bounded(&local, MAX_CONFIG)?));
+        // A dangling link is not a missing file that we may replace.
+        fn read_file(path: PathBuf) -> Result<Option<Vec<u8>>> {
+            match std::fs::symlink_metadata(&path) {
+                Ok(_) => data::read_bounded(&path, MAX_CONFIG).map(Some),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(_) => Err(IO),
+            }
         }
-        if let Some(path) = legacy.map(|dir| dir.join("settings.json"))
-            && path.try_exists()?
+        if let Some(bytes) = read_file(root.join(SETTINGS))? {
+            return Ok(Self::Local(bytes));
+        }
+        if let Some(dir) = legacy
+            && let Some(bytes) = read_file(dir.join("settings.json"))?
         {
-            return Ok(Self::Managed(data::read_bounded(&path, MAX_CONFIG)?));
+            return Ok(Self::Managed(bytes));
         }
         Ok(Self::Missing)
     }
 }
 struct Checkpoint {
     origin: Origin,
-    manual: (f64, f64),
+    legacy: Option<PathBuf>,
+    // A repaired import permits a deliberate save, not an implicit exit save.
+    manual: Option<(f64, f64)>,
+}
+impl Checkpoint {
+    fn current(&self, root: &Path) -> Result<bool> {
+        Ok(Origin::read(root, self.legacy.as_deref()).map_err(|_| UNREADABLE)? == self.origin)
+    }
+}
+
+#[derive(Default)]
+pub struct ImportReport {
+    pub managed: bool,
+    pub presets: Vec<usize>,
+    pub defaults: Vec<&'static str>,
+}
+impl ImportReport {
+    pub fn repaired(&self) -> bool {
+        !self.presets.is_empty() || !self.defaults.is_empty()
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -72,8 +100,11 @@ pub struct Config {
     checkpoint: Option<Arc<Checkpoint>>,
     pub voltage_setpoint: f64,
     pub current_setpoint: f64,
-    pub meter_index: usize,
-    pub wave_index: usize,
+    meter_index: usize,
+    wave_index: usize,
+    // SDK-confirmed but not persisted. Keep across clones, never serialize.
+    #[serde(skip)]
+    session_refresh: Option<(usize, usize)>,
     pub presets: Vec<Preset>,
     pub rules: trigger::Rules,
     pub programs: Value,
@@ -82,6 +113,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             checkpoint: None,
+            session_refresh: None,
             voltage_setpoint: 5.,
             current_setpoint: 1.,
             meter_index: 1,
@@ -100,13 +132,26 @@ impl Default for Config {
     }
 }
 impl Config {
+    fn refresh_indices(&self) -> (usize, usize) {
+        self.session_refresh
+            .unwrap_or((self.meter_index, self.wave_index))
+    }
+    pub fn keep_session_refresh(&mut self, applied: &Self) {
+        self.session_refresh = Some(applied.refresh_indices());
+    }
+    pub fn set_refresh(&mut self, meter: usize, wave: usize) {
+        self.meter_index = meter;
+        self.wave_index = wave;
+        self.session_refresh = None;
+    }
     pub fn rate(&self) -> u32 {
-        [10, 50, 100][self.wave_index]
+        [10, 50, 100][self.refresh_indices().1]
     }
     pub fn ms(&self) -> u32 {
-        [200, 200, 100][self.meter_index]
+        [200, 200, 100][self.refresh_indices().0]
     }
     pub fn settings(&self) -> Value {
+        let (meter, wave) = self.refresh_indices();
         let presets: Vec<_> = self
             .presets
             .iter()
@@ -117,7 +162,7 @@ impl Config {
                 v
             })
             .collect();
-        json!({"voltageSetpoint":self.voltage_setpoint,"currentSetpoint":self.current_setpoint,"meterIndex":self.meter_index,"waveIndex":self.wave_index,"presets":presets})
+        json!({"voltageSetpoint":self.voltage_setpoint,"currentSetpoint":self.current_setpoint,"meterIndex":meter,"waveIndex":wave,"presets":presets})
     }
     fn validate(&self) -> Result<()> {
         ensure(
@@ -138,7 +183,7 @@ impl Config {
     }
     // The managed store serializes settings with PascalCase names (including
     // nested rule conditions). Import preferences, never apply them to hardware.
-    fn legacy(bytes: &[u8]) -> Result<(Self, Vec<usize>)> {
+    fn legacy(bytes: &[u8]) -> Result<(Self, ImportReport)> {
         fn camel(value: Value) -> Result<Value> {
             match value {
                 Value::Object(obj) => {
@@ -161,38 +206,78 @@ impl Config {
         let original = camel(http::unique_json(
             bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes),
         )?)?;
-        ensure(original.is_object())?;
+        let fields = original.as_object().ok_or(INVALID)?;
         let mut cfg = Self::default();
+        let mut report = ImportReport {
+            managed: true,
+            ..Default::default()
+        };
+        // Absent optional fields are normal on older versions. An explicitly
+        // supplied but invalid field is different: report each fallback.
         if let Ok(v) = number(&original, "voltageSetpoint")
             && (0.0..=30.).contains(&v)
         {
             cfg.voltage_setpoint = v;
+        } else if fields.contains_key("voltageSetpoint") {
+            report.defaults.push("仿真电压");
         }
         if let Ok(i) = number(&original, "currentSetpoint")
             && (0.0..=10.).contains(&i)
         {
             cfg.current_setpoint = i;
+        } else if fields.contains_key("currentSetpoint") {
+            report.defaults.push("仿真电流");
         }
-        cfg.meter_index = index(&original["meterIndex"], 2).unwrap_or(1);
-        cfg.wave_index = index(&original["waveIndex"], 2).unwrap_or(1);
-        let mut repaired = Vec::new();
-        for (i, p) in cfg.presets.iter_mut().enumerate() {
-            let slot = &original["presets"][i];
-            if !slot.is_null() && p.import(slot) {
-                repaired.push(i + 1);
+        for (key, label, target) in [
+            ("meterIndex", "仪表刷新", &mut cfg.meter_index),
+            ("waveIndex", "波形采样率", &mut cfg.wave_index),
+        ] {
+            if let Some(value) = fields.get(key) {
+                match index(value, 2) {
+                    Ok(n) => *target = n,
+                    Err(_) => report.defaults.push(label),
+                }
             }
         }
-        if let Ok(rules) = parse::<trigger::Rules>(&original["captureRules"])
-            && rules.validate().is_ok()
-        {
-            cfg.rules = rules;
+        if let Some(slots) = original["presets"].as_array() {
+            for (i, (p, slot)) in cfg.presets.iter_mut().zip(slots).enumerate() {
+                if !slot.is_null() && p.import(slot) {
+                    report.presets.push(i + 1);
+                }
+            }
+        } else if fields.contains_key("presets") {
+            report.defaults.push("快捷预设");
+        }
+        if let Some(value) = fields.get("captureRules") {
+            match Self::legacy_rules(value.clone()) {
+                Ok(rules) => cfg.rules = rules,
+                Err(_) => report.defaults.push("触发规则"),
+            }
         }
         cfg.validate()?;
-        Ok((cfg, repaired))
+        Ok((cfg, report))
     }
-    pub fn load(root: &Path, legacy: Option<&Path>) -> Result<(Self, Vec<usize>)> {
+    // CaptureCondition's optional constructor defaults apply only to legacy
+    // settings. Never relax the HTTP contract or repair an invalid threshold.
+    fn legacy_rules(mut value: Value) -> Result<trigger::Rules> {
+        let conditions = value
+            .get_mut("conditions")
+            .and_then(Value::as_array_mut)
+            .ok_or(INVALID)?;
+        ensure((1..=8).contains(&conditions.len()))?;
+        for condition in conditions {
+            let fields = condition.as_object_mut().ok_or(INVALID)?;
+            fields.entry("upperThreshold").or_insert(json!(0));
+            fields.entry("durationMilliseconds").or_insert(json!(0));
+            fields.entry("enabled").or_insert(json!(true));
+        }
+        let rules: trigger::Rules = parse(&value)?;
+        rules.validate()?;
+        Ok(rules)
+    }
+    pub fn load(root: &Path, legacy: Option<&Path>) -> Result<(Self, ImportReport)> {
         let origin = Origin::read(root, legacy)?;
-        let (mut cfg, repaired) = match &origin {
+        let (mut cfg, report) = match &origin {
             Origin::Missing => Default::default(),
             Origin::Managed(bytes) => Self::legacy(bytes)?,
             Origin::Local(bytes) => {
@@ -200,18 +285,17 @@ impl Config {
                 ensure(value.is_object())?;
                 let v: Self = serde_json::from_value(value).map_err(|_| IO)?;
                 v.validate()?;
-                (v, vec![])
+                (v, ImportReport::default())
             }
         };
-        if repaired.is_empty() {
-            cfg.mark_saved(origin);
-        }
-        Ok((cfg, repaired))
+        cfg.mark_saved(origin, legacy, !report.repaired());
+        Ok((cfg, report))
     }
-    fn mark_saved(&mut self, origin: Origin) {
+    fn mark_saved(&mut self, origin: Origin, legacy: Option<&Path>, automatic: bool) {
         self.checkpoint = Some(Arc::new(Checkpoint {
+            legacy: legacy.map(Path::to_path_buf),
             origin,
-            manual: (self.voltage_setpoint, self.current_setpoint),
+            manual: automatic.then_some((self.voltage_setpoint, self.current_setpoint)),
         }));
     }
     // Lock a stable file, not the settings file replaced by rename. Do not
@@ -229,35 +313,52 @@ impl Config {
         Ok(lock)
     }
     pub fn save(&mut self, root: &Path) -> Result<()> {
-        self.validate()?;
-        let _lock = Self::write_lock(root)?;
-        self.replace(root)
+        self.save_with(root, || Ok(()))
     }
-    pub fn save_on_exit(&mut self, root: &Path, legacy: Option<&Path>) -> Result<bool> {
-        let Some(saved) = &self.checkpoint else {
+    pub fn save_on_exit(&mut self, root: &Path) -> Result<bool> {
+        let Some(pair) = self.checkpoint.as_ref().and_then(|saved| saved.manual) else {
             return Ok(false);
         };
-        if saved.manual == (self.voltage_setpoint, self.current_setpoint) {
+        if pair == (self.voltage_setpoint, self.current_setpoint) {
             return Ok(false);
         }
-        self.validate()?;
-        let _lock = Self::write_lock(root)?;
-        if Origin::read(root, legacy)? != saved.origin {
-            return Ok(false);
+        match self.save(root) {
+            Ok(()) => Ok(true),
+            Err(CHANGED) => Ok(false),
+            Err(e) => Err(e),
         }
-        self.replace(root)?;
-        Ok(true)
     }
-    fn replace(&mut self, root: &Path) -> Result<()> {
+    // Guard all settings writes (including programs and trigger rules), not
+    // just exit. Do not reconfigure an active producer on a known conflict.
+    pub fn save_with(&mut self, root: &Path, apply: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.validate()?;
+        let saved = self.checkpoint.as_ref().ok_or(UNREADABLE)?;
+        let _lock = Self::write_lock(root)?;
+        if !saved.current(root)? {
+            return Err(CHANGED);
+        }
         let bytes = serde_json::to_vec(self).map_err(|_| IO)?;
         ensure(bytes.len() as u64 <= MAX_CONFIG)?;
         let tmp = root.join(format!("{}.tmp", id()));
         let mut f = File::create_new(&tmp)?;
-        f.write_all(&bytes)?;
-        f.sync_all()?;
-        drop(f);
-        std::fs::rename(tmp, root.join(SETTINGS))?;
-        self.mark_saved(Origin::Local(bytes));
+        let commit = || -> Result<()> {
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+            drop(f);
+            apply()?;
+            // Legacy clients and external editors do not hold our lock.
+            if !saved.current(root)? {
+                return Err(CHANGED);
+            }
+            std::fs::rename(&tmp, root.join(SETTINGS))?;
+            Ok(())
+        };
+        if let Err(error) = commit() {
+            // Only our create_new scratch file, never a failed input or a previous save.
+            let _ = std::fs::remove_file(tmp);
+            return Err(error);
+        }
+        self.mark_saved(Origin::Local(bytes), None, true);
         Ok(())
     }
 }
@@ -425,7 +526,7 @@ mod tests {
         let path = legacy.join("settings.json");
         std::fs::write(&path, &bytes).unwrap();
         let (mut config, repaired) = Config::load(&local, Some(&legacy)).unwrap();
-        assert!(repaired.is_empty());
+        assert!(repaired.managed && !repaired.repaired());
         assert_eq!(
             (config.voltage_setpoint, config.current_setpoint),
             (12.345, 2.5)
@@ -448,33 +549,49 @@ mod tests {
         assert_eq!(std::fs::read(path).unwrap(), bytes);
     }
     #[test]
+    fn exit_saves_manual_pair_without_promoting_session_refresh() {
+        let root = std::env::temp_dir().join(id());
+        let mut cfg = Config::load(&root, None).unwrap().0;
+        cfg.set_refresh(2, 0);
+        cfg.save(&root).unwrap();
+        let mut applied = cfg.clone();
+        applied.set_refresh(0, 2);
+        cfg.keep_session_refresh(&applied);
+        cfg.voltage_setpoint = 8.;
+        assert!(cfg.save_on_exit(&root).unwrap());
+        assert_eq!((cfg.ms(), cfg.rate()), (200, 100));
+        let saved = Config::load(&root, None).unwrap().0;
+        assert_eq!(saved.voltage_setpoint, 8.);
+        assert_eq!(saved.refresh_indices(), (2, 0));
+    }
+    #[test]
     fn exit_saves_only_changed_manual_preferences_without_clobbering_other_writers() {
         let root = std::env::temp_dir().join(format!("pss-checkpoint-{}", id()));
         let load = || Config::load(&root, None).unwrap().0;
         let mut first = load();
         let mut second = load();
-        assert!(!first.save_on_exit(&root, None).unwrap());
+        assert!(!first.save_on_exit(&root).unwrap());
         assert!(!root.exists());
         first.voltage_setpoint = 7.125;
         first.current_setpoint = 0.25;
-        assert!(first.save_on_exit(&root, None).unwrap());
-        assert!(!first.save_on_exit(&root, None).unwrap());
+        assert!(first.save_on_exit(&root).unwrap());
+        assert!(!first.save_on_exit(&root).unwrap());
         second.voltage_setpoint = 9.;
-        assert!(!second.save_on_exit(&root, None).unwrap());
+        assert!(!second.save_on_exit(&root).unwrap());
         let mut stale = load();
         assert_eq!(stale.voltage_setpoint, 7.125);
         assert_eq!(stale.current_setpoint, 0.25);
         first.wave_index = 2;
         first.save(&root).unwrap();
         stale.voltage_setpoint = 8.;
-        assert!(!stale.save_on_exit(&root, None).unwrap());
+        assert!(!stale.save_on_exit(&root).unwrap());
         assert_eq!(load().wave_index, 2);
         first.current_setpoint = 0.5;
         let lock = Config::write_lock(&root).unwrap();
-        assert_eq!(first.save_on_exit(&root, None), Err(BUSY));
+        assert_eq!(first.save_on_exit(&root), Err(BUSY));
         assert_eq!(load().current_setpoint, 0.25);
         drop(lock);
-        assert!(first.save_on_exit(&root, None).unwrap());
+        assert!(first.save_on_exit(&root).unwrap());
         assert_eq!(load().current_setpoint, 0.5);
         let raw = std::fs::read_to_string(root.join(SETTINGS)).unwrap();
         assert!(!raw.contains("checkpoint") && !raw.contains("outputOn"));
@@ -491,7 +608,7 @@ mod tests {
         let mut cfg = load().unwrap().0;
         cfg.current_setpoint = 2.;
         std::fs::write(&path, r#"{"VoltageSetpoint":12}"#).unwrap();
-        assert!(!cfg.save_on_exit(&root, legacy).unwrap());
+        assert!(!cfg.save_on_exit(&root).unwrap());
         for text in [
             r#"{"Presets":[{"Voltage":1,"Voltage":2}]}"#,
             r#"{"Presets":[{"Voltage":1,"voltage":2}]}"#,
@@ -502,7 +619,7 @@ mod tests {
         std::fs::write(&path, r#"{"Presets":[{"Voltage":31,"Enabled":true}]}"#).unwrap();
         let mut repaired = load().unwrap().0;
         repaired.voltage_setpoint = 8.;
-        assert!(!repaired.save_on_exit(&root, legacy).unwrap());
+        assert!(!repaired.save_on_exit(&root).unwrap());
         assert!(!root.join(SETTINGS).exists());
     }
     #[test]
@@ -548,7 +665,7 @@ mod tests {
         let bytes = serde_json::to_vec(&old).unwrap();
         std::fs::write(&path, &bytes).unwrap();
         let (c, repaired) = Config::load(&base, Some(&base)).unwrap();
-        assert_eq!(repaired, [1, 2, 4, 6, 7]);
+        assert_eq!(repaired.presets, [1, 2, 4, 6, 7]);
         let slot = |n: usize| {
             let p = &c.presets[n - 1];
             (p.name.as_str(), p.voltage, p.current, p.enabled)
@@ -563,6 +680,121 @@ mod tests {
         assert_eq!(slot(10), ("预设 10", 5., 1., false));
         assert_eq!(std::fs::read(path).unwrap(), bytes);
         assert!(!base.join("settings.rust.json").exists());
+    }
+    #[test]
+    fn managed_condition_defaults_apply_only_to_imported_json() {
+        let old = json!({"CaptureRules":{
+            "MatchMode":"Any", "PreTriggerSeconds":30.,"PostTriggerSeconds":15.,
+            "SingleShot":true,"AutoSave":false,"Conditions":[
+                {"Signal":"Voltage","Comparison":"GreaterThan","Threshold":1.5},
+                {"Signal":"Current","Comparison":"Equal","Threshold":0.,"Enabled":false}]
+        }});
+        let (cfg, report) = Config::legacy(old.to_string().as_bytes()).unwrap();
+        assert!(report.managed && !report.repaired());
+        let mut rules = json!(cfg.rules);
+        assert_eq!(
+            rules["conditions"][0],
+            json!({"signal":"Voltage", "comparison":"GreaterThan",
+            "threshold":1.5, "upperThreshold":0., "durationMilliseconds":0, "enabled":true})
+        );
+        assert_eq!(rules["conditions"][1]["enabled"], false);
+        rules["conditions"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("enabled");
+        assert!(parse::<trigger::Rules>(&rules).is_err());
+        for bad in [
+            Value::Null,
+            json!(true),
+            json!(0),
+            json!("bad"),
+            json!([]),
+            json!({}),
+            json!({"Conditions":[[]]}),
+            json!({"Conditions":[{}]}),
+        ] {
+            let bytes =
+                json!({"CaptureRules":bad,"MeterIndex":2,"WaveIndex":2,"VoltageSetpoint":12.5})
+                    .to_string();
+            let (cfg, report) = Config::legacy(bytes.as_bytes()).unwrap();
+            assert_eq!(report.defaults, ["触发规则"]);
+            assert_eq!(
+                (cfg.meter_index, cfg.wave_index, cfg.voltage_setpoint),
+                (2, 2, 12.5)
+            );
+            assert_eq!(json!(cfg.rules), json!(trigger::Rules::default()));
+        }
+    }
+    #[test]
+    fn repaired_import_stays_read_only_on_exit_and_explicit_save_checks_origin() {
+        let base = std::env::temp_dir().join(id());
+        let root = base.join("rust");
+        std::fs::create_dir_all(&base).unwrap();
+        let old = base.join("settings.json");
+        let bytes = json!({"VoltageSetpoint":30.001, "CurrentSetpoint":-1., "MeterIndex":"2",
+            "WaveIndex":3,"Presets":{},"CaptureRules":false})
+        .to_string();
+        std::fs::write(&old, &bytes).unwrap();
+        let (mut cfg, report) = Config::load(&root, Some(&base)).unwrap();
+        assert_eq!(
+            report.defaults,
+            [
+                "仿真电压",
+                "仿真电流",
+                "仪表刷新",
+                "波形采样率",
+                "快捷预设",
+                "触发规则"
+            ]
+        );
+        assert_eq!(json!(cfg), json!(Config::default()));
+        cfg.voltage_setpoint = 7.;
+        assert!(!cfg.save_on_exit(&root).unwrap());
+        assert!(!root.exists());
+        std::fs::write(&old, b"{}").unwrap();
+        assert_eq!(cfg.save(&root), Err(CHANGED));
+        assert!(!root.join(SETTINGS).exists());
+        std::fs::write(&old, &bytes).unwrap();
+        cfg.save(&root).unwrap();
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), bytes);
+        std::fs::write(&old, b"{broken").unwrap();
+        cfg.current_setpoint = 0.25;
+        assert!(cfg.save_on_exit(&root).unwrap());
+        let (reloaded, report) = Config::load(&root, Some(&base)).unwrap();
+        assert!(!report.managed);
+        assert_eq!(json!(reloaded), json!(cfg));
+    }
+    #[test]
+    fn settings_guard_checks_for_changes_before_and_after_slow_operations() {
+        let root = std::env::temp_dir().join(id());
+        let path = root.join(SETTINGS);
+        let mut a = Config::load(&root, None).unwrap().0;
+        let mut b = a.clone();
+        a.save(&root).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        assert_eq!(
+            b.save_with(&root, || panic!("stale writer entered device code")),
+            Err(CHANGED)
+        );
+        let lock = Config::write_lock(&root).unwrap();
+        assert_eq!(a.save_with(&root, || panic!("contended lock")), Err(BUSY));
+        drop(lock);
+        assert_eq!(a.save_with(&root, || Err(UNKNOWN)), Err(UNKNOWN));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let mut other = a.clone();
+        let external = b"external edit";
+        assert_eq!(
+            a.save_with(&root, || {
+                assert_eq!(other.save(&root), Err(BUSY));
+                std::fs::write(&path, external)?;
+                Ok(())
+            }),
+            Err(CHANGED)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), external);
+        assert_eq!(other.save(&root), Err(CHANGED));
+        assert_eq!(Config::default().save(&root), Err(UNREADABLE));
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
     }
     #[test]
     fn simulator_keeps_50_hz_and_applies_managed_scaling_and_ripple() {

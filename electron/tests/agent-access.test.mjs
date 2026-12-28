@@ -32,7 +32,10 @@ test('prompt pins the current host, bundled guide and standalone read-only comma
   for (const id of ['a'.repeat(32), 'b'.repeat(32)]) {
     const prompt = makeAgentPrompt(executable, id, version);
     assert.ok(prompt.includes(`"${folder}"`) && prompt.includes(`API ${version}`));
-    assert.ok(prompt.includes(`& .\bin\dp200.exe --instance ${id} inspect`));
+    const command = prompt.split('\r\n').find(line => line.includes('--instance'))?.split('：').at(-1);
+    assert.ok(/^& [.]\\bin\\dp200[.]exe --instance [a-f0-9]{32} inspect$/.test(command));
+    assert.equal(command.split(' ')[3], id);
+    assert.doesNotMatch(prompt, /[\u0000-\u0009\u000b\u000c\u000e-\u001f]/);
     assert.match(prompt, /references\/guide\.md/);
     assert.doesNotMatch(prompt, /Bearer |[a-f0-9]{64}|https?:\/\/|--base-url|python/i);
   }
@@ -61,7 +64,7 @@ test('entry is portable and points at the running application instead of a sourc
   const entry = readFileSync(join(src, 'SKILL.md'), 'utf8');
   assert.match(entry, /Get-Process/);
   assert.match(entry, /ToFileTimeUtc/);
-  assert.doesNotMatch(entry, /[A-Z]:\|scripts[\/]dp200\.py|Get-Clipboard/i);
+  assert.doesNotMatch(entry, /[A-Z]:[\\/]|scripts[\\/]dp200\.py|Get-Clipboard/i);
 });
 
 test('copy returns status only; busy or stale clipboard never reports success', () => {

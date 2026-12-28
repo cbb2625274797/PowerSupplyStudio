@@ -41,6 +41,22 @@ function convert(value: unknown, importing: boolean): unknown {
     return [first + key.slice(1), convert(item, importing)];
   }));
 }
+// 仅在 WPF 文件边界补齐可空字段；保留未知键供 program() 严格校验。
+function fileGroups(groups: unknown) {
+  check(Array.isArray(groups), '序列须为分组列表。');
+  for (const group of groups) {
+    check(group && typeof group === 'object' && !Array.isArray(group) && Array.isArray(group.steps), '分组或步骤列表无效。');
+    group.name ??= '分组';
+    for (const step of group.steps) {
+      check(step && typeof step === 'object' && !Array.isArray(step), '步骤须为对象。');
+      step.name ??= '步骤';
+      step.voltage ??= null;
+      step.current ??= null;
+      step.output ??= null;
+    }
+  }
+  return groups;
+}
 export function importSequence(text: string) {
   check(text.length <= FILE_LIMIT, '序列文件过大。');
   const value = convert(json(text.replace(/^\uFEFF/, '')), true);
@@ -48,10 +64,10 @@ export function importSequence(text: string) {
   if (Object.hasOwn(value, 'version')) {
     const { version, ...sequence } = fields(value, 'version loop loopCount outputOffAtEnd groups', '版本 2 序列');
     check(version === 2, '仅支持版本 2 和无版本旧序列。');
-    return program('sequence', sequence);
+    return program('sequence', { ...sequence, groups: fileGroups(sequence.groups) });
   }
   const { steps, ...rest } = fields(value, 'loop loopCount outputOffAtEnd steps', '旧版序列');
-  return program('sequence', { ...rest, groups: [{ name: '分组', repeatCount: 1, steps }] });
+  return program('sequence', { ...rest, groups: fileGroups([{ repeatCount: 1, steps }]) });
 }
 export async function readSequence(file: File) {
   check(file.size <= FILE_LIMIT, '序列文件不能超过 8 MiB。');

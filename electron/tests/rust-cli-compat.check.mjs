@@ -3,7 +3,7 @@ import { verifyHost } from './fixtures/fake-atk-dp.mjs';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -12,20 +12,12 @@ import { setTimeout as delay } from 'node:timers/promises';
 const stress = process.argv[4] === '--simulation-stress';
 assert.ok(process.platform === 'win32' && process.arch === 'x64' && process.argv.length === (stress ? 5 : 4));
 const source = resolve(process.argv[2], 'resources/backend');
-const managed = existsSync(join(source, 'PowerSupplyStudio.runtimeconfig.json'));
-const kind = managed ? '.NET' : 'Rust';
-const cwd = mkdtempSync(join(tmpdir(), managed ? 'pss-cli-net10-' : 'pss-cli-rust-'));
-console.log('Offline', kind, 'compatibility:', cwd);
-if (managed) {
-  for (const file of readdirSync(source)) {
-    if (/^(AtkDpNative\.dll|skills|licenses)$/i.test(file) || !/^(PowerSupplyStudio\.exe|.+\.(dll|json)|zh-Hans|zh-Hant)$/i.test(file)) continue;
-    cpSync(join(source, file), join(cwd, file), { recursive: true, force: false });
-  }
-} else {
-  const exe = join(cwd, 'PowerSupplyStudio.exe');
-  copyFileSync(join(source, 'PowerSupplyStudio.exe'), exe);
-  verifyHost(exe);
-}
+assert.ok(!existsSync(join(source, 'PowerSupplyStudio.runtimeconfig.json')));
+const cwd = mkdtempSync(join(tmpdir(), 'pss-cli-rust-'));
+console.log('Offline Rust CLI and host:', cwd);
+const exe = join(cwd, 'PowerSupplyStudio.exe');
+copyFileSync(join(source, 'PowerSupplyStudio.exe'), exe);
+verifyHost(exe);
 assert.ok(!existsSync(join(cwd, 'AtkDpNative.dll')));
 const cli = join(cwd, 'skills/dp200-studio/bin/dp200.exe');
 mkdirSync(dirname(cli), { recursive: true });
@@ -53,7 +45,8 @@ async function start() {
   const [line] = await once(lines, 'line', { signal: AbortSignal.timeout(20000) });
   const prefix = 'PSS_ELECTRON_BOOTSTRAP ';
   assert.ok(line.startsWith(prefix));
-  const { instanceId, endpoint, token } = JSON.parse(line.slice(prefix.length));
+  const { instanceId, endpoint, token, hostProtocol } = JSON.parse(line.slice(prefix.length));
+  assert.equal(hostProtocol, 'PSS_RUST_HOST_M6');
   assert.ok(/^[a-f0-9]{32}$/.test(instanceId) && /^[a-f0-9]{64}$/i.test(token));
   assert.ok(/^http:\/\/127\.0\.0\.1:\d+\/?$/.test(endpoint) && existsSync(join(registry, instanceId + '.json')));
   return Object.assign(host, { token, id: ['--instance', instanceId], url: ['--base-url', endpoint] });
@@ -99,7 +92,7 @@ async function until(check) {
   assert.fail();
 }
 
-// Exercise read-after-write on either host, including stale display ticks on .NET.
+// Exercise read-after-write on the paired host, independent of display ticks.
 // Stop on the first discrepancy. Never retry a write or load an SDK.
 async function checkSimulatedOutput() {
   const host = await start();
@@ -195,4 +188,4 @@ try {
     process.exitCode = 1;
   }
 }
-if (!process.exitCode) console.log('PASS:', kind, 'offline host(s) + supplied CLI, commands:', count);
+if (!process.exitCode) console.log('PASS: Rust offline host(s) + supplied CLI, commands:', count);

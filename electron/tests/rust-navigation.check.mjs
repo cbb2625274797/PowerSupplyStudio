@@ -1,4 +1,4 @@
-// Windows x64 + MSVC. node electron/tests/rust-navigation.check.mjs <absolute win-unpacked> [--baseline|--switch-stress|--quit-opening|--restart-quit|--quit-scan|--restart-scan|--stop-scan]
+// Windows x64 + MSVC. node electron/tests/rust-navigation.check.mjs <absolute win-unpacked> [--baseline|--switch-stress|--switch-soak|--quit-opening|--restart-quit|--quit-scan|--restart-scan|--stop-scan]
 import { spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -7,7 +7,8 @@ import { verifyHost } from './fixtures/fake-atk-dp.mjs';
 
 const [, , source, mode] = process.argv;
 const baseline = mode === '--baseline';
-const stress = mode === '--switch-stress';
+const soak = mode === '--switch-soak';
+const stress = soak || mode === '--switch-stress';
 const quitOpening = mode === '--quit-opening' || mode === '--restart-quit';
 const quitScan = mode === '--quit-scan' || mode === '--restart-scan';
 const stopScan = mode === '--stop-scan';
@@ -58,7 +59,7 @@ try {
   phase = 'hidden Electron';
   const launched = performance.now();
   const child = spawnSync(join(copy, shell), ['--offline-navigation', '--user-data-dir=' + profile, '--disable-gpu',
-    '--disable-background-networking', ...(mode ? [mode] : [])], { ...opts, env, timeout: stress ? 170000 : opts.timeout });
+    '--disable-background-networking', ...(mode ? [mode] : [])], { ...opts, env, timeout: soak ? 2450000 : stress ? 170000 : opts.timeout });
   const elapsedMs = Math.round(performance.now() - launched);
   const summary = JSON.parse(readFileSync(join(home, 'result.json'), 'utf8'));
   if (!summary.ok && /^[a-z -]{1,40}$/.test(summary.phase)) phase = 'hidden Electron / ' + summary.phase;
@@ -77,7 +78,11 @@ try {
     const expected = stress ? ['intermittent', 'flap-3', 'flap-7', 'flap-8'] : [];
     const extra = trace.slice(5, -2).filter(x => !['settings', 'preset'].includes(x));
     check(extra.length === expected.length && extra.every((event, i) => event === expected[i]));
-    if (stress) check(summary.stress?.switches === 120 && summary.stress?.injections.length === 3);
+    if (stress) {
+      const s = summary.stress;
+      check(s?.switches === (soak ? 3600 : 120) && s.injections.length === 3 && s.cycles.length * 6 === s.switches);
+      if (soak) check(s.ms >= 1800000 && s.samples >= 120000 && s.injections[2].ms >= 1500000);
+    }
     check(count('settings') === 1 && count('preset') === 10
       && trace.slice(0, 5).join() === 'fake-abi-1,scan,scan-close,open,start' && trace.slice(-2).join() === 'stop,close');
   }
@@ -85,6 +90,7 @@ try {
     check(!existsSync(dir) || !readdirSync(dir).some(n => n.endsWith('.json')));
   const result = { ...summary, elapsedMs, events: { open: count('open'), start: count('start'), stop: count('stop'), close: count('close') } };
   writeFileSync(join(home, 'verified.json'), JSON.stringify(result, null, 2), { flag: 'wx' });
+  if (soak) result.stress.cycles = result.stress.cycles.length;
   console.log(baseline ? 'BASELINE' : 'PASS', JSON.stringify(result));
 } catch {
   console.error('Navigation check failed:', phase, '(see isolated result.json if available)');

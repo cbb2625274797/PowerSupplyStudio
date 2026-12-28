@@ -470,7 +470,7 @@ test('automation component: late managed import cannot replace a draft; carry-ov
   await act(async () => app.input('总时长 s').change('27'));
   await click(app, '序列');
   await click(app, '载入示例');
-  await click(app, '读取 .NET 序列');
+  await click(app, '读取旧版序列');
   context.visit = {};
   context.snapshot.state.sessionId = 'two';
   await app.render(context);

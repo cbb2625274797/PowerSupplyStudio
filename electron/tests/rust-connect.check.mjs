@@ -1,10 +1,11 @@
-// Windows x64 + MSVC: node tests/rust-connect.check.mjs <M5 host> [M4 host] [rounds=1]
+// Windows x64 + MSVC: node tests/rust-connect.check.mjs <current Rust host> [M4 host] [rounds=1]
 // All measurements exercise a fresh test host with the same compiled fake DLL.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { Agent, request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -17,7 +18,7 @@ const root = mkdtempSync(join(tmpdir(), 'pss-handshake-'));
 console.log('Retained:', root);
 const sdk = fakeSdk();
 const hosts = new Map();
-for (const [name, source] of [['M5', next], ['M4', prior]]) {
+for (const [name, source] of [['current', next], ['M4', prior]]) {
   if (!source) continue;
   const bin = join(root, name), exe = join(bin, 'pss-host.exe');
   mkdirSync(bin);
@@ -53,6 +54,10 @@ async function run(name, scenario) {
   const proc = spawn(hosts.get(name), ['--electron-host'], { cwd, env: { SystemRoot, PATH: join(SystemRoot, 'System32'),
     TEMP: cwd, TMP: cwd, LOCALAPPDATA: cwd, APPDATA: cwd, USERPROFILE: cwd, HOME: cwd }, windowsHide: true });
   const exited = once(proc, 'close');
+  // One private keep-alive pool per child. Retire its sockets before moving
+  // on to another ephemeral listener. A held open + 12 parallel requests
+  // must never queue behind each other or reuse an earlier host's pool.
+  const agent = new Agent({ keepAlive: true, maxSockets: 13, maxFreeSockets: 13 });
   proc.stdin.on('error', () => {});
   let marker = false, tail = '';
   proc.stderr.on('data', chunk => {
@@ -74,13 +79,27 @@ async function run(name, scenario) {
     async function request(path, body, signal = AbortSignal.timeout(24000)) {
       assert.ok(!body || ['ble/connect', 'ble/scan/stop', 'simulation/start', 'ble/scan/start', 'settings/refresh'].includes(path));
       const start = clock();
-      const response = await fetch(endpoint + '/api/v1/' + path, {
-        method: !body ? 'GET' : path === 'settings/refresh' ? 'PUT' : 'POST', signal, redirect: 'error',
-        headers: { Authorization: 'Bearer ' + token, ...(body && { 'Content-Type': 'application/json', 'Idempotency-Key': randomUUID() }) },
-        body: body && JSON.stringify(body),
+      const bytes = body && Buffer.from(JSON.stringify(body));
+      return new Promise((resolve, reject) => {
+        const req = httpRequest(endpoint + '/api/v1/' + path, {
+          agent, signal, method: !body ? 'GET' : path === 'settings/refresh' ? 'PUT' : 'POST',
+          headers: { Authorization: 'Bearer ' + token, ...(body && { 'Content-Type': 'application/json',
+            'Content-Length': bytes.length, 'Idempotency-Key': randomUUID() }) },
+        }, res => {
+          let text = '';
+          res.setEncoding('utf8');
+          res.on('data', chunk => { text += chunk; });
+          res.on('error', reject);
+          res.on('end', () => {
+            try {
+              assert.ok(res.complete);
+              resolve({ data: JSON.parse(text), status: res.statusCode, ms: clock() - start });
+            } catch (error) { reject(error); }
+          });
+        });
+        req.on('error', reject);
+        req.end(bytes);
       });
-      const data = await response.json();
-      return { data, status: response.status, ms: clock() - start };
     }
     phase = 'discovery';
     if (scanning) {
@@ -126,7 +145,7 @@ async function run(name, scenario) {
         const calls = await Promise.all(Array.from({ length: 12 }, () => request('state')));
         const ok = calls.filter(r => r.status === 200);
         const busy = calls.filter(r => r.status === 409 && r.data.code === 'busy');
-        if (name === 'M5') {
+        if (name === 'current') {
           assert.equal(ok.length, 12);
           assert.ok(ok.every(r => r.data.isBusy && !r.data.isConnected && !r.data.hasTelemetry && r.data.outputOn === null));
         }
@@ -179,6 +198,7 @@ async function run(name, scenario) {
     console.error('FAIL', name, scenario, phase, line, error.name, error.cause?.code ?? error.code);
     throw new Error('Connection fixture failed during ' + phase);
   } finally {
+    agent.destroy();
     if (!proc.stdin.writableEnded) proc.stdin.end();
     const force = setTimeout(() => proc.kill(), 25000);
     const result = await exited;
@@ -213,7 +233,7 @@ for (const name of hosts.keys()) for (const scenario of ['short', 'long']) {
 for (const group of [['duplicate', 'failure', 'partial', 'abandon', 'shutdown'], ['stale', 'timeout', 'slow-scan', 'late-scan']]) {
   await Promise.all(group.map(async scenario => {
     const at = clock();
-    await run('M5', scenario);
+    await run('current', scenario);
     console.log('PASS', scenario, roundMs(clock() - at), 'ms');
   }));
 }

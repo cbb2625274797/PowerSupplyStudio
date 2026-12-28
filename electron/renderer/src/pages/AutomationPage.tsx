@@ -193,7 +193,7 @@ export function AutomationPage({ context }: { context: PageContext }) {
                 }} />
                 <button onClick={() => picker.current?.click()}><Upload />导入 JSON</button>
                 {state?.managedSequence && <button disabled={!online} title="从旧版 PowerSupplyStudio 目录读取 sequence.json，仅替换当前草稿"
-                  onClick={() => void read()}>读取 .NET 序列</button>}
+                  onClick={() => void read()}>读取旧版序列</button>}
                 <button disabled={!programs} onClick={() => { try { if (programs) download(programs.sequence); } catch { setNotice('无法下载序列文件。'); } }}><Download />导出 JSON</button>
                 <button onClick={() => replace(example)}>载入示例</button><button onClick={() => replace(defaults.sequence)}>新建序列</button>
               </div>

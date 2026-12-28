@@ -1,20 +1,28 @@
-# Power Supply Studio 独立 Rust 宿主（Windows x64 候选版）
+# Power Supply Studio 独立 Rust 宿主（Windows x64）
 
-该程序是 Electron 启动的后端子进程，不是单独打开的电源控制程序。开发文件名是 `pss-host.exe`，打包时保留 `resources/backend/PowerSupplyStudio.exe` 的入口名。默认安装包仍使用 .NET 10，`PssRustReplay` 和 `PSS_REPLAY_MANAGED` 只控制 .NET 版的 CSV 解析器。
+该程序是 Electron 启动的后端子进程，不是单独打开的电源控制程序。开发文件名是 `pss-host.exe`，打包时保留 `resources/backend/PowerSupplyStudio.exe` 的入口名。发布目录、安装包和 ZIP 只使用此宿主和原生 Rust CLI。不发布或启动其他后端。
 
-## 启动和回退
+## 启动和数据位置
 
 - 用整个 `win-unpacked` 目录运行，启动根目录的 `Power Supply Studio.exe`。不要直接启动后端、替换原安装目录的 DLL，或让多个客户端同时占用一台电源。正常启动会扫描设备，只有唯一精确匹配 DP200 的 BLE 候选才可能自动连接；手动扫描不会自动打开设备。
 - 仅离线试用：在该目录执行 `& '.\Power Supply Studio.exe' --no-hardware`。宿主不访问硬件，设置、录制和触发档案改用独立临时目录。
-- 回退前确认面板上的实际输出，停止需要停止的任务，退出候选版后打开原 .NET 客户端。退出或断开手动会话不等于关断输出。两个版本不共享活动会话，不能在运行时切换。
-- Rust 本地目录为 `%LOCALAPPDATA%\PowerSupplyStudio-Rust`。没有 `settings.rust.json` 时尝试读取原目录 `PowerSupplyStudio\settings.json` 中的兼容偏好（不写设备），之后的设置保存到 Rust 目录。可读取原目录的兼容 CSV 和触发档案，新数据只写 Rust 目录；切回旧版不会自动导入新文件。实例发现仍使用原应用的 runtime 目录。
+- 请核对面板上的实际输出。退出应用或断开手动会话不等于关断输出。
+- Rust 本地目录为 `%LOCALAPPDATA%\PowerSupplyStudio-Rust`。没有 `settings.rust.json` 时尝试读取原目录 `PowerSupplyStudio\settings.json` 中的兼容偏好（不写设备），之后的设置保存到 Rust 目录。可读取原目录的兼容 CSV 和触发档案，新数据只写 Rust 目录，旧版文件只用于数据导入。实例发现仍使用原应用的 runtime 目录。
+
+## 迁移 6：单后端与升级保护
+
+- **桌面入口**：系统 → 客户端安全显示 `1.0.5 · Rust · 迁移 6`。启动前检查宿主文件标记和相邻运行时，握手要求 `hostProtocol: "PSS_RUST_HOST_M6"`、`settingsGuard: 1` 和配套的工具、日志及二进制能力。缺失、混装或握手不符时保持离线，不启动旧后端。文件标记只防误混装，不代替发行签名。旧文件名 `PowerSupplyStudio.exe` 不是判断 .NET 的依据。
+- **升级**：优先读取 Rust 设置。首次读取 .NET 设置时，兼容 `CaptureCondition` 省略的上限、持续时间、启用标志。这些默认值只在导入旧文件时生效，HTTP 校验不变。旧值不合法时按项目记录回退，电压/电流无效的快捷预设保持禁用；有修复的首次导入不在退出时自动落盘。主动保存采集设置、程序、触发或预设会在 Rust 目录建立完整的偏好快照，包含已修复项；之后不再重读旧设置，更不会改写旧文件。加载普通旧序列文件的可选步骤字段与读取旧默认序列一致，缺少输出意味着保持，绝不默认开启。
+- **保存**：所有整份配置写入（含刷新率、程序、触发和预设）先在锁内核对读取时的源文件，落盘前再次核对。首次读取失败或源文件无法复核时返回 409 `settings_unreadable`，其他实例修改后返回 409 `settings_changed`，不覆盖冲突文件。在安全退出后核对并备份设置，然后重新打开客户端。设置保存时故障不会触发设备写入重试。如果监控参数已确认改变但之后本地提交失败，返回 409 `refresh_not_saved`，本次会话显示已应用的档位，不声称已保存。随后保存其他项目或退出不会顺带写入此前保存失败的档位。外部编辑器和旧客户端不共享锁，仍不要同时修改设置。
+- **仿真与日志**：手动设定、输出、负载、限值和快捷预设的确认日志来自已验证的仿真状态，不打印标识、文件内容或用户输入的名称，不逐采样刷屏。
+- **依赖边界**：发行包不部署 CoreCLR/WPF，不启动 .NET 或 Python 子进程；官方硬件 DLL 仍是独立组件，随附 .NET、HidSharp 等许可，并非供应商库也重写为 Rust。
 
 ## 迁移 5：连接响应、按页订阅、长窗口和原生客户端
 
-- **连接与停止扫描**：手动连接和启动自动连接共用一个后台打开槽。等待 SDK 时 `GET /api/v1/state` 仍可返回 `isBusy=true`。只有设备线程成功接管句柄后才确认连接。请求接收端已关闭、超过 18 秒期限或正在停机时丢弃迟到的句柄，不自动重开。按钮传递明确的开始或停止意图；扫描已结束时，迟到的停止操作不会反过来启动新扫描。收到停止请求后不再自动连接；在 USB、BLE 各次 SDK 调用之间检查取消，已打开的扫描句柄仍须关闭。停止请求最多等 6 秒，未确认时保留扫描槽，直到 SDK 结束才允许再次扫描。退出和重启会等待扫描或建链线程真正结束。Electron 收到 `PSS_ELECTRON_FLUSH scan` 或 `connect` 后将强制结束前的宽限延至 25 秒，触发档案收尾独立延至 60 秒。请求强制结束不等于子进程退出，未收到关闭事件前不会启动替代宿主。此优化不缩短物理建链时间，也没有并行化设备写事务。
+- **连接与停止扫描**：手动连接和启动自动连接共用一个后台打开槽。等待 SDK 时 `GET /api/v1/state` 仍可返回 `isBusy=true`。只有设备线程成功接管句柄后才确认连接。请求接收端已关闭、超过 18 秒期限或正在停机时丢弃迟到的句柄，不自动重开。按钮传递明确的开始或停止意图；扫描已结束时，迟到的停止操作不会反过来启动新扫描。收到停止请求后不再自动连接；在 USB、BLE 各次 SDK 调用之间检查取消，已打开的扫描句柄仍须关闭。停止请求最多等 6 秒，未确认时保留扫描槽，直到 SDK 结束才允许再次扫描。退出和重启会等待扫描或建链线程真正结束。Electron 收到 `PSS_ELECTRON_FLUSH scan` 或 `connect` 后将强制结束前的宽限延至 25 秒，触发档案收尾独立延至 60 秒。请求强制结束不等于子进程退出，未收到关闭事件前不会启动替代宿主。仅整个应用退出时，强制结束后再等 5 秒仍无确认则告警并结束等待，此时应核对进程和设备面板。宿主意外退出最多连续重启 3 次（0.7、1.5、3 秒）；握手成功后需稳定运行 60 秒才重置预算。此优化不缩短物理建链时间，也没有并行化设备写事务。
 - **切页与恢复**：状态、仪表和采集游标与页面生命周期分离。设备、回放文件、自动化、触发和设置按页读取；各流失败独立处理，换页、换会话和回放切换使旧结果失效。本页的草稿、设备和文件选择可以跨会话保留，但须收到当前会话的新结果才重新允许操作；失效目标不会改选列表首项。状态或仪表请求失败时锁定普通操作，保留已知会话的紧急关断入口。回放与实时采集切换时，状态和波形的新一代数据相互核对；不会把上一来源的曲线标成当前实时读数。手动暂停的历史画面仍按用户选择冻结。
 - **历史与波形**：大批量原始双精度样本以 512 点页保存，常态小批量共用只追加的缓冲区。暂停快照不会被实时尾页覆盖。Canvas 长窗口按投影列聚合，整块复用 128 点摘要，边界、断点与失效摘要逐点计算；WebGL2 标准通道直接从紧凑页生成上传数据，仍先以双精度减去时间/数值原点。保留 JSON、缺少摘要和非标准通道路径。
-- **触发预览**：握手同时声明 `compactWave: 1` 和 `capturePlot: 1` 后，可使用只读私有 `capture-plot`。一行四个 `f64`（UTC 毫秒、V、A、W），每页最多 16384 点；实时页、完整档案和公共 JSON 不裁列。迁移 4 仍走八列 `capture-block`，更早的宿主走 JSON。单次预览不混合格式，失败后不自动重复整批读取。
+- **触发预览**：握手同时声明 `compactWave: 1` 和 `capturePlot: 1` 后，可使用只读私有 `capture-plot`。一行四个 `f64`（UTC 毫秒、V、A、W），每页最多 16384 点；实时页、完整档案和公共 JSON 不裁列。HTTP 样本仍提供完整数据。单次预览不混合格式，失败后不自动重复整批读取。
 - **随包客户端**：[rust/cli](../cli/README.md) 实现全部 50 条 API 操作与 `inspect`，与宿主共用拒绝嵌套重复键的 JSON 解析器。公开 API 仍为 1.4.0；契约补记原有的可选统计秒数与已恢复档案的回放来源，未增加回放控制权限。
 
 ## 迁移 4：波形与触发档案
@@ -30,7 +38,7 @@
 
 - **快捷预设**：导入旧设置时按字段修复。无效名称换为默认名，保留有效设定；电压或电流缺失、无效时仅回退异常值并禁用该组。请按日志中的组号核对后再启用。此处理不涉及设备 M0–M9。
 - **仿真设定记忆**：正常退出时，若手动确认或应用本地预设的仿真电压、电流已变化，且设置读取无误、无待核对的预设修复、源文件也没有变化，会保存到 Rust 本地设置。写入冲突时跳过自动保存。不会把自动化中间值、实机读数、输出开关作为下次仿真的初始状态。
-- **自动化 → 读取 .NET 序列**：仅点击时通过私有命令 `managed-sequence` 读取 `%LOCALAPPDATA%\PowerSupplyStudio\sequence.json`（UTF-8，最多 1 MiB）。支持无版本 `Steps` 和 V2 `Groups`，转换后的草稿最多 64 KiB。只替换编辑器草稿，不保存、不下发、不运行；`--no-hardware` 下不提供此入口。
+- **自动化 → 读取旧版序列**：仅点击时通过私有命令 `managed-sequence` 读取 `%LOCALAPPDATA%\PowerSupplyStudio\sequence.json`（UTF-8，最多 1 MiB）。支持无版本 `Steps` 和 V2 `Groups`，转换后的草稿最多 64 KiB。只替换编辑器草稿，不保存、不下发、不运行；`--no-hardware` 下不提供此入口。
 - **录制与触发**：回放支持 UTF-8、带 BOM 的 UTF-16 LE/BE、列重排和带引号字段。每行最多 64 KiB（不含换行），超长表头拒绝加载；超长或损坏的数据行跳过并计数。触发档案仍严格校验元数据和配套 UTF-8 CSV，兼容 .NET 与旧 Rust 的浮点文本。触发窗口、条件持续时间和变化率计算保留 .NET 时间戳的 100 ns 刻度，不代表硬件采样精度。
 - **仿真负载**：恒阻 0.2–100000 Ω；脉冲在 10/4 Ω 间以 2 Hz 循环，阶梯从 2 Ω 到 20 Ω 循环，每 2 秒增 2 Ω。动态负载保留已确认的恒阻值，忽略未应用的输入。录制、自动化运行或故障锁定期间不能更改负载。
 - **系统 → 事件日志**：宿主内存保留最近 1000 条，Electron 主进程按游标通过私有 `log-page` 增量读取，每批最多 100 条。可搜索、按级别筛选、分页、导出全部匹配的脱敏 TXT 或清空。HTTP `GET /api/v1/logs` 仍最多 200 条，未增加 HTTP 路由。
@@ -75,7 +83,9 @@ npm run test:rust         # 单测 + 无硬件子进程的回环 API
 npm run test:rust:ble     # MSVC 编译假 SDK，故障注入
 npm run test:rust:connect # 手动连接与停止扫描不阻塞状态读取
 npm run test:rust:cli     # 隔离的真实 CLI 进程、假 BLE 与 USB SDK
-npm run package:win:rust  # 只生成新目录，不覆盖 .NET 包或桌面快捷方式
+npm run publish:host      # 独立宿主和 CLI，输出到 artifacts/host-*/backend
+npm run package:win:dir   # 只生成新目录，不覆盖历史包或桌面快捷方式
+npm run package:win       # 另外生成并验证 ZIP 和 NSIS；不执行安装器
 ```
 
 构建会核对独立后端文件、官方 DLL、许可、CLI 和渲染资源，再用打包后的宿主执行无硬件 API 回归。使用构建输出的完整路径进一步验证：
@@ -85,10 +95,15 @@ npm run package:win:rust  # 只生成新目录，不覆盖 .NET 包或桌面快�
 $dir = '完整路径\win-unpacked'
 $hostExe = Join-Path $dir 'resources\backend\PowerSupplyStudio.exe'
 $client = Join-Path $dir 'resources\backend\skills\dp200-studio\bin\dp200.exe'
+node tests/rust-instances.check.mjs $dir   # 只读多实例、重启、退出注销
+node tests/rust-settings.check.mjs $hostExe # 双实例、旧配置、损坏配置；可追加旧 Rust 宿主 EXE
+# 若是完整 package:win 的输出，可单独复查解压内容和 blockmap
+node tests/rust-release.check.mjs (Split-Path $dir)
 node tests/rust-cli.check.mjs $hostExe $client
 node tests/rust-usb.check.mjs $hostExe $client
 node tests/rust-navigation.check.mjs $dir
 node tests/rust-navigation.check.mjs $dir --switch-stress  # 6 页 × 20 轮，同时注入三次读故障
+node tests/rust-navigation.check.mjs $dir --switch-soak    # 6 页 × 600 轮，至少 30 分钟；记录采样、IPC 与工作集
 node tests/rust-navigation.check.mjs $dir --quit-opening
 node tests/rust-navigation.check.mjs $dir --restart-quit
 node tests/rust-navigation.check.mjs $dir --quit-scan
@@ -97,6 +112,7 @@ node tests/rust-navigation.check.mjs $dir --stop-scan
 node tests/rust-ble.check.mjs $hostExe
 node tests/rust-ble.check.mjs $hostExe 60000 intermittent
 node tests/rust-electron.check.mjs $dir
+node tests/rust-electron.check.mjs $dir --restart-budget # 4 次离线子进程退出，最多自动启动 3 次，再手动恢复
 node tests/rust-electron.check.mjs $dir --fake-ble-test
 node tests/rust-electron.check.mjs $dir --scope-test
 node tests/rust-electron.check.mjs $dir --scope-test --allow-gpu
@@ -111,8 +127,7 @@ $oldHost = Join-Path $old 'resources\backend\PowerSupplyStudio.exe'
 node tests/rust-connect.check.mjs $hostExe $oldHost 7
 node tests/rust-archive.bench.mjs $oldHost $hostExe 7
 node tests/rust-wave-ui.bench.mjs $old $dir 7 --m5
-node tests/rust-electron.check.mjs $dir --compat-test $old --m4
-# .NET 10 或迁移 3 的完整旧包使用 --compat-test $older，不加 --m4
+node tests/rust-electron.check.mjs $dir --reject-host  # 缺失、错版或混装时不派生宿主
 node --expose-gc tests/packed-history.bench.mjs 5 bulk
 node --expose-gc tests/packed-history.bench.mjs 5 live
 node --expose-gc tests/packed-history.bench.mjs 7 webgl  # CPU 缓冲准备；逐字节核对上传，不测 GPU 帧率

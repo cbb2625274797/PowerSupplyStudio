@@ -3,7 +3,6 @@ import { Database, Download } from 'lucide-react';
 import type { LogEntry } from '@shared/pss';
 import type { PageContext } from '../pageTypes';
 import { Dropdown } from './Dropdown';
-import { ToolButton } from './SessionTools';
 
 const labels = { info: '信息', warning: '警告', error: '错误' };
 const options = [{ value: 'all', label: '全部级别' }, { value: 'issues', label: '警告和错误' },
@@ -107,12 +106,12 @@ export function RuntimeLog({ context }: { context: PageContext }) {
           disabled={!available || !matches.length || busy || failed} onClick={() => {
             try { download(matches); } catch { context.notify('无法导出日志。'); }
           }}><Download size={14} />导出匹配日志</button>}
-        {state?.rustTools ? <button className="button button-secondary button-small" disabled={!available || busy || !rows.length}
+        {extended && <button className="button button-secondary button-small" disabled={!available || busy || !rows.length}
           onClick={() => context.runAction('清空日志', async () => {
             const result = await window.pss.clearHostLogs();
             if (result.ok) { setRows([]); latest(); }
             return result;
-          })}>清空日志</button> : <ToolButton context={context} tool="log">完整日志与清空</ToolButton>}
+          })}>清空日志</button>}
       </div>
     </div>
     <div className="log-filters">

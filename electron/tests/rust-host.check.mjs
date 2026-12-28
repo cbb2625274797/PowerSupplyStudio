@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { Agent, request } from 'node:http';
 import { existsSync, mkdtempSync, readFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -17,6 +18,10 @@ delete env.DP200_API_TOKEN;
 const boot = performance.now();
 const child = spawn(exe, ['--electron-host', '--no-hardware'], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env });
 const exit = once(child, 'close');
+// One isolated host, at most the twelve startup reads in flight. Never
+// reuse this pool for another child or replay a request on socket failure.
+const agent = new Agent({ keepAlive: true, maxSockets: 12, maxFreeSockets: 12 });
+class ChunkedBody extends Array {}
 let flushing = false, saveFailed = false, tail = '', partialId;
 child.stderr.on('data', chunk => {
   const text = tail + chunk.toString('ascii');
@@ -33,14 +38,16 @@ try {
   const first = await Promise.race([once(lines, 'line', { signal: AbortSignal.timeout(8000) }), exit.then(() => { throw Error('Host exited before bootstrap'); })]);
   const prefix = 'PSS_ELECTRON_BOOTSTRAP ';
   assert.ok(first[0].startsWith(prefix));
-  const { endpoint, token, instanceId, rustTools, logHistory, managedSequence, compactWave, capturePlot } = JSON.parse(first[0].slice(prefix.length));
+  const { endpoint, token, instanceId, hostProtocol, rustTools, logHistory, managedSequence, compactWave, capturePlot, settingsGuard } = JSON.parse(first[0].slice(prefix.length));
   assert.match(endpoint, /^http:\/\/127\.0\.0\.1:\d+\/?$/);
   assert.ok(/^[0-9a-f]{64}$/i.test(token));
   assert.match(instanceId, /^[0-9a-f]{32}$/);
+  assert.equal(hostProtocol, 'PSS_RUST_HOST_M6');
   assert.equal(rustTools, true);
   assert.equal(logHistory, true);
   assert.equal(compactWave, 1);
   assert.equal(capturePlot, 1);
+  assert.equal(settingsGuard, 1);
   assert.equal(managedSequence, false);
   async function desktop(command, body = {}, ok = true) {
     const id = randomUUID().replaceAll('-', '');
@@ -72,19 +79,33 @@ try {
     const headers = { Authorization: 'Bearer ' + token, ...(method === 'GET' ? {} : { 'Content-Type': 'application/json', 'Idempotency-Key': randomUUID() }), ...extra };
     let response, value;
     try {
-      const stream = body instanceof ReadableStream;
-      response = await fetch(new URL(path, endpoint), { method, headers, redirect: 'error', signal: AbortSignal.timeout(8000),
-        ...(stream && { duplex: 'half' }),
-        body: stream || body === undefined || typeof body === 'string' ? body : JSON.stringify(body) });
-      value = await response.json();
+      const chunks = body instanceof ChunkedBody;
+      const bytes = chunks || body === undefined ? undefined : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body));
+      if (bytes) headers['Content-Length'] = bytes.length;
+      if (chunks) headers['Transfer-Encoding'] = 'chunked';
+      response = await new Promise((resolve, reject) => {
+        const req = request(new URL(path, endpoint), { agent, method, headers, signal: AbortSignal.timeout(8000) }, res => {
+          const parts = [];
+          res.on('error', reject);
+          res.on('data', data => parts.push(data));
+          res.on('end', () => {
+            if (!res.complete) return reject(new Error('Incomplete HTTP response'));
+            resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(parts) });
+          });
+        });
+        req.on('error', reject);
+        if (chunks) for (const part of body) req.write(part);
+        req.end(bytes);
+      });
+      value = JSON.parse(response.body.toString('utf8'));
     } catch (error) {
       throw new Error(method + ' ' + path.split('?')[0] + ' expecting ' + status + ': '
         + (error.cause?.code ?? error.name) + ' after ' + count + ' successful checks');
     }
     assert.equal(response.status, status, method + ' ' + name + ' expected ' + status + ' received ' + response.status + ' ' + (value.code ?? ''));
-    assert.equal(response.headers.get('cache-control'), 'no-store');
-    assert.match(response.headers.get('x-request-id'), /^[0-9a-f]{32}$/);
-    if (status !== 200) assert.equal(value.requestId, response.headers.get('x-request-id'));
+    assert.equal(response.headers['cache-control'], 'no-store');
+    assert.match(response.headers['x-request-id'], /^[0-9a-f]{32}$/);
+    if (status !== 200) assert.equal(value.requestId, response.headers['x-request-id']);
     if (status === 200 && method !== 'GET' && !/^(settings\/(refresh|presets\/\d$)|automation\/programs\/)/.test(name)) {
       assert.equal(value.outcome, 'confirmed');
       assert.ok(value.operationId && value.state);
@@ -143,10 +164,8 @@ try {
     const fixed = await post('simulation/start', size === 65536 ? '{"extra":1}'.padEnd(size) : payload, status);
     assert.equal(fixed.code, size === 65536 ? 'invalid_request' : 'body_too_large');
     if (size > 65536) {
-      const stream = new ReadableStream({ start(controller) {
-        for (let i = 0; i < size; i += 8192) controller.enqueue(Buffer.from(payload.slice(i, i + 8192)));
-        controller.close();
-      } });
+      const stream = new ChunkedBody();
+      for (let i = 0; i < size; i += 8192) stream.push(Buffer.from(payload.slice(i, i + 8192)));
       assert.equal((await post('simulation/start', stream, 413)).code, 'body_too_large');
     }
     assert.equal((await get('state')).sourceKind, 'none');
@@ -198,6 +217,12 @@ try {
   assert.equal((await desktop('simulation-load', { ...sid, profile: 0, ohms: 10 })).outcome, 'confirmed');
   await put('control/setpoints', { ...sid, voltage: 5, current: 1 });
   await put('control/limits', { ...sid, ovp: 6, ocp: 3, opp: 10 });
+  const confirmedLogs = (await get('logs')).map(row => row.message);
+  assert.ok(confirmedLogs.includes('本地快捷预设已应用至仿真：设定电压 4.000 V / 设定电流 1.000 A（仿真）'));
+  assert.ok(!confirmedLogs.some(message => message.includes('仿真测试') || message.includes(sessionId)));
+  assert.deepEqual(confirmedLogs.filter(message => message.startsWith('仿真负载已更新')), ['仿真负载已更新：恒阻 10.00 Ω']);
+  assert.ok(confirmedLogs.includes('电压与电流设定已确认：设定电压 5.000 V / 设定电流 1.000 A（仿真）'));
+  assert.ok(confirmedLogs.includes('保护限值 OVP 6.0 V / OCP 3.0 A / OPP 10.0 W（仿真）'));
   const rule = { ...initial[9], autoSave: false, singleShot: true, preTriggerSeconds: 0.05, postTriggerSeconds: 0.075,
     conditions: [{ signal: 'Current', comparison: 'GreaterThan', threshold: 0.15, upperThreshold: 0, durationMilliseconds: 10, enabled: true }] };
   await put('trigger/config', rule);
@@ -351,6 +376,7 @@ try {
   assert.deepEqual([...paths].filter(r => !seen.has(r)), []);
   console.log('PASS: ' + count + ' HTTP requests, ' + paths.size + ' contract routes covered including offline rejections.');
 } finally {
+  agent.destroy();
   child.stdin.end('\n');
   const timeout = setTimeout(() => child.kill(), 4000);
   const [code] = await exit;

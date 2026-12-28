@@ -87,6 +87,20 @@ pub(crate) fn group(s: &str) -> Result<usize> {
     ensure(s.len() == 1 && s.as_bytes()[0].is_ascii_digit())?;
     Ok((s.as_bytes()[0] - b'0') as usize)
 }
+// Keep the normal instrument precision without rounding a real setting away
+// (e.g. a small OCP threshold). Rust's shortest form bounds extreme values.
+fn sim_value(x: f64, precision: usize) -> String {
+    let compact = format!("{x:?}");
+    if !compact.contains('e')
+        && compact
+            .split_once('.')
+            .is_some_and(|(_, f)| f.len() < precision)
+    {
+        format!("{x:.precision$}")
+    } else {
+        compact
+    }
+}
 impl Engine {
     pub fn new(root: PathBuf, offline: bool) -> Self {
         let legacy = (!offline).then(|| root.with_file_name("PowerSupplyStudio"));
@@ -102,7 +116,7 @@ impl Engine {
             legacy.as_ref().map(|p| p.join("captures")),
         );
         let failed = loaded.is_err();
-        let (cfg, repaired) = loaded.unwrap_or_default();
+        let (cfg, imported) = loaded.unwrap_or_default();
         let mut e = Self {
             interlock: Default::default(),
             root,
@@ -132,21 +146,37 @@ impl Engine {
             if offline {
                 "Rust 宿主 · 无硬件模式"
             } else {
-                "Rust 候选版 · 启动设备发现"
+                "Rust 迁移 6 · 启动设备发现"
             },
         );
         if !offline && e.scan(true).is_err() {
             e.log("WARN", "无法启动设备发现");
         }
         if failed {
-            e.log("WARN", "设置读取失败，使用默认值");
-        } else if !repaired.is_empty() {
+            e.log("WARN", "本地设置读取失败，暂用默认值，已阻止覆盖。请备份并检查设置文件，修复后重启客户端。");
+        } else if imported.managed {
             e.log(
-                "WARN",
-                &format!(
-                    "已修复旧版快捷预设 {repaired:?} 的无效字段，电压或电流异常的组已禁用，请核对"
-                ),
+                "INFO",
+                "已读取旧版 .NET 设置。仅导入本地偏好，原文件不变，未向设备下发。",
             );
+            if !imported.presets.is_empty() {
+                e.log(
+                    "WARN",
+                    &format!(
+                        "已修复旧版快捷预设 {:?} 的无效字段，电压或电流异常的组已禁用，请核对",
+                        imported.presets
+                    ),
+                );
+            }
+            if !imported.defaults.is_empty() {
+                e.log(
+                    "WARN",
+                    &format!(
+                        "旧版设置无效：{}。这些项目已使用默认值，请核对。",
+                        imported.defaults.join("、")
+                    ),
+                );
+            }
         }
         e
     }
@@ -329,12 +359,7 @@ impl Engine {
         }
         // Release any hardware first. This preference is only ever changed
         // by a manual simulation setpoint or a confirmed local preset.
-        let legacy = (!self.offline).then(|| self.root.with_file_name("PowerSupplyStudio"));
-        if self
-            .cfg
-            .save_on_exit(&self.root, legacy.as_deref())
-            .is_err()
-        {
+        if self.cfg.save_on_exit(&self.root).is_err() {
             eprintln!("PSS_ELECTRON_ERROR simulation-settings");
         }
     }
@@ -482,6 +507,18 @@ impl Engine {
             self.log("ERROR", "录制写入失败或队列过载，录制已中止");
         }
         self.history.push(s);
+    }
+    fn log_manual_setpoints(&mut self, prefix: &'static str) {
+        if let Some(s) = &self.sim {
+            let message = format!(
+                "{prefix}：设定电压 {} V / 设定电流 {} A（仿真）",
+                sim_value(s.v, 3),
+                sim_value(s.i, 3)
+            );
+            self.log("INFO", &message);
+        } else {
+            self.log("INFO", prefix);
+        }
     }
     fn manual_setpoints(&mut self, v: f64, i: f64) -> Result<()> {
         self.apply(Some(v), Some(i), None)?;
@@ -866,7 +903,37 @@ impl Engine {
         }
     }
     fn save(&mut self, mut cfg: Config) -> Result<()> {
-        cfg.save(&self.root)?;
+        let (hz, ms) = (cfg.rate(), cfg.ms());
+        let mut refreshed = false;
+        let result = cfg.save_with(&self.root, || {
+            if let Some(d) = &mut self.device
+                && d.measuring()
+                && (self.cfg.rate() != hz || self.cfg.ms() != ms)
+            {
+                d.refresh(hz, ms)?;
+                refreshed = true;
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            if refreshed {
+                // The SDK acknowledged the new parameters. Don't replay the
+                // transaction or report the old rate as applied to this session.
+                self.cfg.keep_session_refresh(&cfg);
+                self.log(
+                    "WARN",
+                    "采集参数已在本次会话调整，但未能保存到本地。请核对设置，未重试。",
+                );
+                return Err(Error(409, "refresh_not_saved"));
+            }
+            if error == config::CHANGED {
+                self.log(
+                    "WARN",
+                    "本地设置已被其他实例或程序更改，未覆盖。请在安全退出后重新打开客户端。",
+                );
+            }
+            return Err(error);
+        }
         self.cfg = cfg;
         Ok(())
     }
@@ -1052,7 +1119,13 @@ impl Engine {
                 ensure((0.2..=100000.).contains(&ohms))?;
                 s.profile = index(&b["profile"], 2)?;
                 s.ohms = ohms;
-                self.log("INFO", "仿真负载已更新");
+                // Dynamic profiles do not use the stored steady resistance.
+                let load = match s.profile {
+                    0 => format!("恒阻 {} Ω", sim_value(s.ohms, 2)),
+                    1 => "脉冲".to_owned(),
+                    _ => "阶梯".to_owned(),
+                };
+                self.log("INFO", &format!("仿真负载已更新：{load}"));
             }
             ("DESKTOP", ["simulation-stop"]) => {
                 session_body()?;
@@ -1082,10 +1155,11 @@ impl Engine {
                 self.apply(None, None, Some(enabled))?;
                 self.log(
                     "INFO",
-                    if enabled {
-                        "已确认开启输出"
-                    } else {
-                        "已确认关闭输出"
+                    match self.sim.as_ref().map(|s| s.on) {
+                        Some(true) => "已确认开启输出（仿真）",
+                        Some(false) => "已确认关闭输出（仿真）",
+                        None if enabled => "已确认开启输出",
+                        None => "已确认关闭输出",
                     },
                 );
             }
@@ -1097,7 +1171,7 @@ impl Engine {
                 millunits(v, 30000)?;
                 millunits(i, 10000)?;
                 self.manual_setpoints(v, i)?;
-                self.log("INFO", "电压与电流设定已确认");
+                self.log_manual_setpoints("电压与电流设定已确认");
             }
             ("POST", ["control", "emergency-stop"]) => {
                 session_body()?;
@@ -1116,6 +1190,11 @@ impl Engine {
                 let l = [number(&b, "ovp")?, number(&b, "ocp")?, number(&b, "opp")?];
                 ensure(l.iter().all(|x| *x > 0.))?;
                 s.limits = l;
+                let [ovp, ocp, opp] = s.limits.map(|x| sim_value(x, 1));
+                self.log(
+                    "INFO",
+                    &format!("保护限值 OVP {ovp} V / OCP {ocp} A / OPP {opp} W（仿真）"),
+                );
             }
             ("POST", ["control", "fault", "clear"]) => {
                 session_body()?;
@@ -1213,14 +1292,7 @@ impl Engine {
                     return Err(BUSY);
                 }
                 let mut next = self.cfg.clone();
-                next.wave_index = index(&b["waveIndex"], 2)?;
-                next.meter_index = index(&b["meterIndex"], 2)?;
-                if let Some(d) = &mut self.device
-                    && d.measuring()
-                    && (self.cfg.rate() != next.rate() || self.cfg.ms() != next.ms())
-                {
-                    d.refresh(next.rate(), next.ms())?;
-                }
+                next.set_refresh(index(&b["meterIndex"], 2)?, index(&b["waveIndex"], 2)?);
                 self.save(next)?;
                 return Ok(Reply::Json(self.cfg.settings()));
             }
@@ -1241,11 +1313,11 @@ impl Engine {
                     return Err(REFUSED);
                 }
                 self.manual_setpoints(p.voltage, p.current)?;
-                self.log("INFO", "本地快捷预设已应用至仿真");
+                self.log_manual_setpoints("本地快捷预设已应用至仿真");
             }
             ("POST", ["settings", "save"]) => {
                 exact(&b, &[])?;
-                self.cfg.save(&self.root)?;
+                self.save(self.cfg.clone())?;
             }
             ("PUT", ["automation", "programs", kind]) => {
                 self.idle()?;
@@ -1467,6 +1539,131 @@ pub(crate) mod tests {
         assert_eq!(e.logs[2]["message"], "system marker");
     }
     #[test]
+    fn simulation_log_precision_keeps_fractional_settings() {
+        for x in [0.00005, 0.20005, 1.025, 30.0, f64::MAX, f64::MIN_POSITIVE] {
+            for precision in 1..=3 {
+                let text = sim_value(x, precision);
+                assert!(text.len() < 32);
+                assert_eq!(text.parse::<f64>().unwrap(), x);
+            }
+        }
+    }
+    #[test]
+    fn simulation_manual_logs_are_confirmed_and_redacted() {
+        let mut e = Engine::new(std::env::temp_dir().join(id()), true);
+        e.sim = Some(Sim::new(&e.cfg));
+        e.session();
+        let call = |e: &mut Engine, method: &str, path: &str, mut body: Value| {
+            body["expectedSessionId"] = json!(e.session);
+            e.dispatch(Call {
+                expires: Instant::now() + Duration::from_secs(18),
+                method: method.into(),
+                path: path.into(),
+                query: Default::default(),
+                body,
+                replay: None,
+            })?
+            .into_json()
+        };
+        let start = e.logs.len();
+        call(
+            &mut e,
+            "PUT",
+            "control/setpoints",
+            json!({"voltage":5.125,"current":0.6}),
+        )
+        .unwrap();
+        for profile in 0..=2 {
+            call(
+                &mut e,
+                "DESKTOP",
+                "simulation-load",
+                json!({"profile":profile,"ohms":4.5}),
+            )
+            .unwrap();
+        }
+        call(
+            &mut e,
+            "PUT",
+            "control/limits",
+            json!({"ovp":6,"ocp":3,"opp":10}),
+        )
+        .unwrap();
+        e.cfg.presets[0] =
+            parse(&json!({"name":"private-name","voltage":4,"current":1,"enabled":true})).unwrap();
+        session_call(&mut e, "POST", "settings/presets/0/apply").unwrap();
+        call(&mut e, "PUT", "control/output", json!({"enabled":true})).unwrap();
+        let messages: Vec<_> = e
+            .logs
+            .iter()
+            .skip(start)
+            .map(|row| {
+                assert_eq!(row["level"], "INFO");
+                row["message"].as_str().unwrap()
+            })
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                "电压与电流设定已确认：设定电压 5.125 V / 设定电流 0.600 A（仿真）",
+                "仿真负载已更新：恒阻 4.50 Ω",
+                "仿真负载已更新：脉冲",
+                "仿真负载已更新：阶梯",
+                "保护限值 OVP 6.0 V / OCP 3.0 A / OPP 10.0 W（仿真）",
+                "本地快捷预设已应用至仿真：设定电压 4.000 V / 设定电流 1.000 A（仿真）",
+                "已确认开启输出（仿真）",
+            ]
+        );
+        let cursor = e.log_cursor;
+        assert_eq!(
+            call(
+                &mut e,
+                "PUT",
+                "control/limits",
+                json!({"ovp":0,"ocp":3,"opp":10})
+            ),
+            Err(INVALID)
+        );
+        assert_eq!(
+            call(
+                &mut e,
+                "DESKTOP",
+                "simulation-load",
+                json!({"profile":3,"ohms":4})
+            ),
+            Err(INVALID)
+        );
+        e.sim.as_mut().unwrap().fault = Some("OVP");
+        assert_eq!(
+            call(
+                &mut e,
+                "PUT",
+                "control/setpoints",
+                json!({"voltage":2,"current":1})
+            ),
+            Err(Error(409, "fault_latched"))
+        );
+        assert_eq!(
+            session_call(&mut e, "POST", "settings/presets/0/apply"),
+            Err(Error(409, "fault_latched"))
+        );
+        assert_eq!(e.log_cursor, cursor);
+    }
+    #[test]
+    fn simulation_automation_step_has_no_manual_log() {
+        let mut e = Engine::new(std::env::temp_dir().join(id()), true);
+        e.sim = Some(Sim::new(&e.cfg));
+        e.session();
+        e.cfg.programs["sequence"]["groups"][0]["steps"] = json!([
+            {"name":"hold", "voltage":22., "current":3., "output":true, "dwellSeconds":60.}
+        ]);
+        e.start_program("sequence").unwrap();
+        let cursor = e.log_cursor;
+        e.step();
+        assert_eq!(e.sim.as_ref().unwrap().v, 22.);
+        assert_eq!(e.log_cursor, cursor);
+    }
+    #[test]
     fn simulation_shutdown_keeps_manual_pair_not_an_automation_step_or_output() {
         let root = std::env::temp_dir().join(id());
         let mut e = Engine::new(root.clone(), true);
@@ -1501,6 +1698,66 @@ pub(crate) mod tests {
         e.shutdown();
         assert_eq!(std::fs::read(path).unwrap(), b"{broken");
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+    }
+    #[test]
+    fn settings_failure_and_external_edits_block_all_persistence_without_touching_monitor() {
+        for failed in [true, false] {
+            let mut e = connected();
+            let root = e.root.clone();
+            let path = root.join("settings.rust.json");
+            std::fs::create_dir_all(&root).unwrap();
+            let external = b"invalid settings";
+            std::fs::write(&path, external).unwrap();
+            if failed {
+                let mut reloaded = Engine::new(root.clone(), true);
+                std::mem::swap(&mut reloaded.cfg, &mut e.cfg);
+            }
+            let before = json!(e.cfg);
+            assert!(e.device.as_ref().unwrap().ready());
+            for (method, route, body) in [
+                ("POST", "settings/save", json!({})),
+                (
+                    "PUT",
+                    "settings/refresh",
+                    json!({"meterIndex":2,"waveIndex":2}),
+                ),
+                (
+                    "PUT",
+                    "settings/presets/1",
+                    json!({"name":"新版","voltage":1.,"current":2.,"enabled":true}),
+                ),
+                (
+                    "PUT",
+                    "automation/programs/timer",
+                    json!({"totalSeconds":3.,"outputOffAtEnd":true}),
+                ),
+                ("PUT", "trigger/config", json!(e.cfg.rules)),
+            ] {
+                let err = e
+                    .dispatch(Call {
+                        expires: Instant::now() + Duration::from_secs(18),
+                        method: method.into(),
+                        path: route.into(),
+                        query: Default::default(),
+                        body,
+                        replay: None,
+                    })
+                    .err();
+                assert_eq!(
+                    err,
+                    Some(if failed {
+                        config::UNREADABLE
+                    } else {
+                        config::CHANGED
+                    }),
+                    "{route}"
+                );
+                assert_eq!(json!(e.cfg), before);
+                assert_eq!(std::fs::read(&path).unwrap(), external);
+                assert!(e.device.as_ref().unwrap().ready());
+                assert_eq!(write_count(), 0);
+            }
+        }
     }
     #[test]
     fn desktop_log_tracks_rollover_and_clear_while_http_keeps_its_200_limit() {

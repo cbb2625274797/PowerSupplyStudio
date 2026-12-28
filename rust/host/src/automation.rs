@@ -547,6 +547,48 @@ mod tests {
         assert!(Plan::compile("sequence", &draft).is_err());
     }
     #[test]
+    fn nullable_fields_are_optional_only_in_managed_files() {
+        let steps = json!([
+            {"DwellSeconds":1},
+            {"Name":null,"Voltage":null,"Current":null,"Output":null,"DwellSeconds":1},
+            {"Voltage":0,"Current":0,"Output":false,"DwellSeconds":2}
+        ]);
+        let flat = json!({"Loop":false,"LoopCount":1,"OutputOffAtEnd":true,"Steps":steps});
+        let grouped = json!({"Version":2,"Loop":false,"LoopCount":1,"OutputOffAtEnd":true,
+            "Groups":[{"Name":null,"RepeatCount":1,"Steps":steps}]});
+        let mut unnamed = grouped.clone();
+        unnamed["Groups"][0].as_object_mut().unwrap().remove("Name");
+        let hold =
+            json!({"name":"步骤","voltage":null,"current":null,"output":null,"dwellSeconds":1.});
+        let expected = json!({"loop":false,"loopCount":1,"outputOffAtEnd":true,
+            "groups":[{"name":"分组","repeatCount":1,"steps":[hold,hold,
+                {"name":"步骤","voltage":0.,"current":0.,"output":false,"dwellSeconds":2.}]}]});
+        for file in [flat, grouped, unnamed] {
+            assert_eq!(
+                import_sequence(&serde_json::to_vec(&file).unwrap()).unwrap(),
+                expected
+            );
+        }
+        for key in ["name", "voltage", "current", "output"] {
+            let mut bad = expected.clone();
+            bad["groups"][0]["steps"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove(key);
+            assert!(Plan::compile("sequence", &bad).is_err());
+        }
+        for step in [
+            r#"{"DwellSeconds":1,"Output":null,"Out\u0070ut":false}"#,
+            r#"{"DwellSeconds":1,"Extra":null}"#,
+            r#"{"DwellSeconds":1,"Name":false}"#,
+            r#"{"Output":false}"#,
+        ] {
+            let file =
+                format!(r#"{{"Loop":false,"LoopCount":1,"OutputOffAtEnd":true,"Steps":[{step}]}}"#);
+            assert!(import_sequence(file.as_bytes()).is_err());
+        }
+    }
+    #[test]
     fn grouped_file_rejects_mixed_versions_and_invalid_steps() {
         let file = json!({"Version":2,"Loop":false,"LoopCount":1,"OutputOffAtEnd":false,
             "Groups":[{"Name":"g","RepeatCount":2,"Steps":[{"DwellSeconds":1}]}]});

@@ -1,19 +1,9 @@
 import { useState } from 'react';
-import { ExternalLink, FlaskConical, Stethoscope } from 'lucide-react';
-import type { DesktopTool } from '@shared/pss';
+import { FlaskConical, Stethoscope } from 'lucide-react';
 import type { PageContext } from '../pageTypes';
 import '../styles/session-tools.css';
 
 type Props = { context: PageContext };
-
-export function ToolButton({ context, tool, children }: Props & { tool: DesktopTool; children: string }) {
-  const available = context.hostAvailable && context.snapshot.state?.desktopTools && !context.isPreview;
-  return <button type="button" className="button button-secondary button-small" disabled={!available}
-    title={available ? '在当前宿主打开独立工具窗口' : '需要支持桌面工具的宿主'}
-    onClick={() => void window.pss.openDesktopTool(tool).catch(() => context.notify('工具窗口无法打开，请检查宿主版本与连接。'))}>
-    {children}<ExternalLink size={14} />
-  </button>;
-}
 
 function SimulationLoad({ context }: Props) {
   const state = context.snapshot.state!;
@@ -71,17 +61,16 @@ export function SessionTools({ context }: Props) {
   const state = context.snapshot.state;
   const simulated = state?.sourceKind === 'simulation' && !state.isReplaying;
   const canStart = context.hostAvailable && !context.isPreview && !context.busyAction && state?.sourceKind === 'none'
-    && state.connection.mode === 'disconnected' && !state.isScanning && !state.recording && !state.isBusy && !state.isReplaying && (state.desktopTools || state.rustTools);
+    && state.connection.mode === 'disconnected' && !state.isScanning && !state.recording && !state.isBusy && !state.isReplaying && state.rustTools;
   return <section className="panel session-tools">
     <div className="session-tool-row"><FlaskConical size={18} /><div><h2>宿主仿真</h2>
       <p>{simulated ? '仿真运行中 · 可在仪表盘操作输出，并联动自动化、触发和录制。' : canStart ? '使用软件负载模型，不连接电源。' : '请先结束回放、停止扫描并断开设备。'}</p></div>
-      {simulated ? state.rustTools ? null : <ToolButton context={context} tool="simulation">负载设置与结束仿真</ToolButton>
-        : <button className="button button-secondary button-small" disabled={!canStart} onClick={() => context.runAction('启动宿主仿真', () => window.pss.startSimulation())}>启动仿真</button>}
+      {!simulated && <button className="button button-secondary button-small" disabled={!canStart} onClick={() => context.runAction('启动宿主仿真', () => window.pss.startSimulation())}>启动仿真</button>}
     </div>
     {simulated && state.rustTools && <SimulationLoad key={state.sessionId} context={context} />}
     {simulated && <SimulationLimits key={state.sessionId} context={context} />}
     <div className="session-tool-row"><Stethoscope size={18} /><div><h2>设备诊断</h2>
-      <p>{state?.rustTools ? '在新窗口查看设备身份和采集状态，或暂停采集并保持连接。SDK 不提供 GATT 和原始帧。' : '在新窗口查看固件版本、GATT 服务、原始收发帧，或停止采集并保持蓝牙连接。只读安全模式。'}</p></div>
+      <p>在新窗口查看设备身份和采集状态，或暂停采集并保持连接。SDK 不提供 GATT 和原始帧。</p></div>
       <button className="button button-secondary button-small" disabled={!context.hostAvailable || context.isPreview}
         onClick={() => void window.pss.openDiagnostics().then(result => {
           if (!result.ok) context.notify(result.message);

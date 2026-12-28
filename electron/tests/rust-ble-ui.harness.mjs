@@ -48,7 +48,7 @@ function fixture(name, data) {
     assert.deepEqual(readFileSync(path), bytes, name + ' changed');
   };
 }
-const checkSettingsFile = fixture('settings.json', { Presets: [
+const checkSettingsFile = fixture('settings.json', { CaptureRules: 'invalid', MeterIndex: 12, Presets: [
   { Name: '  ', Voltage: 12, Current: 2, Enabled: true },
   { Name: '超压', Voltage: 31, Current: 3, Enabled: true },
   { Name: '正常', Voltage: 7.5, Current: 0.25, Enabled: true },
@@ -177,6 +177,7 @@ async function check(main) {
     return s.connection.hostBridge === 'ready' && s.hasTelemetry && s;
   }, 'automatic fixture connection', 15000);
   assert.equal(first.rustTools, true);
+  assert.equal(first.rustMigration, 6);
   assert.equal(first.compactWave, true);
   assert.equal(first.connection.deviceName, 'DP200');
   assert.equal(first.maskedSerial, '****FAKE');
@@ -351,6 +352,7 @@ async function check(main) {
     { index: 3, name: '负电流', voltage: 9, current: 1, enabled: false },
   ]);
   assert.ok(final.some(m => m.includes('已修复旧版快捷预设 [1, 2, 4]')));
+  assert.ok(final.some(m => m.includes('旧版设置无效：仪表刷新、触发规则')));
 
   const automation = () => run('window.pss.getAutomation()');
   const library = () => run('localStorage.getItem("pss.automation.library.v1")');
@@ -360,8 +362,8 @@ async function check(main) {
   assert.equal(await library(), null);
   const priorActions = actions;
   await mount(3);
-  const importButton = '[...document.querySelectorAll(".au-library button")].find(b => b.textContent.trim() === "读取 .NET 序列")';
-  await until(() => run(importButton + '?.matches(":enabled")'), 'enabled .NET import button');
+  const importButton = '[...document.querySelectorAll(".au-library button")].find(b => b.textContent.trim() === "读取旧版序列")';
+  await until(() => run(importButton + '?.matches(":enabled")'), 'enabled prior sequence import button');
   assert.equal(imports, 0, 'Legacy sequence read without explicit request');
   assert.equal(await run('document.querySelectorAll(".au-step").length'), 0);
   await run(importButton + '.click()');

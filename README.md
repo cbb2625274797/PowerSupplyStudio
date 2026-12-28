@@ -1,14 +1,13 @@
 # Power Supply Studio
 
-面向 Windows 的 DP200 上位机软件。**主界面和设备诊断窗口使用 Electron**，默认搭配 .NET 10 宿主，也可单独构建 [Rust 宿主候选版](rust/host/README.md)。两种包各自独立，不在运行时热切换。
+面向 Windows 的 DP200 上位机软件。**Electron 是唯一桌面客户端，[Rust M6](rust/host/README.md) 是唯一后端**，随包提供 [Rust CLI](rust/cli/README.md)。历史源码仅供参考，不是构建、发布或故障恢复路径。
 
 - **Electron 桌面客户端**（`electron/`）：Electron + React + TypeScript，提供仪表盘、交互式波形、触发、自动化、设备和系统页面，以及液态玻璃风格界面和非线性动效。
-- **.NET 10 宿主**（仓库根目录）：负责 BLE 与 USB HID 设备发现、DP200 协议、GATT 与原生 SDK 通信、遥测环形缓冲、输出与保护控制、宿主仿真、触发、自动化、录制/回放，以及仅监听本机回环地址的 HTTP API。
-- **Rust 宿主候选版**（`rust/host/`）：独立实现同一回环契约和设备会话，BLE 与 USB HID 均使用官方 `AtkDpNative.dll`。无需启动 .NET/WPF 宿主；不等同于只加速 CSV 解码的 `rust/replay/`。
+- **Rust M6 宿主**（`rust/host/`）：通过官方 `AtkDpNative.dll` 访问 BLE 和 USB HID，负责遥测、输出与保护控制、仿真、触发、自动化、录制/回放和本机 API。
 
-Electron 不直接访问 BLE 或 USB HID。设备会话和写入事务由所选宿主独占；Electron 主进程通过受保护的本地回环桥接与宿主通信，渲染进程只拿到白名单内的类型化 IPC 接口。
+Electron 不直接访问 BLE 或 USB HID。设备会话和写入事务由Rust 宿主独占；Electron 主进程通过受保护的本地回环桥接与宿主通信，渲染进程只拿到白名单内的类型化 IPC 接口。
 
-当前版本：`1.0.5`
+当前版本：`1.0.5 · Rust · 迁移 6`（以系统页握手结果为准）。
 
 ## 功能特性
 
@@ -36,10 +35,10 @@ Electron 不直接访问 BLE 或 USB HID。设备会话和写入事务由所选�
 
 - **回环 API**：仅监听 `127.0.0.1` 的动态端口，使用每进程随机生成的 256 位 Bearer 令牌；要求 `Host` / `Origin` / `Content-Type` 校验、请求体大小限制、并发限制和服务端超时。
 - **写入确认**：每个修改请求必须携带唯一 `Idempotency-Key`；操作结果必须为 `confirmed`。超时或结果未知时不会自动重试设备写入，由客户端重新读取状态。
-- **设备事务**：输出与保护设定经过会话校验、ACK 和回读确认；DP200 设置/预设编辑不会隐式切换输出或应用预设。预设启用、统计清零和蓝牙改名使用独立确认事务与回读校验；统计清零要求输出已关闭且无故障，蓝牙改名仅 USB HID 支持。
-- **紧急停止**：独立的取消并关闭输出事务，会先校验会话、停止回放/自动化写入路径并确认输出关闭。
+- **设备事务**：输出与保护设定经过会话校验、SDK 调用结果检查 和回读确认；DP200 设置/预设编辑不会隐式切换输出或应用预设。预设启用、统计清零和蓝牙改名使用独立确认事务与回读校验；统计清零要求输出已关闭且无故障，蓝牙改名仅 USB HID 支持。
+- **紧急关断**：需匹配当前实机或宿主仿真会话。回放可与实时会话并存；此时急停会先结束回放，再中止自动化并尝试关闭实时输出。仅有回放时不能急停。停止回放本身不关输出，实机关断未确认时请核对设备面板。
 - **Electron 隔离**：`contextIsolation`、`sandbox`、`webSecurity` 开启，`nodeIntegration` 关闭；生产包通过 `pss://app/` 本地协议和严格 CSP 加载页面；只有用户单独点击「复制本机 API 令牌」时，主进程才将该凭据写入剪贴板。它不会通过 IPC 返回给渲染进程，也不会进入提示词、日志或 URL。
-- **无硬件模式**：`--no-hardware` 跳过启动扫描，并在后端直接拒绝 BLE 扫描/连接/断开请求（返回 `hardware_disabled`），用于离线验证。
+- **无硬件模式**：`--no-hardware` 跳过启动扫描，并在后端直接拒绝设备扫描/连接/断开请求（返回 `hardware_disabled`），用于离线验证。
 
 ## 架构概览
 
@@ -56,73 +55,59 @@ Electron 不直接访问 BLE 或 USB HID。设备会话和写入事务由所选�
                             │ http://127.0.0.1:<动态端口>
                             │ Bearer 令牌 + Idempotency-Key
 ┌───────────────────────────▼─────────────────────────────────┐
-│ .NET 10（默认）或 Rust（候选）PowerSupplyStudio.exe           │
+│ Rust M6 · PowerSupplyStudio.exe                             │
 │ BLE / USB HID · 遥测环形缓冲 · 自动化 · 触发 · 录制/回放      │
-│ Kestrel / Axum 回环 API（/openapi.json，API 1.4.0）          │
+│ Axum 回环 API（/openapi.json，API 1.4.0）                    │
 └─────────────────────────────────────────────────────────────┘
 ```
 
-- Electron 主进程以 `--electron-host` 启动 `PowerSupplyStudio.exe`。宿主并行初始化本地 API 和应用状态；两者均完成后才通过私有父子进程管道报告回环地址和凭据。宿主和 Electron 界面按需分页保留当前采集会话最近 400,000 个原始点（100 Hz 时约 66 分 40 秒，覆盖 1 小时/屏），不改变 API 分页、epoch、游标及丢样语义。缓存不跨会话；需要长期保存时请使用 CSV 录制。
-- .NET 版通过 `window.pss.openDesktopTool` 打开 WPF 仿真负载与日志工具，设备诊断使用 `DiagnosticPipe.cs` 的私有命名管道。Rust 版在 Electron 内显示工具，诊断与工具命令共用宿主子进程管道，不提供原始 GATT 浏览或写入。两者都不为这些工具增加 HTTP 路由。
-- 宿主意外退出时，主进程会按退避策略自动重启宿主（最多连续 3 次），渲染层持续轮询并在桥接恢复就绪后自动重新加载完整状态；也可以手动点击顶栏刷新。
+- Electron 主进程以 `--electron-host` 启动随包宿主。启动前检查可执行文件头、M6 协议标记和同目录的混装迹象（如 `*.runtimeconfig.json`、`*.deps.json` 或旧运行时 DLL）。标记不是数字签名，请只使用可信的完整包。
+- 启动后通过私有标准流核验 `hostProtocol: 'PSS_RUST_HOST_M6'`、`rustTools: true`、`logHistory: true`、`compactWave: 1`、`capturePlot: 1`、`settingsGuard: 1`、布尔型 `managedSequence` 及回环地址和令牌。缺失、混装、旧宿主或握手不符时拒绝接入，不尝试其他后端。
+- 宿主意外退出时，主进程会按退避策略自动重启宿主（最多连续 3 次，握手后稳定满 60 秒才重置计数），渲染层持续轮询并在桥接恢复就绪后自动重新加载完整状态；也可以手动点击顶栏刷新。
 - 关闭窗口时，主进程向子进程标准输入写入换行并关闭，宿主据此优雅退出。
 - 从 Electron 启动应用，不要直接启动 `resources/backend/PowerSupplyStudio.exe`。宿主重启不代表设备已重新连接，应以当前会话和遥测为准。
-- .NET 数据位于 `%LOCALAPPDATA%\PowerSupplyStudio\`；Rust 的设置、录制文件和触发采集另存于 `%LOCALAPPDATA%\PowerSupplyStudio-Rust\`。构建产物和运行时数据均不应提交到 Git。
+- 诊断、仿真负载和日志均在 Electron 内显示，工具命令通过宿主子进程管道传输，不增加公开 API 路由。
 
 ## 目录结构
 
 ```text
 PowerSupplyStudio/
-├─ Api/                    本地回环 API、OpenAPI 文档与 ViewModel 后端适配
-├─ Automation/             自动化引擎（序列 / 扫描 / 定时）
-├─ Bluetooth/              BLE 发现、DP200 协议与设备会话
-├─ Controls/ Views/ Theme/ 旧 WPF 面板（仅 PanelCheck / 旧分支历史保留，不进入正式版）
-├─ DesktopToolWindows.cs   原生窗口管理（仿真负载与运行日志）
-├─ DiagnosticPipe.cs       设备诊断窗口的私有命名管道（只读 GATT / 停止恢复采集）
-├─ SimulationToolWindow.cs 仿真负载与结束仿真
-├─ ElectronToolPipe.cs     原生工具命令分派
-├─ Core/                   遥测模型、环形缓冲、后端契约
-├─ Recording/ Storage/     CSV 录制/回放、触发采集存储、设置存储
-├─ ViewModels/             MainViewModel 及 API 专用方法
-├─ backend-check/          离线验证项目（ApiCheck / PanelCheck / ProtocolCheck / ElectronHostCheck）
-├─ rust/host/              独立 Rust 宿主（候选版）
-├─ rust/cli/               Rust 版随包 dp200.exe 本机客户端
-├─ rust/replay/            .NET 版的可选 CSV 回放解析器
-├─ electron/               Electron + React + TypeScript 客户端
-│  ├─ main.ts              主进程、窗口、协议、CSP、宿主桥接
-│  ├─ preload.ts           window.pss 类型化桥接
-│  ├─ src/shared/          共享数据契约与 IPC 通道
-│  └─ renderer/src/        React 页面、Canvas 波形/仪表、样式
-├─ App.xaml.cs             启动参数（--no-hardware / --electron-host）
-├─ ViewModels/MainViewModel.Diagnostics.cs 诊断窗口恢复采集监控
-├─ ElectronHostBootstrap.cs
-└─ PowerSupplyStudio.csproj
+├─ Api/openapi.json        公开 API 契约
+├─ rust/host/              Rust M6 宿主、SDK 与会话管理
+├─ rust/cli/               随包 dp200.exe
+└─ electron/
+   ├─ main.ts              主进程、窗口、安全策略与宿主桥接
+   ├─ preload.ts           类型化 IPC
+   ├─ renderer/            React 页面与诊断窗口
+   ├─ build/               Windows 打包
+   └─ tests/               离线验证
 ```
 
 ## 环境要求
 
 - Windows 10 19041 及以上或 Windows 11，x64
-- 开发/构建 .NET 宿主：.NET 10 SDK（含 Windows SDK 投影包，项目固定 `WindowsSdkPackageVersion 10.0.26100.87`）
-- 开发/构建 Electron 客户端：Node.js 20 或更高版本
-- 终端用户运行 Electron 和随包 `dp200.exe` 都无需安装 Python。构建 Windows 包时开发机需 x64 Python 3.11+，使用 `python -I -m pip install PyInstaller==6.19.0` 安装打包工具。源码客户端的离线自检只用标准库。
-- 真实设备：支持 BLE 的适配器与 DP200 电源；仅使用仿真/预览模式时不需要硬件
+- 构建：Rust MSVC x64（支持 edition 2024）、Visual Studio C++ 工具、Windows SDK、Node.js 20+ 和 Electron 开发依赖。构建和运行不需要 .NET SDK、系统 .NET 运行时、Python 或 PyInstaller。
+- 实机连接需要 DP200 和 BLE 适配器或 USB HID 连接；预览与宿主仿真无需电源设备。
 
 ## 快速开始
 
 ### 1. 直接运行 Electron 打包版
 
-打包后的程序位于 `electron/release/`（该目录被 `.gitignore` 忽略，需要本地构建）：
+默认构建为每次发布新建独立的 `electron/artifacts/rust-*/`，以命令输出的实际目录为准。旧的 `release/`、已有快捷方式和已经运行的进程不会被打包命令替换。
 
-- 免安装目录版：`electron/release/win-unpacked/Power Supply Studio.exe`
-- NSIS 安装包：`electron/release/PowerSupplyStudio-1.0.5-Setup.exe`
+- 直接启动：`win-unpacked/Power Supply Studio.exe`（整个目录必须保留）。
+- 便携版：将 `PowerSupplyStudio-1.0.5-Rust-x64.zip` **完整解压到新目录**，再运行根目录的 EXE，勿解压覆盖旧版。
+- 安装版：`PowerSupplyStudio-1.0.5-Rust-x64-Setup.exe`。安装完成后不自动启动。升级安装前请核对设备面板并安全退出旧客户端。
 
-打包版内置自包含的 .NET 宿主（`resources/backend/`），目标机器无需预装 .NET 运行时。启动后会自动拉起后端宿主并开始 BLE 扫描。
+正常启动会开始设备发现，可能自动连接唯一精确匹配的 BLE 设备。要禁用硬件，请使用 `& '.\Power Supply Studio.exe' --no-hardware`。断开或退出不等于关断输出。官方 SDK 及第三方许可随包保留。
 
-### 2. 单独构建 .NET 宿主
+### 2. 单独发布 Rust 宿主和随包 CLI
 
 ```powershell
-dotnet build PowerSupplyStudio.csproj -c Release
+npm --prefix electron run publish:host
 ```
+
+每次创建 `electron/artifacts/host-*/backend/`。只运行离线检查，使用日志中的 `Verified Rust host` 路径。宿主是 Electron 的子进程，不直接双击。
 
 ### 3. Electron 开发模式
 
@@ -132,15 +117,15 @@ npm ci
 npm run dev
 ```
 
-默认情况下开发模式不启动后端，界面处于离线状态；此时可以使用仪表盘连接条上的“开始预览”查看本地仿真数据。若要连接真实 .NET 宿主，先发布后端，再通过环境变量指定可执行文件：
+默认情况下开发模式不启动后端，界面处于离线状态；此时可以使用仪表盘连接条上的“开始预览”查看本地仿真数据。若要使用 Rust 宿主，先发布后端，再通过环境变量指定可执行文件：
 
 ```powershell
 npm run publish:host
-$env:PSS_BACKEND_EXE = (Resolve-Path ..\bin\Release\publish-net10\PowerSupplyStudio.exe)
+$env:PSS_BACKEND_EXE = '填入本次 Verified Rust host 的完整路径'
 npm run dev
 ```
 
-开发模式需指定 `PSS_BACKEND_EXE`；安装版始终使用随包宿主。禁止 BLE 操作时向 Electron 传入 `--no-hardware`。
+开发模式的 `PSS_BACKEND_EXE` 只用于定位可信的 Rust M6 宿主；打包版只使用随包宿主。禁止硬件访问时向 Electron 传入 `--no-hardware`。
 
 ### 4. 打包 Windows 安装包
 
@@ -149,33 +134,15 @@ cd electron
 npm ci
 npm run typecheck
 npm test
-npm run package:win:dir   # 生成 release/win-unpacked/
-npm run package:win       # 生成 release/PowerSupplyStudio-1.0.5-Setup.exe
+npm run package:win:dir   # 独立 Rust 免安装目录
+npm run package:win       # 同次构建：免安装目录、ZIP、NSIS 安装包
 ```
 
-`npm run package:win:stage` 先生成 `electron/artifacts/stage-net10/win-unpacked/`，不覆盖正在使用的发布目录。在仓库根目录执行 `dotnet run --project backend-check/ElectronHostCheck -c Release -- --packaged --staged` 验证候选包。打包时只保留简中、繁中和英文资源；校验 .NET 10 自包含运行时、USB SDK 和随包 Skill。发布目录和 Electron 构建产物不要提交到仓库。
+`package:win:stage` 和旧命令 `package:win:rust` 都是 `package:win:dir` 的别名。发布检查 Rust 宿主、原生 CLI、SDK、许可、三种语言包、ASAR、50 项 API 与隔离多实例生命周期。安装包构建后还会验证 blockmap，对内嵌载荷和 ZIP 做 CRC、逐文件 SHA-256、CLI 自检和无硬件 API 测试。它不执行安装器，不能代替真实安装/卸载测试。
 
-### 5. CSV 回放与可选 Rust 模块
+### 5. Rust 宿主与设备模拟回归
 
-默认构建不要求 Rust。`Recording/ReplayRow.cs` 按固定列读取本软件录制的 CSV；非标准表头、引号和其他不适用的行仍由兼容解析器处理。可选的 `rust/replay` 只解析回放行中的数值和状态，不接管文件访问、采样、设备连接、写入或触发档案校验。未启用、模块缺失或接口不匹配时使用托管解析器。
-
-```powershell
-# 在仓库根目录，.NET 10 SDK、Rust stable (MSVC x64)、Visual Studio C++ 工具与 Windows SDK
-cargo test --offline --locked --manifest-path rust/replay/Cargo.toml
-$env:PssRustReplay = 'true'
-dotnet run --project backend-check/ProtocolCheck -c Release -- --require-rust --bench-replay
-$env:PSS_REPLAY_MANAGED = '1'
-dotnet run --project backend-check/ProtocolCheck -c Release --no-build -- --bench-replay
-Remove-Item Env:PSS_REPLAY_MANAGED
-npm --prefix electron run package:win:stage
-Remove-Item Env:PssRustReplay
-```
-
-基准使用 10 万行合成录制、预热两轮、交替读取五轮取中位数，不连接设备。构建时的 `PssRustReplay` 决定是否编译并随包携带 DLL；运行时设置 `PSS_REPLAY_MANAGED=1` 后重启可切回托管路径。
-
-### 6. 构建独立 Rust 宿主候选版
-
-在 Windows x64 的 MSVC 开发终端中，准备 Rust（MSVC x64）、Windows SDK、Node.js 与 Electron 依赖。迁移 5 同时构建 [原生 Rust 客户端](rust/cli/README.md)，此打包路径不运行 dotnet publish、Python 或 PyInstaller。默认 .NET 10 安装包的构建要求不变。
+以下命令使用临时目录和假 SDK，不启动已有客户端或连接真实电源。
 
 ```powershell
 cd electron
@@ -187,14 +154,14 @@ npm run test:rust:cli      # 原生命令行、离线仿真和假 USB SDK
 npm run package:win:rust
 ```
 
-每次产生独立的 `electron/artifacts/rust-*/win-unpacked/`。退出正在使用同一台 DP200 的旧客户端后，启动新目录下的 `Power Supply Studio.exe`。切回 .NET 版只需退出候选版并打开原客户端，勿混拷 `resources/backend`。详见 [兼容边界、蓝牙状态和离线验证](rust/host/README.md)。
+使用本次构建输出的 `electron/artifacts/rust-*/win-unpacked/`，勿混拷 `resources/backend`。不要让多个客户端同时占用一台 DP200。
 
 ## 使用说明
 
 ### 连接、预览与宿主仿真
 
-- **连接实机**：启用硬件时，宿主启动后会扫描 BLE 并列出 USB HID 设备。发现唯一一台名为 `DP200` 的设备并经过短暂确认后会尝试连接，不主动更改输出或设定值。多台同名设备需在「设备」页选择。USB HID 连接使用 ATK-DP200 原生 SDK（`AtkDpNative.dll`），可读取完整设备信息、启用预设组和修改蓝牙名称；BLE 连接提供基础设备信息、统计清零和既有设置/预设编辑。扫描约 15 秒后自动停止，连接前等待扫描停止。缺失的测量值不按零显示。
-- **只看界面**：在仪表盘点「开始预览」，当前窗口用合成数据展示仪表和波形。预览操作仅改变本地状态，不运行宿主自动化，也不生成实际录制文件。预览不等于禁用启动扫描；需要禁止 BLE 时使用 `--no-hardware`。
+- **连接实机**：宿主先枚举 USB HID，再调用 SDK 扫描 BLE（请求时长 3000 ms，不含枚举和建链）。BLE 列表允许 `Atk_DP-200`、`ALIENTEK DP200-LAB` 等型号变体，不匹配 `DP2000`。只有启动扫描中恰好一个 BLE 候选的完整名称为 `DP200`（忽略 ASCII 大小写）时才尝试自动连接，不改变输出或设定值。USB HID、其他名称、多台同名设备及手动扫描均需在「设备」页选择连接。缺失的测量值不按零显示。
+- **只看界面**：在仪表盘点「开始预览」，当前窗口用合成数据展示仪表和波形。预览操作仅改变本地状态，不运行宿主自动化，也不生成实际录制文件。预览不等于禁用启动扫描；需要禁止硬件访问 时使用 `--no-hardware`。
 - **联动仿真**：结束回放、停止扫描并断开设备后，在「设备 → 宿主仿真」点「启动仿真」。该会话可联动输出控制、自动化、触发和录制。页面可调整仿真 OVP/OCP/OPP、复位仿真故障；这些操作不修改 DP200 硬件保护。
 
 ### 仪表盘：圆环与输入框的区别
@@ -215,7 +182,7 @@ npm run package:win:rust
 | 保护与预设 | 关闭输出后，分别保存系统 OPP、OTP、反接保护和 M0–M9 各组 OVP/OCP。仅明确为非当前组时可改该组预设电压、电流。浏览或保存不会切换或应用组。 |
 | 开机与面板 | 关闭输出后分别保存开机自动输出、面板锁定。开启自动输出可能在下次上电时直接给负载供电。 |
 
-「设备信息与维护」面板只读显示型号、脱敏序列号、硬件/固件版本原值、启动/应用版本、SDK 版本、通道状态、累计统计时间和监控丢弃样本；仅 USB HID 提供完整字段。清零累计统计要求输出已关闭且无故障，不改设定值或输出状态。蓝牙名称读写仅 USB HID 支持，名称限 1–19 个可打印 ASCII 字符，改名后重新扫描请使用新的广播名称。保护码 7 映射为 RCP 反向电流保护；未识别保护码保持未知，不按普通保护处理。
+「设备信息与维护」面板只读显示型号、脱敏序列号、硬件/固件版本原值、启动/应用版本、SDK 版本、通道状态、累计统计时间和监控丢弃样本；BLE 与 USB HID 均提供完整设备信息。清零累计统计要求输出已关闭且无故障，不改设定值或输出状态。蓝牙名称读写仅 USB HID 支持，名称限 1–19 个可打印 ASCII 字符，改名后若不再符合上述型号判据，BLE 列表将不再显示该设备。保护码 7 映射为 RCP 反向电流保护；未识别保护码保持未知，不按普通保护处理。
 
 在「保护与预设」页，仅 USB HID 会话会显示“启用 Mx”按钮，用于把当前浏览的非活动组设为活动组；要求输出已关闭并经过设备回读确认。仪表盘另显示设备累计统计时间。
 
@@ -223,7 +190,7 @@ npm run package:win:rust
 
 1. **编排**：新建序列或载入示例。分组与步骤可折叠、复制、删除、移动和拖排；把步骤拖到另一组的组头可跨组追加。每组先完成组内循环，再进入下一组；组间循环控制总轮数。每步可设停留时间，电压、电流留空表示保持，输出可选保持、开启或关闭。扫描按起点、终点、步长和停留时间执行；定时保持当前输出，不自动开启。
 2. **保存到本地**：序列、扫描、定时各有独立恢复副本，重启只恢复编辑器。序列还可按名称「另存入库」、覆盖同名、载入或删除，最多 32 份。删除库条目保留编辑器内容。程序库位于 Electron 的 `localStorage`，不是宿主程序列表。
-3. **导入导出**：仅针对序列。「导入 JSON」接受不超过 8 MiB 的 UTF-8 文件，支持 `Version: 2` 的 `Groups` 和无版本的旧版 `Steps`（转为单组）。「导出 JSON」将当前序列保存为分组版 `sequence.json`。Rust 迁移 3 起还可点「读取 .NET 序列」，读取旧版默认的 `%LOCALAPPDATA%\PowerSupplyStudio\sequence.json`。两种导入都只替换当前草稿，不自动入库、下发或运行。
+3. **导入导出**：仅针对序列。「导入 JSON」接受不超过 8 MiB 的 UTF-8 文件，支持 `Version: 2` 的 `Groups` 和无版本的旧版 `Steps`（转为单组）。「导出 JSON」将当前序列保存为分组版 `sequence.json`。正常模式还可点「读取旧版序列」，读取旧版默认的 `%LOCALAPPDATA%\PowerSupplyStudio\sequence.json`。此入口仅导入数据，不启动旧宿主，`--no-hardware` 下不可用。两种导入都只替换当前草稿，不自动入库、下发或运行。
 4. **同步并运行**：「保存到宿主」更新宿主内存程序；「载入宿主快照」将宿主版本读回编辑器。程序超过宿主 64 KiB 请求上限时不能下发。点击左侧「运行」会直接使用当前编辑的程序：内容未同步到宿主时自动写入宿主内存并核对一致，然后启动，无需先点保存；写入失败或回读不一致不会运行。运行仍需可控、无故障且遥测有效的实时会话。运行时编辑锁定，可查看进度、读数和事件。
 5. **结束**：自然完成时尝试恢复启动时确认的电压、电流与输出开关；手动「停止并关输出」或异常时尝试关断，不恢复输出。「紧急关断」是独立操作，须以最终回读为准。
 
@@ -233,23 +200,23 @@ npm run package:win:rust
 - **捕获档案**：选择记录，查看触发原因、前后窗口是否完整及部分保全原因。以触发时刻为 0 秒，悬停检查电压、电流、功率波形上的样本。「保存 CSV」写入应用数据目录的 `captures` 子目录。
 - **波形与录制**：滚轮缩放时基，拖动平移并暂停，`R` 回到实时；按住 `Shift` 配合滚轮、拖动或双击调节或重置纵轴。连续录制写入 `recordings` 子目录。停止录制后可选择 CSV 回放，回放不控制设备输出。
 
-**Rust 候选版 · 迁移 5** 不需要切换设置。手动建链和等待扫描停止不再占住状态查询；连接中可以切页，不必重复点击连接。后台采集与页面订阅分离，只在相关页面读取自动化、设备列表或触发档案。短暂查询失败时可保留已显示的内容，但不会拿旧的选择或默认草稿直接执行操作。
+手动建链和等待扫描停止不再占住状态查询；连接中可以切页，不必重复点击连接。后台采集与页面订阅分离，只在相关页面读取自动化、设备列表或触发档案。短暂查询失败时可保留已显示的内容，但不会拿旧的选择或默认草稿直接执行操作。
 
 桌面版按已接收的位置续读波形，切换页面、刷新和确认设定值不会提前消费未显示的下一页。长窗口统计优先使用 Rust 对原始六通道样本的分块计算；仍保留最多 40 万点原始数据供暂停、缩放和游标检查。触发档案在后台校验，显示「正在恢复历史档案」时不要把暂时的空列表当作档案丢失。预览按批读取，切换记录后不再接收上一条的迟到结果。
 
-触发后的采样中断、采集暂停、连接结束或应用关闭可能留下部分档案，以实际完整性和保存结果为准。自动保存失败不循环重试，检查磁盘后可手动保存仍在保留区的记录。新传输仅用于配套 Electron 客户端；迁移 4 的 Rust 宿主仍可使用八列触发块，迁移 5 只传预览需要的时间、电压、电流、功率四列；更旧的 Rust 和 .NET 宿主使用 JSON。公开 API 仍为 1.4.0，单次查询波形/触发样本上限都是 2000 点。
+触发后的采样中断、采集暂停、连接结束或应用关闭可能留下部分档案，以实际完整性和保存结果为准。自动保存失败不循环重试，检查磁盘后可手动保存仍在保留区的记录。Electron 的私有触发预览只传时间、电压、电流、功率四列。公开 API 仍为 1.4.0，波形与触发样本各自每页最多 2000 点。
 
-正常运行时，应用数据目录为 `%LOCALAPPDATA%\PowerSupplyStudio`（.NET）或 `%LOCALAPPDATA%\PowerSupplyStudio-Rust`（Rust）。Rust 也可读取旧目录的兼容录制和触发档案，不回写旧文件。
+正常模式下，设置、录制与触发档案写入 `%LOCALAPPDATA%\PowerSupplyStudio-Rust`。缺少 `settings.rust.json` 时尝试从 `%LOCALAPPDATA%\PowerSupplyStudio\settings.json` 导入兼容偏好，也可读取旧目录的兼容 CSV 和触发档案，不改写旧文件或下发设备设置。设置不可读或已被其他实例修改时拒绝覆盖；请核对源文件。旧数据导入不放宽 API 校验。
 
 ### 设备诊断、仿真负载与日志
 
-| 入口 | Rust 候选版 · 迁移 5 | .NET 10 版 |
-| --- | --- | --- |
-| 设备 → 设备诊断 | Electron 窗口显示 SDK 状态、数据年龄和恢复计数，不提供原始帧 | Electron 窗口可查看 GATT 服务、特征值与最近收发帧 |
-| 设备 → 宿主仿真 | 在页内应用恒阻、脉冲或阶梯负载，或结束仿真 | 点「负载设置与结束仿真」打开 WPF 工具 |
-| 系统 → 事件日志 | 可搜索、按级别筛选最近 1000 条，分页查看、导出全部匹配的脱敏 TXT 或清空 | 页内最近 200 条；点「完整日志与清空」在 WPF 窗口查看最近 1000 条或清空 |
+| 入口 | 功能 |
+| --- | --- |
+| 设备 → 设备诊断 | Electron 窗口显示 SDK 状态、数据年龄和恢复计数，不提供原始帧 |
+| 设备 → 宿主仿真 | 在页内应用恒阻、脉冲或阶梯负载，或结束仿真 |
+| 系统 → 事件日志 | 可搜索、按级别筛选最近 1000 条，分页查看、导出全部匹配的脱敏 TXT 或清空 |
 
-两版都可在诊断窗口停止或恢复采集监控。停止采集不等于关断输出。HTTP `GET /api/v1/logs` 每次仍最多返回 200 条。
+可在诊断窗口停止或恢复采集监控。停止采集不等于关断输出。HTTP `GET /api/v1/logs` 每次仍最多返回 200 条。
 
 ## Agent 快速接入（Electron）
 
@@ -261,7 +228,7 @@ npm run package:win:rust
 
 宿主就绪时向 `%LOCALAPPDATA%\PowerSupplyStudio\runtime\<实例ID>.json` 原子写入版本、实例 ID、PID、启动时间和端口，不存凭据或可执行路径。客户端核验启动时间、同一安装的宿主路径、回环监听及已建立连接的进程归属。正常退出删除本实例记录；失效记录不用于认证。只信任已核实来源的安装，登记文件不是签名或凭据。
 
-仓库以 [dp200-studio](.agents/skills/dp200-studio/SKILL.md) 为入口，[随包指南](.agents/skills/dp200-studio/references/guide.md) 列出 50 项操作。Rust 包用 `npm run package:win:rust` 同时构建宿主和客户端；.NET 的 `dotnet publish` 本身不构建独立客户端，开发时请在 `electron/` 运行 `npm run publish:host`。完整安装包中的 `resources/backend/skills/dp200-studio/` 只含入口、指南和 `bin/dp200.exe`；宿主输出目录同时包含 `AtkDpNative.dll` 与 SDK 许可证。
+仓库以 [dp200-studio](.agents/skills/dp200-studio/SKILL.md) 为入口，[随包指南](.agents/skills/dp200-studio/references/guide.md) 列出 50 项操作。在 `electron/` 运行 `npm run publish:host` 同时构建宿主和客户端。完整安装包中的 `resources/backend/skills/dp200-studio/` 只含入口、指南和 `bin/dp200.exe`；宿主输出目录同时包含 `AtkDpNative.dll` 与 SDK 许可证。
 
 ## 本地回环 API
 
@@ -273,42 +240,12 @@ npm run package:win:rust
 
 ## 验证与测试
 
-以下是可按需执行的命令，不代表当前工作树的测试结果或发布状态。
+按上方第 4、5 节和 [宿主验收清单](rust/host/README.md) 执行。在隔离环境的 `electron/` 目录，将 `$dir` 设为本次构建的完整 `win-unpacked` 路径，运行 `node tests/rust-electron.check.mjs $dir --reject-host`。测试在临时副本中分别验证宿主缺失、版本不符和混装时拒绝接入，即便提供外部开发路径也不会另起宿主，不使用真实设备 SDK。
 
-```powershell
-# 后端 Release 构建
-dotnet build PowerSupplyStudio.csproj -c Release
-
-# 回环 API 与工作流集成测试（真实 Kestrel + ViewModel 后端）
-dotnet run --project backend-check/ApiCheck/ApiCheck.csproj -c Release
-
-# PanelCheck 配置下的面板回归
-dotnet run --project backend-check/PanelCheck/PanelCheck.csproj -c Release
-# 可选：单独运行某个分组（PSS_PANEL_CHECK=scope / trigger / sequence / settings / hardware / composition）
-$env:PSS_PANEL_CHECK = "scope"; dotnet run --project backend-check/PanelCheck/PanelCheck.csproj -c Release
-
-# DP200 协议与启动扫描测试
-dotnet run --project backend-check/ProtocolCheck/ProtocolCheck.csproj -c Release
-
-# Electron 宿主子进程：引导、Bearer 鉴权、--no-hardware 拒绝 BLE、优雅退出
-dotnet run --project backend-check/ElectronHostCheck/ElectronHostCheck.csproj -c Release
-
-# Electron 类型检查与构建
-cd electron
-npm run typecheck
-npm test
-npm run build
-```
-
-`ElectronHostCheck` 默认使用 `bin/Release/net10.0-windows10.0.19041.0/PowerSupplyStudio.exe`，请先完成 Release 构建。在 `electron/` 完成 Windows 打包后，回到仓库根目录运行下列命令，改用 `win-unpacked` 中的宿主和随包 Skill，在隔离目录验证免 Python 的 `inspect`、多实例选择、重启、伪造记录拒绝和退出清理。只使用本次测试子进程的临时凭据，不读取剪贴板或已安装应用的令牌。
-
-```powershell
-dotnet run --project backend-check/ElectronHostCheck/ElectronHostCheck.csproj -c Release -- --packaged
-```
 
 ## 源码提交与发布文件
 
-- Git 中保留应用源码、OpenAPI 文档、离线验证项目、`package-lock.json` 和必要的图标资源。`electron/build/icon.ico` 同时供宿主和 Electron 打包使用，`electron/renderer/public/icon.svg` 供渲染界面使用，它们不是临时构建产物。
+- Git 中保留应用源码、OpenAPI 文档、离线验证项目、`package-lock.json` 和必要的图标资源。`electron/build/icon.ico` 用于 Electron 打包，`electron/renderer/public/icon.svg` 供渲染界面使用，它们不是临时构建产物。
 - `.gitignore` 已排除 .NET 的 `bin/obj`、Electron 的 `node_modules/out/release`、日志、录制数据和本地环境覆盖文件。安装包和免安装目录不加入源码提交。
 - 不要把 `%LOCALAPPDATA%\PowerSupplyStudio\` 中的设置、录制、触发采集或任何 API 令牌复制进仓库。分享截图和诊断信息前，也应检查是否含有本机路径、设备地址或其他不宜公开的信息。
 - 提交前检查：

@@ -1,7 +1,9 @@
 // Test-only Electron main entry. Never included in a production ASAR.
-import { app, ipcMain } from 'electron';
+import { app, clipboard, ipcMain } from 'electron';
+import childProcess, { spawn } from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -14,19 +16,52 @@ assert.equal(realpathSync(process.env.LOCALAPPDATA), home);
 app.setPath('userData', process.env.APPDATA);
 app.setPath('downloads', home);
 const windows = [];
+const rejection = process.env.PSS_REJECT_HOST;
+const restartTest = process.env.PSS_RESTART_TEST === '1';
+let launchAttempts = 0;
+const children = [];
+if (restartTest) {
+  const launch = childProcess.spawn;
+  childProcess.spawn = function (file, args, options) {
+    assert.equal(file, join(process.resourcesPath, 'backend', 'PowerSupplyStudio.exe'));
+    assert.deepEqual(args, ['--electron-host', '--no-hardware']);
+    assert.ok(++launchAttempts <= 5 && (!children.length || children.at(-1).exitCode !== null));
+    const child = launch(file, args, options);
+    children.push(child);
+    return child;
+  };
+  syncBuiltinESMExports();
+  assert.equal(spawn, childProcess.spawn);
+}
+if (rejection) {
+  assert.ok(['missing', 'mixed', 'mismatched'].includes(rejection));
+  assert.equal(process.env.PSS_BACKEND_EXE, join(home, 'PowerSupplyStudio.exe'));
+  assert.ok(readFileSync(process.env.PSS_BACKEND_EXE).includes('PSS_RUST_HOST_M6'));
+  const backend = join(process.resourcesPath, 'backend');
+  assert.deepEqual(readdirSync(backend).sort(), rejection === 'missing' ? [] : rejection === 'mismatched' ? ['PowerSupplyStudio.exe'] :
+    ['PowerSupplyStudio.exe', 'PowerSupplyStudio.runtimeconfig.json']);
+  // Installed before packaged main runs. Count even short-lived attempts and
+  // block them before any executable can run, even if main catches the error.
+  for (const method of ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork']) {
+    childProcess[method] = () => {
+      launchAttempts++;
+      throw new Error('Unexpected child process in rejection test: ' + method);
+    };
+  }
+  syncBuiltinESMExports();
+  assert.equal(spawn, childProcess.spawn, 'Packaged main must see the child launch guard');
+}
 // Observe the actual renderer polls without creating a second consumer.
-const compatibility = process.env.PSS_COMPAT_TEST;
-const jsonWire = compatibility && compatibility !== 'compact-rust';
 let reads = 0;
 let wave;
 const handle = ipcMain.handle;
 ipcMain.handle = function (channel, listener) {
-  if (channel !== (jsonWire ? 'pss:get-samples' : 'pss:get-wave-block')) return handle.call(this, channel, listener);
+  if (channel !== 'pss:get-wave-block') return handle.call(this, channel, listener);
   ipcMain.handle = handle;
   return handle.call(this, channel, async (event, ...args) => {
     const read = ++reads;
     const batch = await listener(event, ...args);
-    if (event.sender === windows[0]?.webContents && (jsonWire ? batch.samples.length : batch.count)) {
+    if (event.sender === windows[0]?.webContents && batch.count) {
       wave = { read, epoch: batch.epoch, sequence: batch.nextCursor - 1 };
     }
     return batch;
@@ -76,10 +111,9 @@ async function checkNavigation(run, sessionId) {
     await until(() => run('!!document.querySelector(".topbar-link-connected")'), label + ' connected');
     const checkpoint = { page: label, sequence: current.sequence };
     if (label === '系统') {
-      const expected = compatibility === 'net10' ? '桌面版' : compatibility === 'legacy-rust'
-        ? 'Rust 候选版 · 迁移 3' : compatibility === 'compact-rust' ? 'Rust 候选版 · 迁移 4' : 'Rust 候选版 · 迁移 5';
-      const version = await run('document.querySelector(".system-version-row strong")?.textContent.trim()');
-      assert.equal(version, '1.0.5 · ' + expected);
+      const version = await run('document.querySelector(".system-version-row strong")?.innerText.trim()');
+      assert.equal(version, '1.0.5 · Rust · 迁移 6');
+      await checkSecurity(run, true);
       checkpoint.version = version;
     }
     checkpoints.push(checkpoint);
@@ -116,7 +150,7 @@ async function checkMigration(main, run, sid) {
   assert.equal(await generate(221), true);
   const query = '仿真负载已更新';
   const logs = await run('window.pss.getLogs()');
-  const count = logs.filter(r => r.message === query).length;
+  const count = logs.filter(r => /^仿真负载已更新：(脉冲|阶梯)$/.test(r.message)).length;
   assert.equal(count, 223);
   assert.ok(logs.length > count);
   await navigate('系统');
@@ -172,7 +206,7 @@ async function checkMigration(main, run, sid) {
   const lines = readFileSync(file, 'utf8').trimEnd().split('\r\n');
   assert.equal(lines.shift(), '\uFEFF时间（本机）\t级别\t消息');
   assert.equal(lines.length, count + 2);
-  assert.ok(lines.every(s => /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3}\t信息\t仿真负载已更新$/.test(s)));
+  assert.ok(lines.every(s => /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3}\t信息\t仿真负载已更新：(脉冲|阶梯)$/.test(s)));
   await click('清空日志');
   await until(() => run('document.querySelector(".logs-panel").innerText.includes("暂无事件")'), 'cleared logs');
   assert.deepEqual(await run('window.pss.getLogs()'), []);
@@ -180,34 +214,104 @@ async function checkMigration(main, run, sid) {
   await until(() => run('document.querySelectorAll(".log-table-row").length === 1'), 'cursor after clear');
   return { load, exported: lines.length, pinned: true, cleared: true };
 }
+async function checkSecurity(run, ready) {
+  const row = await run('document.querySelector(".security-check-list > div:last-child")?.innerText');
+  assert.match(row, /渲染进程直连设备/);
+  assert.match(row, /已阻止/);
+  if (ready) assert.match(row, /由 Rust 宿主服务管理/);
+}
+async function checkRejectedHost(run) {
+  const offline = async () => {
+    assert.equal(launchAttempts, 0, 'Host launch attempted before rejection');
+    const state = await run('window.pss.getState()');
+    assert.equal(state.connection.hostBridge, 'offline');
+    assert.equal(state.connection.mode, 'disconnected');
+    assert.ok(state.connection.detail?.trim());
+    assert.match(state.connection.detail, /Rust/i);
+    assert.equal(state.sourceKind, 'none');
+    assert.equal(state.sessionId, null);
+    assert.equal(state.isScanning, false);
+    assert.equal(state.canControl, false);
+    assert.equal(state.hasTelemetry, false);
+    return state.connection.hostBridge;
+  };
+  await offline();
+  await until(() => run('document.body.innerText.includes("宿主离线")'), 'offline indicator');
+  await run('document.querySelector(".primary-nav button[title=系统]").click()');
+  const version = await until(() => run('document.querySelector(".system-version-row strong")?.innerText.trim()'), 'system version');
+  assert.equal(version, '1.0.5 · 宿主未就绪');
+  assert.equal(await run('document.body.innerText.includes("宿主未就绪")'), true);
+  await checkSecurity(run, false);
+  // Cross the first auto-restart interval before exercising explicit retry.
+  await delay(1000);
+  await offline();
+  await run('window.pss.restartHost()');
+  await delay(1000);
+  const hostBridge = await offline();
+  assert.equal(await run('document.querySelector(".system-version-row strong")?.innerText.trim()'), version);
+  return { rejection, packaged: app.isPackaged, hostBridge, version, launchAttempts, retried: true };
+}
+async function checkRestartBudget(run) {
+  const state = () => run('window.pss.getState()');
+  const ready = async n => until(async () => {
+    const s = await state();
+    return children.length === n && !s.sessionId && !s.isScanning && s.rustMigration === 6 && s.connection.hostBridge === 'ready';
+  }, 'ready after isolated restart');
+  // Close the offline fixture's stdin from outside HostController. This is
+  // indistinguishable from an unexpected normal exit to packaged main.
+  for (let n = 1; n <= 4; n++) {
+    await ready(n);
+    children[n - 1].stdin.end('\n');
+    await until(() => children[n - 1].exitCode === 0, 'disposable child exit');
+  }
+  await until(async () => (await state()).connection.hostBridge === 'offline', 'stop after third automatic recovery');
+  await delay(3300);
+  assert.equal(launchAttempts, 4);
+  const stopped = await state();
+  assert.match(stopped.connection.detail, /停止自动重启/);
+  assert.equal(stopped.rustMigration, undefined);
+  await run('window.pss.restartHost()');
+  await ready(5);
+  return { restarts: 3, manual: true, launches: launchAttempts };
+}
+
+// Never read or write the operating system clipboard. Verify the actual ASAR's
+// prompt as a command, including literal Windows backslashes, not a JS escape.
+async function checkPrompt(run) {
+  let prompt = '';
+  const write = value => { prompt = value; };
+  const read = () => prompt;
+  clipboard.writeText = write;
+  clipboard.readText = read;
+  assert.ok(clipboard.writeText === write && clipboard.readText === read);
+  assert.equal(await run('window.pss.copyAgentPrompt()'), 'copied');
+  assert.ok(!/[\x00-\x09\x0b\x0c\x0e-\x1f]|[a-f0-9]{64}/i.test(prompt));
+  assert.ok(prompt.includes(join(process.resourcesPath, 'backend/skills/dp200-studio')));
+  assert.ok(/& [.]\\bin\\dp200[.]exe --instance [a-f0-9]{32} inspect\r?$/m.test(prompt));
+  prompt = '';
+  return true;
+}
+
 async function check(main) {
+  assert.equal(app.isPackaged, true);
   const run = js => main.webContents.executeJavaScript(js);
   assert.equal(main.webContents.getURL(), 'pss://app/index.html');
   await until(() => run('document.body.innerText.trim().length > 40'), 'main renderer');
+  if (rejection) return checkRejectedHost(run);
+  if (restartTest) return checkRestartBudget(run);
+  assert.equal(await run('typeof window.pss.openDesktopTool'), 'undefined');
   const initial = await until(async () => {
     const s = await run('window.pss.getState()');
     return s.connection.hostBridge === 'ready' && s;
   }, 'Rust bootstrap');
-  if (compatibility) {
-    assert.equal(!!initial.rustTools, compatibility !== 'net10');
-    assert.equal(!!initial.compactWave, compatibility === 'compact-rust');
-    assert.ok(!initial.isScanning && initial.sourceKind === 'none');
-    assert.ok((await run('window.pss.startSimulation()')).ok);
-    const sim = await run('window.pss.getState()');
-    assert.equal(sim.sourceKind, 'simulation');
-    const navigation = await checkNavigation(run, sim.sessionId);
-    const query = 'window.pss.getSamples({ epoch:null, cursor:0, limit:3 })';
-    const a = await run(query), b = await run(query);
-    assert.equal(a.nextCursor, 3);
-    assert.deepEqual(a, b);
-    return { compatibility, navigation };
-  }
   assert.equal(initial.rustTools, true);
+  assert.equal(initial.rustMigration, 6);
   assert.equal(initial.logHistory, true);
   assert.equal(initial.compactWave, true);
   assert.ok(!initial.managedSequence);
   assert.equal(initial.sourceKind, 'none');
   assert.equal(initial.isScanning, false);
+  const agentPrompt = await checkPrompt(run);
   assert.equal((await run('window.pss.startSimulation()')).ok, true);
   const sim = await run('window.pss.getState()');
   assert.equal(sim.sourceKind, 'simulation');
@@ -234,13 +338,14 @@ async function check(main) {
   assert.equal(snapshot.snapshot.supportsGatt, false);
   assert.equal(snapshot.snapshot.supportsRawFrames, false);
   await until(() => diag.webContents.executeJavaScript("document.body.innerText.includes('官方 SDK')"), 'SDK capability display');
+  assert.equal(await diag.webContents.executeJavaScript("document.body.innerText.includes('读取 GATT 列表')"), false);
   const latest = await run('window.pss.getLatest()');
   assert.equal(latest.outputOn, false);
   assert.equal(latest.voltageV, 0);
   assert.equal((await run('window.pss.stopSimulation(' + sid + ')')).ok, true);
   assert.equal((await run('window.pss.getState()')).sourceKind, 'none');
   assert.equal((await run('window.pss.clearHostLogs()')).ok, true);
-  return { diagnostics: true, tools: true, navigation, migration, compact };
+  return { diagnostics: true, tools: true, navigation, migration, compact, agentPrompt };
 }
 app.on('browser-window-created', (_event, window) => {
   // The production code calls show() once ready; keep only this disposable copy hidden.

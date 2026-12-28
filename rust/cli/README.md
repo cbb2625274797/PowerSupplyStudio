@@ -1,6 +1,6 @@
 # DP200 本机客户端（Windows x64）
 
-迁移 5 的 Rust 包使用此原生 `dp200.exe`。它是 Power Supply Studio 随包的本机 API 命令行工具，不是设备驱动，也不启动或扫描设备。默认 .NET 10 构建仍使用 [Python 后备实现](../../.agents/skills/dp200-studio/scripts/dp200.py)。请使用当前安装中已经配套的程序，不替换运行中客户端的文件。
+迁移 5 起的 Rust 包使用此原生 `dp200.exe`。它是 Power Supply Studio 随包的本机 API 命令行工具，不是设备驱动，也不启动或扫描设备。迁移 6 只发布 Rust 宿主和 Rust 命令行工具。请使用当前安装中已经配套的程序，不替换运行中客户端的文件。
 
 ## 接入与行为
 
@@ -37,15 +37,8 @@ node electron/tests/rust-cli.check.mjs $backend $client
 node electron/tests/rust-usb.check.mjs $backend $client
 node electron/tests/rust-cli-compat.check.mjs $dir $client
 node electron/tests/rust-cli-compat.check.mjs $dir $client --simulation-stress
-$managed = '.NET 10 完整路径\win-unpacked'
-node electron/tests/rust-cli-compat.check.mjs $managed $client
-node electron/tests/rust-cli-compat.check.mjs $managed $client --simulation-stress
-$pythonClient = Join-Path $managed 'resources\backend\skills\dp200-studio\bin\dp200.exe'
-node electron/tests/rust-cli-compat.check.mjs $managed $pythonClient --simulation-stress
-$previous = '迁移4完整路径\win-unpacked\resources\backend\skills\dp200-studio\bin\dp200.exe'
-node electron/tests/rust-cli.bench.mjs $backend $previous $client 9
 ```
 
-`--simulation-stress` 只针对临时副本中的内置仿真会话。它连续交替开关 400 次，每次均由客户端独立读回，不自动重试。旧版 .NET 后端可能在显示刷新前读到上一帧的开关值；本版在实时仿真时改读会话的同步状态，硬件和回放的确认规则不变。
+`--simulation-stress` 只针对临时副本中的内置仿真会话。它连续交替开关 400 次，每次均由客户端独立读回，不自动重试。实时仿真使用会话的同步状态，硬件和回放的确认规则不变。
 
-性能对照在两份相同的离线宿主上交替启动旧、新 CLI 进程，分别计时帮助、契约加状态、单次状态读取。包含进程创建和正式实例核验，不代表常驻 API 的请求吞吐或物理通信速度。
+这项检查不测物理通信速度。
