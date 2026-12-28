@@ -67,14 +67,39 @@ DP(get_preset)(H h, U index, Preset* p, U) {
     if (slow && index == 9) trace("presets-done");
     return 0;
 }
+#ifdef PSS_SEQUENCE_FIXTURE
+// Simulate a BLE bench *already* supplying 24 V, current limit 2 A. Only a
+// dedicated test build can accept the two predetermined voltage targets.
+static U setMv = 24000, edits, readsAfter;
+static bool fault;
+static ULONGLONG dispatched;
+DP(set_output)(H h, U on, U mv, U ma, U clear, U) {
+    if (h != 99 || !on || ma != 2000 || clear || mv != (edits % 2 ? 24000u : 23000u)) {
+        trace("unexpected:set_output"); return -1;
+    }
+    trace(mv == 24000 ? "set:24" : "set:23");
+    ++edits; readsAfter = 0; dispatched = GetTickCount64(); setMv = mv;
+    if (edits == 5 && active("ack-timeout")) { trace("ack:-3"); return -3; }
+    return 0;
+}
+#endif
 static Meter reading() {
     static U seq = 0;
     FILETIME ft;
     GetSystemTimeAsFileTime(&ft);
     const auto stamp = static_cast<long long>((static_cast<H>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime) / 10000 - 11644473600000LL;
+#ifdef PSS_SEQUENCE_FIXTURE
+    return {64, 30000, setMv, 2000, setMv - 4, 132, ++seq, 0, 0, 309, 0, 1, fault ? 3u : 0u, 0, stamp};
+#else
     return {64, 30000, 5000, 1000, 0, 0, ++seq, 0, 0, 250, 0, 0, 0, 0, stamp};
+#endif
 }
-API U __cdecl atk_dp_abi_version() { trace("fake-abi-1"); return 1; }
+API U __cdecl atk_dp_abi_version() {
+#ifdef PSS_SEQUENCE_FIXTURE
+    trace("sequence-fixture-abi1");
+#endif
+    trace("fake-abi-1"); return 1;
+}
 DP(discover)(U, unsigned char*, U, U* required, U* count, U) {
     *required = *count = 0; return -2;
 }
@@ -122,6 +147,21 @@ DP(get_realtime)(H h, Meter* m, U timeout) {
         return fail(-3, "get_realtime timeout"); // ATK_DP_TIMEOUT is not a disconnect.
     }
     *m = reading();
+#ifdef PSS_SEQUENCE_FIXTURE
+    if ((edits == 5 && !active("restore-stale")) ||
+        (edits == 10 && active("restore-stale"))) {
+        ++readsAfter;
+        if (readsAfter == 1 && active("read-busy")) { trace("read:-7"); return -7; }
+        if (active("read-stuck") || active("restore-stale") ||
+            (active("read-old") && (readsAfter == 1 || GetTickCount64() - dispatched < 150))) {
+            trace("read:prior"); m->mv = setMv == 24000 ? 23000 : 24000;
+        } else if (active("read-conflict")) {
+            trace("read:conflict"); m->mv = 22000;
+        } else if (active("read-protection")) {
+            trace("read:protection"); fault = true; m->fault = 3;
+        } else trace("read:current");
+    }
+#endif
     if (active("wave-only") || stalled) {
         trace("probe-ok");
         m->seconds += 1000000; // Distinguish a successful probe from a cached meter.
@@ -154,6 +194,16 @@ DP(monitor_read)(H h, Packet* p, U cap, U* count, U* dropped) {
     static bool injected = false;
     if (active("down")) { trace("down"); return fail(-4, "BLE disconnected"); }
     if (startPending) { trace("unexpected:drain-stopped-queue"); return -1; }
+#ifdef PSS_SEQUENCE_FIXTURE
+    static ULONGLONG due;
+    const auto clock = GetTickCount64();
+    if (monitorMs != 200 || monitorHz != 100 || cap < 21) { trace("unexpected:rate"); return -1; }
+    if (clock < due) return 0;
+    due = clock + monitorMs;
+    p[(*count)++] = {88, 1, reading(), 0, 0, 0};
+    for (int j = 0; j < 20; ++j) p[(*count)++] = {88, 2, {}, setMv - 4, 132, 10};
+    return 0;
+#endif
     if (active("intermittent")) {
         // Simulate BLE batches rather than one packet per desktop polling tick.
         static ULONGLONG next = 0;
@@ -212,7 +262,9 @@ DP(close)(H) { trace("close"); return 0; }
 // Eagerly resolved but never allowed in this test.
 #define REFUSE(name, ...) DP(name)(__VA_ARGS__) { trace("unexpected:" #name); return -100; }
 REFUSE(open, const char*, H*, U)
+#ifndef PSS_SEQUENCE_FIXTURE
 REFUSE(set_output, H, U, U, U, U, U)
+#endif
 REFUSE(set_system, H, System*, U)
 REFUSE(set_preset, H, Preset*, U, U, U)
 REFUSE(select_preset, H, U, U)

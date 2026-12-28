@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 // Always build into a brand-new TEMP directory. Never accept an external DLL,
 // or put test binaries in the source package, a real profile or the cargo target.
 export function fakeSdk(fixture = 'ble') {
-  assert.ok(fixture === 'ble' || fixture === 'usb');
+  assert.ok(['ble', 'sequence', 'usb'].includes(fixture));
   const usb = fixture === 'usb';
   assert.equal(process.platform, 'win32');
   const home = mkdtempSync(join(tmpdir(), 'pss-test-sdk-'));
@@ -20,13 +20,14 @@ export function fakeSdk(fixture = 'ble') {
   copyFileSync(new URL(usb ? './fake-usb-dp.cpp' : './fake-atk-dp.cpp', import.meta.url), join(home, 'fake.cpp'));
   execFileSync(join(SystemRoot, 'System32/cmd.exe'), ['/d', '/c',
     'call "%VC_SETUP%" >nul && cl /nologo /std:c++17 /MT /LD fake.cpp /Fe:AtkDpNative.dll'],
-    { ...opts, windowsVerbatimArguments: true, stdio: 'inherit', env: { ...process.env, TEMP: home, TMP: home, CL: '', _CL_: '',
+    { ...opts, windowsVerbatimArguments: true, stdio: 'inherit', env: { ...process.env, TEMP: home, TMP: home, CL: fixture === 'sequence' ? '/DPSS_SEQUENCE_FIXTURE' : '', _CL_: '',
       LINK: '', _LINK_: '', VC_SETUP: join(vs, 'VC/Auxiliary/Build/vcvars64.bat') } });
 
   // sdk.rs loads current_exe().with_file_name("AtkDpNative.dll"). Never run in target/.
   // --no-hardware would bypass discovery altogether. Only copy the executable, never its siblings.
   assert.deepEqual(readdirSync(home).filter(n => /\.dll$/i.test(n)), ['AtkDpNative.dll']);
   assert.ok(readFileSync(join(home, 'AtkDpNative.dll')).includes(usb ? 'pss-fake-usb-abi1-m5' : 'fake-abi-1'));
+  assert.equal(readFileSync(join(home, 'AtkDpNative.dll')).includes('sequence-fixture-abi1'), fixture === 'sequence');
   return join(home, 'AtkDpNative.dll');
 }
 

@@ -212,6 +212,11 @@ impl Engine {
         self.log(level, status);
         self.push_event(self.logs.back().unwrap().clone());
     }
+    fn event_detail(&mut self, level: &'static str, status: &'static str, message: &str) {
+        self.status = status;
+        self.log(level, message);
+        self.push_event(self.logs.back().unwrap().clone());
+    }
     fn push_event(&mut self, entry: Value) {
         if self.events.len() == 100 {
             self.events.pop_front();
@@ -427,12 +432,16 @@ impl Engine {
         // paused. Keep normal controls locked and distinguish this one-shot
         // reply from a resumed stream. Subsequent or expired data invalidate it.
         let off_only = reading.is_none() && hw.is_some_and(|d| d.has_off_readback());
-        let fault = sim.and_then(|s| s.fault).or_else(|| {
+        let fault: Option<String> = sim.and_then(|s| s.fault.map(str::to_owned)).or_else(|| {
             hw.and_then(|d| {
                 if d.uncertain {
-                    Some("设备写入未确认，请核对设备")
+                    Some(
+                        d.automation_failure()
+                            .map(|detail| format!("设备写入未确认：{detail}"))
+                            .unwrap_or_else(|| "设备写入未确认，请核对设备".to_owned()),
+                    )
                 } else if d.meter.sample().protection != 0 {
-                    Some("DP200 保护")
+                    Some("DP200 保护".to_owned())
                 } else {
                     None
                 }
@@ -592,7 +601,14 @@ impl Engine {
         Ok(())
     }
     fn stop_output(&mut self, emergency: bool) -> Result<()> {
-        if self.run.take().is_some() && emergency {
+        let had_run = self.run.take().is_some();
+        if let Some(d) = &mut self.device {
+            // The stop/emergency owner is allowed to end an unresolved
+            // automation transaction. Do not let a later tick perform the
+            // deferred read-only verification after OFF has taken over.
+            d.cancel_automation_verification();
+        }
+        if had_run && emergency {
             self.event("WARN", "自动化已中止，紧急关断接管");
         }
         let result = if let Some(d) = &mut self.device {
@@ -609,14 +625,88 @@ impl Engine {
     }
     fn abort_stale_plan(&mut self) {
         if self.run.take().is_some() {
+            if let Some(d) = &mut self.device {
+                d.cancel_automation_verification();
+            }
             self.event(
                 "ERROR",
                 "仪表状态失效，自动化已中止。输出是否关闭未确认，请核对设备面板",
             );
         }
     }
+    fn finish_automation_step(
+        &mut self,
+        mut run: automation::Run,
+        step: automation::Advance,
+        result: Result<sdk::AutomationOutcome>,
+    ) {
+        match result {
+            // An interlock took over between the preflight and the SDK call.
+            // Leave the run for the owner to cancel, without advancing it again.
+            Err(BUSY) => self.run = Some(run),
+            Err(_) => {
+                let detail = self
+                    .device
+                    .as_ref()
+                    .and_then(|d| d.automation_failure())
+                    .unwrap_or_else(|| "设备写入未确认；未重发".to_owned());
+                let message = if step.restore {
+                    format!("恢复启动状态 · {detail}")
+                } else {
+                    format!("步骤未确认 · {} · {detail}", run.step_label())
+                };
+                let status = if step.restore {
+                    "恢复启动状态未确认，未重发"
+                } else {
+                    "步骤未确认，自动化已中止，未重试"
+                };
+                self.event_detail("ERROR", status, &message);
+            }
+            Ok(sdk::AutomationOutcome::VerifyPending) => {
+                // Keep the same step at the head of the plan. No next step is
+                // eligible until the bounded read-only verification succeeds.
+                self.run = Some(run);
+                self.status = "等待只读复核";
+            }
+            Ok(sdk::AutomationOutcome::Confirmed { started, verified }) => {
+                if step.restore {
+                    self.event("INFO", "已完成");
+                } else {
+                    // Like the managed host, keep per-point details separate
+                    // from the system log, so a fast sweep won't evict warnings.
+                    let message = run.point_event_with_verification(&step, started, verified);
+                    let running_status = run.running_status();
+                    run.confirmed(step, started);
+                    self.run = Some(run);
+                    self.status = running_status;
+                    self.push_event(
+                        json!({"timestamp":Utc::now(),"level":"INFO","message":message}),
+                    );
+                }
+            }
+        }
+    }
     fn step(&mut self) {
-        if !self.run.as_ref().is_some_and(|r| r.due()) || self.interlock.writable(false).is_err() {
+        if self.interlock.writable(false).is_err() {
+            return;
+        }
+        // A deferred verification is the only operation allowed while a write
+        // is unresolved. It is strictly read-only and cannot send the next step.
+        if self
+            .device
+            .as_ref()
+            .is_some_and(sdk::Session::automation_verifying)
+        {
+            if self.run.is_none() {
+                return;
+            }
+            let run = self.run.take().unwrap();
+            let step = run.advance();
+            let result = self.device.as_mut().unwrap().verify_automation();
+            self.finish_automation_step(run, step, result);
+            return;
+        }
+        if !self.run.as_ref().is_some_and(|r| r.due()) {
             return;
         }
         // One bad packet during a dwell may clear before the deadline, but
@@ -629,7 +719,7 @@ impl Engine {
             self.abort_stale_plan();
             return;
         }
-        let mut run = self.run.take().unwrap();
+        let run = self.run.take().unwrap();
         let step = run.advance();
         let result = match (step.target, &mut self.device) {
             (Some(target), Some(d)) => d.automation(run.expected, target),
@@ -640,29 +730,20 @@ impl Engine {
                         s.fault.is_none()
                             && (s.v, s.i, s.on) == (target.voltage, target.current, target.on)
                     }) {
-                        Ok(Instant::now())
+                        Ok(sdk::AutomationOutcome::Confirmed {
+                            started: Instant::now(),
+                            verified: false,
+                        })
                     } else {
                         Err(Error(409, "operation_unconfirmed"))
                     }
                 }),
-            (None, _) => Ok(Instant::now()),
+            (None, _) => Ok(sdk::AutomationOutcome::Confirmed {
+                started: Instant::now(),
+                verified: false,
+            }),
         };
-        match result {
-            // An interlock took over between the preflight and the SDK call.
-            // Leave the run for the owner to cancel, without advancing it again.
-            Err(BUSY) => self.run = Some(run),
-            Err(_) if step.restore => self.event("ERROR", "恢复启动状态未确认，未重试，请核对设备"),
-            Err(_) => self.event("ERROR", "步骤未确认，自动化已中止，未重试"),
-            Ok(_) if step.restore => self.event("INFO", "已完成"),
-            Ok(started) => {
-                // Like the managed host, keep per-point details separate from
-                // the system log, so a fast sweep won't evict device warnings.
-                let message = run.point_event(&step, started);
-                run.confirmed(step, started);
-                self.run = Some(run);
-                self.push_event(json!({"timestamp":Utc::now(),"level":"INFO","message":message}));
-            }
-        }
+        self.finish_automation_step(run, step, result);
     }
     fn scan(&mut self, startup: bool) -> Result<()> {
         if self.offline {
@@ -805,7 +886,7 @@ impl Engine {
             let result = d.poll();
             let rebased = d.meter.clock_rebased_since(before);
             let protected = d.poll_fault || d.meter.sample().protection != 0;
-            let expired = was_expired || d.expired() || d.uncertain;
+            let expired = was_expired || d.expired() || (d.uncertain && !d.automation_verifying());
             for (level, message) in d.take_notices() {
                 self.log(level, &message);
             }

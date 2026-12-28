@@ -89,7 +89,8 @@ export function AutomationPage({ context }: { context: PageContext }) {
     : context.isPreview ? '本地预览不运行自动化' : waitingForPrograms ? '等待读取宿主程序' : !online ? '宿主不可用，仅可本地编辑'
     : kind === 'sequence' && programs && !expanded(programs.sequence) ? '请添加步骤。'
     : !activeSession || !state?.hasTelemetry || !context.canControl ? '需要可控的实时会话和有效遥测。'
-    : state.fault?.active || latest?.mode === 'Fault' ? '设备故障，禁止启动。'
+    : state.fault?.active ? (state.fault.code === 'WRITE_UNCONFIRMED' ? '写入未确认，禁止启动。' : '设备故障，禁止启动。')
+    : latest?.mode === 'Fault' ? '设备故障，禁止启动。'
     : state.isBusy || busy || reading ? '操作进行中' : '');
   const editSequence = useCallback((sequence: Drafts['sequence']) => edit('sequence', sequence), [edit]);
   const sweep = edited.sweep?.value ?? base.sweep;

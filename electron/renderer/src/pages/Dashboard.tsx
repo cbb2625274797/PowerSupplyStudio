@@ -269,7 +269,9 @@ export function Dashboard({ context, telemetry: latest, samples }: DashboardProp
           ? '宿主已就绪 · 未连接设备'
           : state?.connection.hostBridge === 'bootstrap-requested' ? '宿主启动中' : '宿主离线';
   const faultKnown = isPreview || (connected && !waitingForMeter);
-  const faultLabel = faultActive ? `故障 · ${state?.fault?.code ?? '已触发'}`
+  const faultCodeLabel = state?.fault?.code === 'WRITE_UNCONFIRMED' ? '写入未确认'
+    : state?.fault?.code === 'DP200_PROTECTION' ? '设备保护' : state?.fault?.code ?? '已触发';
+  const faultLabel = faultActive ? `故障 · ${faultCodeLabel}`
     : isPreview ? '仿真 · 无故障' : faultKnown ? '无故障' : '故障状态未知';
 
   return (

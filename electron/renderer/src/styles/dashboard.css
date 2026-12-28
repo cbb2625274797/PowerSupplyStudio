@@ -1,8 +1,9 @@
 .dashboard-view { container-type: inline-size; }
-.dashboard-view .measurement-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 9px; }
-.dashboard-view .measurement-card { min-height: 0; padding: 11px 12px; }
-.dashboard-view .measurement-value-row { min-height: 0; gap: 5px; }
-.dashboard-view .measurement-value-row strong { font-size: clamp(20px, 2.2cqi, 28px); }
+.dashboard-view .measurement-grid { grid-template-columns: repeat(7, minmax(0, 1fr)); gap: clamp(6px, 0.75cqi, 9px); }
+.dashboard-view .measurement-card { container-type: inline-size; min-height: 0; padding: 11px clamp(7px, 1.5cqi - 6px, 12px); }
+.dashboard-view .measurement-value-row { min-height: 0; gap: clamp(3px, 3.5cqi, 5px); white-space: nowrap; }
+.dashboard-view .measurement-value-row strong { font-size: clamp(16px, 18cqi, 28px); }
+.dashboard-view .measurement-unit { font-size: clamp(11px, 10cqi, 14px); }
 .dashboard-view .dashboard-control-grid { grid-template-columns: minmax(285px, 1.3fr) repeat(2, minmax(0, 1fr)); }
 .dashboard-view .output-control-footer { flex-wrap: wrap; }
 .dashboard-view .output-control-footer .control-availability { margin-right: auto; }
@@ -43,10 +44,10 @@
 .local-editor [role=alert] { color: var(--amber); }
 
 @container (max-width: 970px) {
-  .dashboard-view .measurement-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .local-preset-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 @container (max-width: 815px) {
+  .dashboard-view .measurement-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
   .dashboard-view .dashboard-control-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .dashboard-view .output-panel { grid-column: 1 / -1; }
 }

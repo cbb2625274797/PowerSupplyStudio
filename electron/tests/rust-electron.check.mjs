@@ -12,7 +12,11 @@ import { fileURLToPath } from 'node:url';
 assert.equal(process.platform, 'win32');
 assert.ok(process.argv[2], 'Pass win-unpacked directory');
 const source = resolve(process.argv[2]);
-const ble = process.argv[3] === '--fake-ble-test';
+const sequence = process.argv[3] === '--ble-sequence';
+const ble = process.argv[3] === '--fake-ble-test' || sequence;
+const scenario = process.argv[4] ?? 'clean';
+if (sequence) assert.ok(['clean', 'stay', 'read-old', 'read-busy', 'ack-timeout', 'read-stuck',
+  'read-conflict', 'read-protection', 'restore-stale'].includes(scenario));
 const wrap = process.argv[3] === '--scope-wrap-test';
 const scope = process.argv[3] === '--scope-test' || wrap;
 const wave = process.argv[3] === '--wave-test' || scope;
@@ -77,11 +81,12 @@ for (const rejection of rejectHost ? ['missing', 'mixed', 'mismatched'] : ['']) 
   }
   assert.ok(!existsSync(join(resources, 'backend/AtkDpNative.dll')));
   if (ble) {
-    copyFileSync(fakeSdk(), join(resources, 'backend/AtkDpNative.dll'));
+    copyFileSync(fakeSdk(sequence ? 'sequence' : 'ble'), join(resources, 'backend/AtkDpNative.dll'));
+    if (sequence) env.PSS_SEQUENCE_CASE = scenario;
   }
   writeFileSync(join(entry, 'package.json'), JSON.stringify({ name: 'offline-pss-smoke', version: '1.0.5', type: 'module', main: 'entry.mjs' }));
   writeFileSync(join(entry, 'entry.mjs'), "import './harness.mjs';\nimport '../studio.asar/out/main/index.js';\n");
-  const harness = ble ? './rust-ble-ui.harness.mjs' : wave ? './rust-wave.harness.mjs' : './rust-electron.harness.mjs';
+  const harness = sequence ? './rust-sequence.harness.mjs' : ble ? './rust-ble-ui.harness.mjs' : wave ? './rust-wave.harness.mjs' : './rust-electron.harness.mjs';
   if (scope) {
     env.PSS_SCOPE_ONLY = wrap ? 'wrap' : '1';
   } else if (wave) {
@@ -106,7 +111,15 @@ for (const rejection of rejectHost ? ['missing', 'mixed', 'mismatched'] : ['']) 
   assert.equal(result.status, 0);
   assert.equal(summary.windows, ble || wave || rejectHost || restartTest ? 1 : 2);
   assert.equal(summary.visible, false);
-  if (ble) {
+  if (sequence) {
+    assert.equal(summary.scenario, scenario);
+    assert.equal(summary.ok, true);
+    const events = readFileSync(join(resources, 'backend/events.txt'), 'utf8').trim().split(/\r?\n/);
+    assert.equal(events[0], 'sequence-fixture-abi1');
+    for (const step of ['open', 'start', 'stop', 'close']) assert.equal(events.filter(x => x === step).length, 1);
+    assert.ok(!events.some(e => e.startsWith('unexpected:')));
+    assert.deepEqual(events.filter(e => e.startsWith('set:')), Array.from({ length: summary.writes }, (_, i) => i % 2 ? 'set:24' : 'set:23'));
+  } else if (ble) {
     assert.equal(summary.ok, true);
     assert.ok(summary.staleChecks > 0 && summary.recovered && summary.downMs >= 0);
     assert.equal(summary.legacy.draftImports, 1);

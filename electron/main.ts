@@ -156,6 +156,9 @@ function mapSample(value: unknown, sequence: number): TelemetrySample {
 function mapState(value: unknown): AppState {
   const state = record(value) as unknown as ApiState;
   const fault = state.fault;
+  const faultCode = fault == null ? null
+    : fault.includes('写入未确认') ? 'WRITE_UNCONFIRMED'
+      : fault.includes('保护') ? 'DP200_PROTECTION' : 'FAULT';
   // A single confirmed emergency OFF is not a running acquisition. Do not
   // re-enable controls or re-read configuration on this transient readback.
   const hasTelemetry = state.hasTelemetry && !(state.rustTools && state.offReadbackOnly);
@@ -169,7 +172,7 @@ function mapState(value: unknown): AppState {
       deviceName: state.model,
       detail: fault ?? detail ?? (state.isConnected ? `${state.transport ?? '设备'} · ${sourceLabels[state.sourceKind]}` : state.sourceKind === 'none' ? '当前没有活动设备会话。' : sourceLabels[state.sourceKind]),
     },
-    fault: fault ? { active: true, code: 'FAULT', message: fault, occurredAt: null } : { active: false, code: null, message: null, occurredAt: null },
+    fault: fault ? { active: true, code: faultCode, message: fault, occurredAt: null } : { active: false, code: null, message: null, occurredAt: null },
     outputEnabled: state.outputOn,
     setpoint: state.voltageSetpoint == null || state.currentSetpoint == null ? null : { voltageV: state.voltageSetpoint, currentLimitA: state.currentSetpoint },
     protections: state.limits ? { ovpV: state.limits.ovp, ocpA: state.limits.ocp, oppW: state.limits.opp, otpC: null } : null,

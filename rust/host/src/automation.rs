@@ -370,12 +370,31 @@ impl Run {
     }
     // Keep authored names out of the event history. A hold is not an SDK
     // confirmation; an already matching target does not need a write either.
-    pub fn point_event(&self, step: &Advance, started: Instant) -> String {
-        let label = match self.plan.program {
+    pub fn running_status(&self) -> &'static str {
+        if matches!(self.plan.program, Program::Timer(_)) {
+            "定时运行中"
+        } else {
+            "运行中"
+        }
+    }
+    pub fn step_label(&self) -> String {
+        match self.plan.program {
             Program::Sequence(..) => format!("序列 {}/{}", self.index + 1, self.plan.count),
             Program::Sweep(_) => format!("扫描 {}/{}", self.index + 1, self.plan.count),
             Program::Timer(seconds) => format!("定时 {seconds} s"),
-        };
+        }
+    }
+    #[cfg(test)]
+    pub fn point_event(&self, step: &Advance, started: Instant) -> String {
+        self.point_event_with_verification(step, started, false)
+    }
+    pub fn point_event_with_verification(
+        &self,
+        step: &Advance,
+        started: Instant,
+        verified: bool,
+    ) -> String {
+        let label = self.step_label();
         let Some(target) = step.target else {
             return format!("{label} · 保持，无写入");
         };
@@ -390,8 +409,9 @@ impl Run {
                 started.elapsed().as_secs_f64() * 1000.
             )
         };
+        let verification = if verified { " · 只读复核" } else { "" };
         format!(
-            "{label} · 已确认设定 {} V / {} A · 输出{output}{timing}",
+            "{label} · 已确认设定 {} V / {} A · 输出{output}{timing}{verification}",
             target.voltage, target.current
         )
     }

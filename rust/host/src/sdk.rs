@@ -388,6 +388,51 @@ fn target(
     ensure(mv <= 30000 && mv <= now.max && ma <= 10000 && (!on || mv * ma <= 200_000_000))?;
     Ok((on, mv, ma))
 }
+#[derive(Clone, Copy, Debug)]
+enum AutomationFailure {
+    WriteAck(i32),
+    Read(i32),
+    ReadBusy(i32),
+    OldValue { mv: u32, ma: u32, on: bool },
+    Mismatch { mv: u32, ma: u32, on: bool },
+    Protection(u32),
+    Invalid(&'static str),
+    MeterChanged,
+}
+impl AutomationFailure {
+    fn message(self) -> String {
+        match self {
+            Self::WriteAck(code) => format!("写入 SDK {code}，结果未知；未重发"),
+            Self::Read(code) => format!("SDK 写入已 ACK，但直接回读失败（SDK {code}）；未重发"),
+            Self::ReadBusy(code) => {
+                format!("SDK 写入已 ACK，但唯一一次只读复核仍忙（SDK {code}）；未重发")
+            }
+            Self::OldValue { mv, ma, on } => format!(
+                "SDK 写入已 ACK，但只读复核仍为 {mv} mV / {ma} mA / 输出{}；未重发",
+                if on { "开" } else { "关" }
+            ),
+            Self::Mismatch { mv, ma, on } => format!(
+                "SDK 写入已 ACK，但回读为 {mv} mV / {ma} mA / 输出{}，不是目标；未重发",
+                if on { "开" } else { "关" }
+            ),
+            Self::Protection(code) => format!("设备回读保护状态 {code}；未重发，请核对面板"),
+            Self::Invalid(reason) => format!("设备回读无效（{reason}）；未重发"),
+            Self::MeterChanged => "直接回读时设备量程或配置组发生变化；未重发".into(),
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutomationOutcome {
+    Confirmed { started: Instant, verified: bool },
+    VerifyPending,
+}
+#[derive(Clone, Copy, Debug)]
+struct PendingAutomation {
+    before: Meter,
+    wanted: (bool, u32, u32),
+    started: Instant,
+    verify_at: Instant,
+}
 pub struct Session {
     api: Api,
     interlock: http::Interlock,
@@ -410,6 +455,8 @@ pub struct Session {
     updated: Instant,
     baselines: HashMap<String, (String, Value)>,
     pub uncertain: bool,
+    pending_automation: Option<PendingAutomation>,
+    automation_failure: Option<AutomationFailure>,
     // An explicitly requested OFF can be read back while monitoring is
     // paused. It is never a reason to enable edits or restart acquisition.
     verified_off: bool,
@@ -468,6 +515,8 @@ impl Session {
             updated: Instant::now(),
             baselines: HashMap::new(),
             uncertain: false,
+            pending_automation: None,
+            automation_failure: None,
             verified_off: false,
         }
     }
@@ -554,7 +603,7 @@ impl Session {
         &mut self,
         expected: automation::Output,
         next: automation::Output,
-    ) -> Result<Instant> {
+    ) -> Result<AutomationOutcome> {
         check(self.ready() && !self.uncertain && self.meter.fault == 0)?;
         let before = self.read()?;
         check(
@@ -562,7 +611,171 @@ impl Session {
                 && before.settings() == expected.units(before.max)?
                 && self.meter.settings() == before.settings(),
         )?;
-        self.commit(before, next.units(before.max)?, false, false)
+        let wanted = next.units(before.max)?;
+        if before.settings() == wanted {
+            self.accept(before);
+            return Ok(AutomationOutcome::Confirmed {
+                started: Instant::now(),
+                verified: false,
+            });
+        }
+        self.interlock.writable(false)?;
+        let started = Instant::now();
+        self.uncertain = true;
+        self.pending_automation = None;
+        self.automation_failure = None;
+        // There is exactly one physical write. A failed ACK is never retried;
+        // only a successful ACK can earn one bounded, read-only confirmation.
+        let code = unsafe {
+            (self.api.set_output)(self.handle, wanted.0 as u32, wanted.1, wanted.2, 0, TIMEOUT)
+        };
+        if code != 0 {
+            self.automation_failure = Some(AutomationFailure::WriteAck(code));
+            self.check_device("设置输出", code)?;
+            return Err(DEVICE);
+        }
+        match self.read_with_timeout(TIMEOUT, false) {
+            Ok(after) => self.first_automation_readback(before, wanted, started, after),
+            Err(monitor::ReadIssue::Sdk(-3 | -7)) => {
+                self.defer_automation_verification(before, wanted, started);
+                Ok(AutomationOutcome::VerifyPending)
+            }
+            Err(monitor::ReadIssue::Sdk(monitor::DISCONNECTED)) => {
+                self.disconnected.set(Some("自动化写入回读"));
+                self.automation_failure = Some(AutomationFailure::Read(monitor::DISCONNECTED));
+                Err(DEVICE)
+            }
+            Err(monitor::ReadIssue::Sdk(code)) => {
+                self.automation_failure = Some(AutomationFailure::Read(code));
+                Err(DEVICE)
+            }
+            Err(monitor::ReadIssue::Invalid(reason)) => {
+                self.automation_failure = Some(AutomationFailure::Invalid(reason));
+                Err(DEVICE)
+            }
+        }
+    }
+    fn defer_automation_verification(
+        &mut self,
+        before: Meter,
+        wanted: (bool, u32, u32),
+        started: Instant,
+    ) {
+        self.pending_automation = Some(PendingAutomation {
+            before,
+            wanted,
+            started,
+            verify_at: Instant::now() + Duration::from_millis(200),
+        });
+    }
+    fn first_automation_readback(
+        &mut self,
+        before: Meter,
+        wanted: (bool, u32, u32),
+        started: Instant,
+        after: Meter,
+    ) -> Result<AutomationOutcome> {
+        if after.fault != 0 {
+            self.accept(after);
+            self.automation_failure = Some(AutomationFailure::Protection(after.fault));
+            return Err(DEVICE);
+        }
+        if after.max != before.max
+            || after.group != before.group
+            || (after.stamp > 0 && after.stamp < before.stamp)
+        {
+            self.accept(after);
+            self.automation_failure = Some(AutomationFailure::MeterChanged);
+            return Err(DEVICE);
+        }
+        if after.settings() == wanted {
+            self.accept(after);
+            self.uncertain = false;
+            return Ok(AutomationOutcome::Confirmed {
+                started,
+                verified: false,
+            });
+        }
+        self.accept(after);
+        if after.settings() == before.settings() {
+            self.defer_automation_verification(before, wanted, started);
+            return Ok(AutomationOutcome::VerifyPending);
+        }
+        self.automation_failure = Some(AutomationFailure::Mismatch {
+            mv: after.mv,
+            ma: after.ma,
+            on: after.on(),
+        });
+        Err(DEVICE)
+    }
+    pub fn automation_verifying(&self) -> bool {
+        self.pending_automation.is_some()
+    }
+    pub fn cancel_automation_verification(&mut self) {
+        self.pending_automation = None;
+    }
+    pub fn automation_failure(&self) -> Option<String> {
+        self.automation_failure.map(AutomationFailure::message)
+    }
+    // A pending verification is a separate read-only transaction. The API is
+    // never called until its 200 ms due time, and interlock takeover leaves it
+    // intact until the emergency/stop owner cancels the run.
+    pub fn verify_automation(&mut self) -> Result<AutomationOutcome> {
+        let pending = self.pending_automation.ok_or(DEVICE)?;
+        if Instant::now() < pending.verify_at || self.interlock.writable(false).is_err() {
+            return Ok(AutomationOutcome::VerifyPending);
+        }
+        self.pending_automation = None; // At most one follow-up read, even on error.
+        match self.read_with_timeout(TIMEOUT, false) {
+            Ok(after) => {
+                if after.fault != 0 {
+                    self.accept(after);
+                    self.automation_failure = Some(AutomationFailure::Protection(after.fault));
+                } else if after.max != pending.before.max
+                    || after.group != pending.before.group
+                    || (after.stamp > 0 && after.stamp < pending.before.stamp)
+                {
+                    self.accept(after);
+                    self.automation_failure = Some(AutomationFailure::MeterChanged);
+                } else if after.settings() == pending.wanted {
+                    self.accept(after);
+                    self.uncertain = false;
+                    self.automation_failure = None;
+                    return Ok(AutomationOutcome::Confirmed {
+                        started: pending.started,
+                        verified: true,
+                    });
+                } else if after.settings() == pending.before.settings() {
+                    self.accept(after);
+                    self.automation_failure = Some(AutomationFailure::OldValue {
+                        mv: after.mv,
+                        ma: after.ma,
+                        on: after.on(),
+                    });
+                } else {
+                    self.accept(after);
+                    self.automation_failure = Some(AutomationFailure::Mismatch {
+                        mv: after.mv,
+                        ma: after.ma,
+                        on: after.on(),
+                    });
+                }
+            }
+            Err(monitor::ReadIssue::Sdk(code @ (-3 | -7))) => {
+                self.automation_failure = Some(AutomationFailure::ReadBusy(code));
+            }
+            Err(monitor::ReadIssue::Sdk(monitor::DISCONNECTED)) => {
+                self.disconnected.set(Some("自动化只读复核"));
+                self.automation_failure = Some(AutomationFailure::Read(monitor::DISCONNECTED));
+            }
+            Err(monitor::ReadIssue::Sdk(code)) => {
+                self.automation_failure = Some(AutomationFailure::Read(code));
+            }
+            Err(monitor::ReadIssue::Invalid(reason)) => {
+                self.automation_failure = Some(AutomationFailure::Invalid(reason));
+            }
+        }
+        Err(DEVICE)
     }
     fn commit(
         &mut self,
@@ -1637,16 +1850,23 @@ pub(crate) mod tests {
                 s.mismatch = mismatch;
             });
             let initial = d.meter.output();
-            assert_eq!(
-                d.automation(
-                    initial,
-                    automation::Output {
-                        on: true,
-                        ..initial
-                    }
-                ),
-                Err(DEVICE)
+            let result = d.automation(
+                initial,
+                automation::Output {
+                    on: true,
+                    ..initial
+                },
             );
+            if ack == 0 && mismatch {
+                // A successful ACK with an old readback gets exactly one
+                // bounded read-only check. It must still fail if the old value
+                // persists, and must never cause a second write.
+                assert_eq!(result, Ok(AutomationOutcome::VerifyPending));
+                std::thread::sleep(Duration::from_millis(210));
+                assert_eq!(d.verify_automation(), Err(DEVICE));
+            } else {
+                assert_eq!(result, Err(DEVICE));
+            }
             assert!(d.uncertain);
             assert!(d.startup().is_err());
             assert!(d.edit(Some(true), None).is_err());
