@@ -1,14 +1,5 @@
-# .NET build output
-bin/
-obj/
-[Bb]in/
-[Oo]bj/
-
 # Local build/test artifacts
 TempPowerSupplyStudio-*/
-*.user
-*.suo
-.vs/
 
 # Local runtime data and logs
 recordings/
@@ -28,7 +19,6 @@ electron/out/
 electron/.vite/
 electron/release/
 electron/artifacts/
-bin/Release/publish/
 
 # Optional Rust replay accelerator
 /rust/replay/target/

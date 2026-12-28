@@ -10,7 +10,7 @@ const require = createRequire(import.meta.url);
 
 test('all Windows and skill entry points use the Rust packager', () => {
   const { scripts, build } = require('../package.json');
-  assert.doesNotMatch(JSON.stringify({ scripts, build }), /net10|dotnet|pyinstaller|publish-net/i);
+  assert.doesNotMatch(JSON.stringify({ scripts, build }), /dotnet|msbuild|pyinstaller|publish-net/i);
   assert.equal(build.afterPack, 'build/package-rust.cjs');
   assert.equal(scripts['build:skill'], 'npm run publish:host');
   assert.equal(scripts['publish:host'], 'node build/package-rust.cjs --host');

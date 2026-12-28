@@ -1,6 +1,6 @@
 # Power Supply Studio
 
-面向 Windows 的 DP200 上位机软件。**Electron 是唯一桌面客户端，[Rust M6](rust/host/README.md) 是唯一后端**，随包提供 [Rust CLI](rust/cli/README.md)。历史源码仅供参考，不是构建、发布或故障恢复路径。
+面向 Windows 的 DP200 上位机软件。**Electron 是唯一桌面客户端，[Rust M6](rust/host/README.md) 是唯一后端**，随包提供 [Rust CLI](rust/cli/README.md)。当前构建、发布和故障恢复只使用 Electron 与 Rust 路径。
 
 - **Electron 桌面客户端**（`electron/`）：Electron + React + TypeScript，提供仪表盘、交互式波形、触发、自动化、设备和系统页面，以及液态玻璃风格界面和非线性动效。
 - **Rust M6 宿主**（`rust/host/`）：通过官方 `AtkDpNative.dll` 访问 BLE 和 USB HID，负责遥测、输出与保护控制、仿真、触发、自动化、录制/回放和本机 API。
