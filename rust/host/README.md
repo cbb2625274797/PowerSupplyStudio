@@ -15,7 +15,7 @@
 - **升级**：优先读取 Rust 设置。首次读取 .NET 设置时，兼容 `CaptureCondition` 省略的上限、持续时间、启用标志。这些默认值只在导入旧文件时生效，HTTP 校验不变。旧值不合法时按项目记录回退，电压/电流无效的快捷预设保持禁用；有修复的首次导入不在退出时自动落盘。主动保存采集设置、程序、触发或预设会在 Rust 目录建立完整的偏好快照，包含已修复项；之后不再重读旧设置，更不会改写旧文件。加载普通旧序列文件的可选步骤字段与读取旧默认序列一致，缺少输出意味着保持，绝不默认开启。
 - **保存**：所有整份配置写入（含刷新率、程序、触发和预设）先在锁内核对读取时的源文件，落盘前再次核对。首次读取失败或源文件无法复核时返回 409 `settings_unreadable`，其他实例修改后返回 409 `settings_changed`，不覆盖冲突文件。在安全退出后核对并备份设置，然后重新打开客户端。设置保存时故障不会触发设备写入重试。如果监控参数已确认改变但之后本地提交失败，返回 409 `refresh_not_saved`，本次会话显示已应用的档位，不声称已保存。随后保存其他项目或退出不会顺带写入此前保存失败的档位。外部编辑器和旧客户端不共享锁，仍不要同时修改设置。
 - **仿真与日志**：手动设定、输出、负载、限值和快捷预设的确认日志来自已验证的仿真状态，不打印标识、文件内容或用户输入的名称，不逐采样刷屏。
-- **依赖边界**：发行包不部署 CoreCLR/WPF，不启动 .NET 或 Python 子进程；官方硬件 DLL 仍是独立组件，随附 .NET、HidSharp 等许可，并非供应商库也重写为 Rust。
+- **依赖边界**：发行包不部署 CoreCLR/WPF，不启动 .NET 或 Python 子进程；DP200 通信 DLL 仍是独立组件，随附 .NET、HidSharp 等许可，并非供应商库也重写为 Rust。
 
 ## 迁移 5：连接响应、按页订阅、长窗口和原生客户端
 
@@ -47,7 +47,7 @@
 ## 接口与硬件边界
 
 - 复用 [OpenAPI 1.4.0](../../Api/openapi.json) 和本机客户端。HTTP 仅监听随机回环端口；设备命令与诊断进入同一个串行执行队列。紧急关断单独排队，同样要匹配当前会话并核实关断结果。不要记录或复制启动管道中的凭据。
-- BLE 与 USB HID 均通过官方 Windows x64 `AtkDpNative.dll`（ABI 1）访问。不是 .NET 版的 WinRT BLE 路径。不支持原始 GATT/帧浏览与任意写入；蓝牙改名、直接启用设备预设组仅限 USB HID。设备诊断、仿真负载与日志工具在 Electron 中使用，不需 WPF。
+- BLE 与 USB HID 均通过 Windows x64 `AtkDpNative.dll`（ABI 1）访问。不是 .NET 版的 WinRT BLE 路径。不支持原始 GATT/帧浏览与任意写入；蓝牙改名、直接启用设备预设组仅限 USB HID。设备诊断、仿真负载与日志工具在 Electron 中使用，不需 WPF。
 - 设置、预设、统计、输出等事务要求匹配会话，按操作核验版本、状态和读回。结果未知时不重发。等待数据不会自动重连、恢复输出或重放旧自动化步骤。若已提示操作未确认，应先核对设备面板。
 - 暂停采集不代表输出已关闭，也不阻止显式紧急关断。成功关断的一次性直接读回可短暂标记为 `offReadbackOnly`，不代表采集已恢复，不能用于开启输出或启动自动化。
 
@@ -138,3 +138,7 @@ node --expose-gc tests/packed-history.bench.mjs 7 webgl  # CPU 缓冲准备；�
 档案基准在每个新宿主中并发轮询状态和档案列表，使用本次实例独享的两条回环连接，分页核验后关闭；不跨实例复用，不重试失败的请求。不要直接与早期逐请求新建连接的耗时相减。
 
 假 SDK 只放在新的临时目录，配合同一份宿主 EXE 的副本使用。不导入真实设备库，不修改发布目录或用户配置。覆盖单次错误、异常仪表/波形、仅波形、静默后恢复、持续失联、监控停滞与重启失败。长测 `intermittent` 在同一 100 Hz 波形会话中第 3、14、48 秒分别注入 -3、-7、-8；这些是测试输入，不是对历史掉线原因的推断。`--switch-stress` 在隐藏的发行包副本中通过真实页面点击切换，约每 500 ms 一次，在相同的时间点附近注入相同读故障，并核对原会话、连续波形游标、零上报丢样及仅一次连接与收尾。Electron 联调另检查每组预设延迟 350 ms 时的状态响应与新波形、切页、配置读取次数、会话与历史 epoch、过期时禁用普通控制、恢复与最终 -4。以上均不能替代真机 BLE 稳定性验证。
+
+## License and third-party scope
+
+Original project content is licensed under [Apache-2.0](../../LICENSE). See [NOTICE](../../NOTICE), [third-party notices](../../THIRD_PARTY_NOTICES.md) and the [open-source checklist](../../OPEN_SOURCE_CHECKLIST.md). This does not relicense the DP200 SDK or other dependencies. SDK redistribution rights remain unverified; existing release packages were not rebuilt by this documentation change.

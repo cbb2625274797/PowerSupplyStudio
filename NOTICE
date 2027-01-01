@@ -1,0 +1,12 @@
+伏序 VoltHelm
+Copyright 2026-2027 cbb and VoltHelm contributors.
+
+The original project code, documentation and original application resources
+are licensed under the Apache License, Version 2.0. See LICENSE.
+
+Third-party components retain their original copyright and license terms.
+See THIRD_PARTY_NOTICES.md and native/licenses/ for attribution and scope.
+The project license does not relicense the DP200 communication SDK binary.
+
+Product and component names are used for identification and attribution;
+no endorsement by their respective owners is implied.

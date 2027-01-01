@@ -42,3 +42,7 @@ node electron/tests/rust-cli-compat.check.mjs $dir $client --simulation-stress
 `--simulation-stress` 只针对临时副本中的内置仿真会话。它连续交替开关 400 次，每次均由客户端独立读回，不自动重试。实时仿真使用会话的同步状态，硬件和回放的确认规则不变。
 
 这项检查不测物理通信速度。
+
+## License and third-party scope
+
+Original project content is licensed under [Apache-2.0](../../LICENSE). See [NOTICE](../../NOTICE), [third-party notices](../../THIRD_PARTY_NOTICES.md) and the [open-source checklist](../../OPEN_SOURCE_CHECKLIST.md). This does not relicense the DP200 SDK or other dependencies. SDK redistribution rights remain unverified; existing release packages were not rebuilt by this documentation change.

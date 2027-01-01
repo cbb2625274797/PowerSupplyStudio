@@ -1,9 +1,11 @@
 # 伏序 VoltHelm
 
+源码许可：[Apache-2.0](LICENSE) · [项目归属](NOTICE) · [第三方说明](THIRD_PARTY_NOTICES.md) · [开源检查清单](OPEN_SOURCE_CHECKLIST.md)
+
 面向 Windows 的 DP200 上位机软件。**Electron 是唯一桌面客户端，[Rust M6](rust/host/README.md) 是唯一后端**，随包提供 [Rust CLI](rust/cli/README.md)。当前构建、发布和故障恢复只使用 Electron 与 Rust 路径。
 
 - **Electron 桌面客户端**（`electron/`）：Electron + React + TypeScript，提供仪表盘、交互式波形、触发、自动化、设备和系统页面，以及液态玻璃风格界面和非线性动效。
-- **Rust M6 宿主**（`rust/host/`）：通过官方 `AtkDpNative.dll` 访问 BLE 和 USB HID，负责遥测、输出与保护控制、仿真、触发、自动化、录制/回放和本机 API。
+- **Rust M6 宿主**（`rust/host/`）：通过 DP200 通信库 `AtkDpNative.dll` 访问 BLE 和 USB HID，负责遥测、输出与保护控制、仿真、触发、自动化、录制/回放和本机 API。
 
 Electron 不直接访问 BLE 或 USB HID。设备会话和写入事务由Rust 宿主独占；Electron 主进程通过受保护的本地回环桥接与宿主通信，渲染进程只拿到白名单内的类型化 IPC 接口。
 
@@ -12,9 +14,9 @@ Electron 不直接访问 BLE 或 USB HID。设备会话和写入事务由Rust �
 ## 功能特性
 
 - **仪表盘**：显示电压、电流、功率、板载温度、累计能量（Wh）和容量（Ah），并列出输出状态、CV/CC 模式、故障与保护限值。分轨趋势最多显示最近 60 秒。支持设定值调节、输出开关、待机、本地快捷预设、录制和紧急停止。
-- **实时刷新与布局**：渲染层以约 30 Hz 拉取增量遥测样本，波形和仪表盘数值保持实时更新；左侧导航栏可像任务管理器一样收起为图标栏（状态保存在本地），波形页采用满高布局让示波器占据主要空间，右上角只保留连接状态与刷新按钮。
+- **实时刷新与布局**：渲染层以约 30 Hz 拉取增量遥测样本，波形和仪表盘数值保持实时更新；左侧导航栏可像任务管理器一样收起为图标栏（状态保存在本地），波形页采用满高布局让曲线区域占据主要空间，右上角只保留连接状态与刷新按钮。
 - **液态玻璃与非线性动效**：全局半透明磨砂玻璃材质、镜面高光边框、静态面板高光与缓慢漂移的背景光晕；切页与卡片分批错落入场；侧栏选中项滑动高亮；按钮弹簧按压与扫光、输入聚焦光晕、状态点呼吸与录制脉冲、Toast 弹簧入场和计时进度条等，并完整支持 `prefers-reduced-motion`。
-- **多通道示波器（波形页）**：
+- **多通道分析（波形页）**：
   - 电压、电流、功率、温度、能量（Wh）、容量（Ah）六个通道，可独立显隐。
   - 500 ms 到 1 h 共 12 档时基。
   - 滚轮以鼠标位置为锚点缩放时基，带非线性缩放动画和缩放指示。
@@ -99,7 +101,7 @@ PowerSupplyStudio/
 - 便携版：将 `VoltHelm-1.0.5-Rust-x64.zip` **完整解压到新目录**，再运行根目录的 EXE，勿解压覆盖旧版。
 - 安装版：`VoltHelm-1.0.5-Rust-x64-Setup.exe`。安装完成后不自动启动。升级安装前请核对设备面板并安全退出旧客户端。
 
-正常启动会开始设备发现，可能自动连接唯一精确匹配的 BLE 设备。要禁用硬件，请使用 `& '.\VoltHelm.exe' --no-hardware`。断开或退出不等于关断输出。官方 SDK 及第三方许可随包保留。
+正常启动会开始设备发现，可能自动连接唯一精确匹配的 BLE 设备。要禁用硬件，请使用 `& '.\VoltHelm.exe' --no-hardware`。断开或退出不等于关断输出。SDK 随附的第三方许可予以保留；SDK 自身再分发授权仍待核实，见 [第三方说明](THIRD_PARTY_NOTICES.md)。
 
 ### 2. 单独发布 Rust 宿主和随包 CLI
 
@@ -246,7 +248,7 @@ npm run package:win:rust
 ## 源码提交与发布文件
 
 - Git 中保留应用源码、OpenAPI 文档、离线验证项目、`package-lock.json` 和必要的图标资源。`electron/build/icon.ico` 用于 Electron 打包，`electron/renderer/public/icon.svg` 供渲染界面使用，它们不是临时构建产物。
-- `.gitignore` 已排除 .NET 的 `bin/obj`、Electron 的 `node_modules/out/release`、日志、录制数据和本地环境覆盖文件。安装包和免安装目录不加入源码提交。
+- 忽略规则已排除 Electron 的 node_modules/out/dist/release/artifacts、Rust 宿主和 CLI 的 target、日志、录制/采集数据、本地环境覆盖文件及根目录快捷方式。安装包和免安装目录不加入源码提交。
 - 不要把 `%LOCALAPPDATA%\PowerSupplyStudio\` 中的设置、录制、触发采集或任何 API 令牌复制进仓库。分享截图和诊断信息前，也应检查是否含有本机路径、设备地址或其他不宜公开的信息。
 - 提交前检查：
 
@@ -258,4 +260,19 @@ git status --short
 
 ## 许可证
 
-当前仓库未包含 `LICENSE` 文件。在补充明确的开源许可证之前，默认保留所有权利；如需以特定许可证发布，请在仓库根目录添加对应的 `LICENSE` 文件。
+本项目有权许可的原创源码、文档与原创应用资源，除另有声明外，采用 **Apache License 2.0**，全文见 [LICENSE](LICENSE)，版权归属见 [NOTICE](NOTICE)。允许按条款使用、修改和商业分发，并不要求下游必须公开修改源码；分发时应保留许可证及适用版权/通知，并按条款说明修改。
+
+**第三方边界：** `native/AtkDpNative.dll` 等第三方组件不因本声明改用 Apache-2.0，继续受自身许可约束。当前 SDK 的完整再分发授权尚待确认，不应把本项目许可证当作 DLL 的授权证明。详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+项目名称和第三方产品名称的使用不表示取得商标授权或厂商背书。仓库外宣传视频、配音、封面与原素材不在本源码许可的自动授权范围内。
+
+## 分支、贡献与安全反馈
+
+- **`main`：最新版。** 新功能和维护以它为准。
+- **`backup/*`：旧版备份。** 历史参考，不作为默认发行或开发入口。
+- 普通问题和贡献使用当前仓库 Issues / Pull Requests，见 [CONTRIBUTING.md](CONTRIBUTING.md)。当前在 Gitea 托管，不编造尚未提供的 GitHub 镜像链接。
+- 安全问题见 [SECURITY.md](SECURITY.md)。暂不公开邮箱；公开 Issue 只作初始联系，不贴令牌或敏感漏洞细节。
+
+## 开源与发布状态
+
+**许可证声明就绪不等于完整发行包已完成授权和安全审查。** [开源检查清单](OPEN_SOURCE_CHECKLIST.md) 记录 SDK 来源授权、依赖公告、发行包完整许可、私密安全报告渠道和外部下载入口等待办。本次仅补充文档和 license 元数据，不升级依赖、不重打包旧安装包，也不代表真机或完整安全验证通过。
