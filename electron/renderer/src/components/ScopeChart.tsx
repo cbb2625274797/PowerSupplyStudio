@@ -92,11 +92,12 @@ const PLOT_LEFT = 16;
 const PLOT_RIGHT = 16;
 const PLOT_TOP = 14;
 const PLOT_BOTTOM = 34;
-const DIRECT_FOLLOW_SECONDS = 60;
+const ROLLING_CACHE_SECONDS = 60;
 const GLOW_MAX_COLUMNS = 720;
 const ZOOM_DURATION = 260;
 const LAYOUT_DURATION = 240;
-const LIVE_EDGE_DURATION = 480;
+const LIVE_EDGE_MIN_MS = 96;
+const LIVE_EDGE_MAX_MS = 300;
 const META_UPDATE_INTERVAL = 180;
 const LIMIT_LINE_COLOR = 'rgba(255, 113, 124, 0.9)';
 
@@ -267,6 +268,11 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
     let reducedMotion = reducedMotionQuery.matches;
     const onReducedMotionChange = (event: MediaQueryListEvent) => {
       reducedMotion = event.matches;
+      if (reducedMotion && endAnim) {
+        displayEnd = endAnim.to;
+        endAnim = null;
+        scheduleDraw();
+      }
     };
     reducedMotionQuery.addEventListener?.('change', onReducedMotionChange);
 
@@ -489,9 +495,17 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
       zoomTo(TIME_BASES[nextIndex], 0.5);
     }
 
-    function setSamples(nextInput: TelemetrySeries): void {
+    // Rebase on the presentation clock, not the last painted frame. Several
+    // deliveries can arrive before RAF; they must not restart a stalled tween.
+    function advanceLiveEdge(now: number): void {
+      if (!endAnim) return;
+      const t = clamp((now - endAnim.startedAt) / endAnim.duration, 0, 1);
+      displayEnd = t === 1 ? endAnim.to : endAnim.from + (endAnim.to - endAnim.from) * t;
+      if (t === 1) endAnim = null;
+    }
+
+    function setSamples(nextInput: TelemetrySeries, reset: boolean): void {
       const previousSamples = samples;
-      const hadSamples = previousSamples.length > 0;
       const previousLatest = previousSamples.length ? previousSamples.at(-1)!.sampledAt! : null;
       const next = prepareSamples(nextInput, previousSamples);
       if (paused) {
@@ -512,18 +526,23 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
         scheduleDraw();
         return;
       }
-      // A GPU frame can show the whole batch immediately. Repeatedly restarting
-      // the live-edge easing otherwise leaves even a short view behind the data.
-      const followDirectly = !propsRef.current.smoothScroll || gpu.available || targetWindow >= DIRECT_FOLLOW_SECONDS;
-      if (followDirectly || reducedMotion || !hadSamples || previousLatest == null || latest < displayEnd || latest - displayEnd > 8000) {
+      const now = performance.now();
+      advanceLiveEdge(now);
+      const gap = latest - displayEnd;
+      // Skip imperceptible shifts of dense Canvas strips (e.g. three samples
+      // on a 5-minute 4K chart). GL shifts raw buffers via the time uniform.
+      const subpixelStrip = !gpu.available && targetWindow >= ROLLING_CACHE_SECONDS
+        && gap / (targetWindow * 1000) * plotGeometry().w * (window.devicePixelRatio || 1) < 0.35;
+      if (!propsRef.current.smoothScroll || reducedMotion || reset || previousLatest == null
+        || latest < previousLatest || gap > 8000 || gap <= 0 || subpixelStrip) {
         displayEnd = latest;
         endAnim = null;
-      } else if (latest > displayEnd + 1) {
+      } else if (latest !== previousLatest) {
+        // Follow the batch cadence with a bounded lag, never extrapolating
+        // past a measured sample. Linear motion avoids pulsing on every batch.
         endAnim = {
-          from: displayEnd,
-          to: latest,
-          startedAt: performance.now(),
-          duration: LIVE_EDGE_DURATION,
+          from: displayEnd, to: latest, startedAt: now,
+          duration: clamp(latest - previousLatest, LIVE_EDGE_MIN_MS, LIVE_EDGE_MAX_MS),
         };
       }
       scheduleDraw();
@@ -535,7 +554,7 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
       if (nextPaused) {
         paused = true;
         pausedSamples = freezeView(samples);
-        pausedEnd = latestTime();
+        pausedEnd = samples.length ? displayEnd : null;
         offset = 0;
         endAnim = null;
       } else {
@@ -590,7 +609,9 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
         history.reset();
         scheduleDraw();
       }
-      if (previous.samples !== next.samples) setSamples(next.samples);
+      if (previous.samples !== next.samples || previous.sampleEpoch !== next.sampleEpoch) {
+        setSamples(next.samples, previous.sampleEpoch !== next.sampleEpoch);
+      }
       if (previous.smoothScroll && !next.smoothScroll && endAnim) {
         displayEnd = latestTime() ?? endAnim.to;
         endAnim = null;
@@ -639,8 +660,8 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
     function tick(now: number): void {
       rafId = null;
       if (disposed) return;
-      // GL is event-driven: render batches and gestures at the next refresh,
-      // without spinning between them. Keep the Canvas fallback and idle sweep capped.
+      // GL follows refresh during a live-edge transition or gesture and stops
+      // once settled. Keep the Canvas fallback and idle sweep capped.
       if (wavePending && (!painted || now - lastDrawAt >= 30 || (painted.frames.length > 0 && gpu.available))) {
         wavePending = false;
         lastDrawAt = now;
@@ -827,7 +848,7 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
           if (!paused) {
             paused = true;
             pausedSamples = freezeView(samples);
-            pausedEnd = latestTime() ?? displayEnd;
+            pausedEnd = displayEnd;
             offset = 0;
             endAnim = null;
             dragStartOffset = 0;
@@ -1488,16 +1509,8 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
         }
       }
       if (!paused && endAnim) {
-        const t = endAnim.duration <= 0 ? 1 : clamp((now - endAnim.startedAt) / endAnim.duration, 0, 1);
-        displayEnd = t >= 1 ? endAnim.to : endAnim.from + (endAnim.to - endAnim.from) * easeOutCubic(t);
-        if (t >= 1) {
-          displayEnd = endAnim.to;
-          endAnim = null;
-        } else {
-          animating = true;
-        }
-      } else if (paused) {
-        endAnim = null;
+        advanceLiveEdge(now);
+        if (endAnim) animating = true;
       }
 
       const plot = plotGeometry();
@@ -1537,7 +1550,7 @@ export const ScopeChart = forwardRef<ScopeChartHandle, ScopeChartProps>(function
 
       const timeSpan = Math.max(1, viewEnd - viewStart);
       const columns = Math.max(8, Math.round(plot.w * scaleX));
-      const rolling = currentWindow >= DIRECT_FOLLOW_SECONDS && !zoomAnim && range > 1500;
+      const rolling = currentWindow >= ROLLING_CACHE_SECONDS && !zoomAnim && range > 1500;
       const traceView: ScopeTraceView = {
         samples: arr, first, end, startMs: viewStart, spanMs: timeSpan, columns,
         channels: visibleDefs, statistics: enabledStatistics, rolling,

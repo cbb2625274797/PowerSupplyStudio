@@ -393,6 +393,8 @@ enum AutomationFailure {
     WriteAck(i32),
     Read(i32),
     ReadBusy(i32),
+    Deadline,
+    Interrupted,
     OldValue { mv: u32, ma: u32, on: bool },
     Mismatch { mv: u32, ma: u32, on: bool },
     Protection(u32),
@@ -404,6 +406,8 @@ impl AutomationFailure {
         match self {
             Self::WriteAck(code) => format!("写入 SDK {code}，结果未知；未重发"),
             Self::Read(code) => format!("SDK 写入已 ACK，但直接回读失败（SDK {code}）；未重发"),
+            Self::Interrupted => "写入确认被关断接管；未重发，请核对面板".into(),
+            Self::Deadline => "SDK 写入已 ACK，但确认已超时；未重发，请核对面板".into(),
             Self::ReadBusy(code) => {
                 format!("SDK 写入已 ACK，但唯一一次只读复核仍忙（SDK {code}）；未重发")
             }
@@ -634,79 +638,15 @@ impl Session {
             self.check_device("设置输出", code)?;
             return Err(DEVICE);
         }
-        match self.read_with_timeout(TIMEOUT, false) {
-            Ok(after) => self.first_automation_readback(before, wanted, started, after),
-            Err(monitor::ReadIssue::Sdk(-3 | -7)) => {
-                self.defer_automation_verification(before, wanted, started);
-                Ok(AutomationOutcome::VerifyPending)
-            }
-            Err(monitor::ReadIssue::Sdk(monitor::DISCONNECTED)) => {
-                self.disconnected.set(Some("自动化写入回读"));
-                self.automation_failure = Some(AutomationFailure::Read(monitor::DISCONNECTED));
-                Err(DEVICE)
-            }
-            Err(monitor::ReadIssue::Sdk(code)) => {
-                self.automation_failure = Some(AutomationFailure::Read(code));
-                Err(DEVICE)
-            }
-            Err(monitor::ReadIssue::Invalid(reason)) => {
-                self.automation_failure = Some(AutomationFailure::Invalid(reason));
-                Err(DEVICE)
-            }
-        }
-    }
-    fn defer_automation_verification(
-        &mut self,
-        before: Meter,
-        wanted: (bool, u32, u32),
-        started: Instant,
-    ) {
-        self.pending_automation = Some(PendingAutomation {
-            before,
-            wanted,
-            started,
-            verify_at: Instant::now() + Duration::from_millis(200),
-        });
-    }
-    fn first_automation_readback(
-        &mut self,
-        before: Meter,
-        wanted: (bool, u32, u32),
-        started: Instant,
-        after: Meter,
-    ) -> Result<AutomationOutcome> {
-        if after.fault != 0 {
-            self.accept(after);
-            self.automation_failure = Some(AutomationFailure::Protection(after.fault));
-            return Err(DEVICE);
-        }
-        if after.max != before.max
-            || after.group != before.group
-            || (after.stamp > 0 && after.stamp < before.stamp)
-        {
-            self.accept(after);
-            self.automation_failure = Some(AutomationFailure::MeterChanged);
-            return Err(DEVICE);
-        }
-        if after.settings() == wanted {
-            self.accept(after);
-            self.uncertain = false;
-            return Ok(AutomationOutcome::Confirmed {
+        self.confirm_automation(
+            PendingAutomation {
+                before,
+                wanted,
                 started,
-                verified: false,
-            });
-        }
-        self.accept(after);
-        if after.settings() == before.settings() {
-            self.defer_automation_verification(before, wanted, started);
-            return Ok(AutomationOutcome::VerifyPending);
-        }
-        self.automation_failure = Some(AutomationFailure::Mismatch {
-            mv: after.mv,
-            ma: after.ma,
-            on: after.on(),
-        });
-        Err(DEVICE)
+                verify_at: started,
+            },
+            false,
+        )
     }
     pub fn automation_verifying(&self) -> bool {
         self.pending_automation.is_some()
@@ -717,64 +657,87 @@ impl Session {
     pub fn automation_failure(&self) -> Option<String> {
         self.automation_failure.map(AutomationFailure::message)
     }
-    // A pending verification is a separate read-only transaction. The API is
-    // never called until its 200 ms due time, and interlock takeover leaves it
-    // intact until the emergency/stop owner cancels the run.
     pub fn verify_automation(&mut self) -> Result<AutomationOutcome> {
         let pending = self.pending_automation.ok_or(DEVICE)?;
         if Instant::now() < pending.verify_at || self.interlock.writable(false).is_err() {
             return Ok(AutomationOutcome::VerifyPending);
         }
-        self.pending_automation = None; // At most one follow-up read, even on error.
-        match self.read_with_timeout(TIMEOUT, false) {
-            Ok(after) => {
-                if after.fault != 0 {
+        self.pending_automation = None; // Consume before I/O, even on error.
+        self.confirm_automation(pending, true)
+    }
+    // ACK and both direct reads share one deadline from dispatch. Queue data
+    // can abort the plan but never confirm a write. No owner-thread sleeps.
+    fn confirm_automation(
+        &mut self,
+        mut txn: PendingAutomation,
+        retry_read: bool,
+    ) -> Result<AutomationOutcome> {
+        let deadline = txn.started + Duration::from_millis(TIMEOUT as u64);
+        let budget = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u32;
+        let failure = if budget == 0 {
+            AutomationFailure::Deadline
+        } else if self.interlock.writable(false).is_err() {
+            AutomationFailure::Interrupted
+        } else {
+            let result = self.read_with_timeout(budget.min(monitor::PROBE_TIMEOUT_MS), false);
+            let now = Instant::now();
+            txn.verify_at = now + Duration::from_millis(200);
+            let can_defer = !retry_read && txn.verify_at < deadline;
+            let before = txn.before;
+            match result {
+                Err(monitor::ReadIssue::Sdk(monitor::DISCONNECTED)) => {
+                    self.disconnected.set(Some("自动化写入回读"));
+                    AutomationFailure::Read(monitor::DISCONNECTED)
+                }
+                Err(monitor::ReadIssue::Invalid(reason)) => AutomationFailure::Invalid(reason),
+                Err(monitor::ReadIssue::Sdk(code @ (-3 | -7))) => {
+                    if can_defer {
+                        self.pending_automation = Some(txn);
+                        return Ok(AutomationOutcome::VerifyPending);
+                    }
+                    if retry_read {
+                        AutomationFailure::ReadBusy(code)
+                    } else {
+                        AutomationFailure::Deadline
+                    }
+                }
+                Err(monitor::ReadIssue::Sdk(code)) => AutomationFailure::Read(code),
+                Ok(after) if after.fault != 0 => {
                     self.accept(after);
-                    self.automation_failure = Some(AutomationFailure::Protection(after.fault));
-                } else if after.max != pending.before.max
-                    || after.group != pending.before.group
-                    || (after.stamp > 0 && after.stamp < pending.before.stamp)
-                {
+                    AutomationFailure::Protection(after.fault)
+                }
+                Ok(_) if now >= deadline => AutomationFailure::Deadline,
+                Ok(_) if self.interlock.writable(false).is_err() => AutomationFailure::Interrupted,
+                Ok(after) if after.stamp > 0 && after.stamp < before.stamp => {
+                    AutomationFailure::Invalid("仪表时间戳乱序")
+                }
+                Ok(after) => {
                     self.accept(after);
-                    self.automation_failure = Some(AutomationFailure::MeterChanged);
-                } else if after.settings() == pending.wanted {
-                    self.accept(after);
-                    self.uncertain = false;
-                    self.automation_failure = None;
-                    return Ok(AutomationOutcome::Confirmed {
-                        started: pending.started,
-                        verified: true,
-                    });
-                } else if after.settings() == pending.before.settings() {
-                    self.accept(after);
-                    self.automation_failure = Some(AutomationFailure::OldValue {
-                        mv: after.mv,
-                        ma: after.ma,
-                        on: after.on(),
-                    });
-                } else {
-                    self.accept(after);
-                    self.automation_failure = Some(AutomationFailure::Mismatch {
-                        mv: after.mv,
-                        ma: after.ma,
-                        on: after.on(),
-                    });
+                    let (on, mv, ma) = after.settings();
+                    if after.max != before.max || after.group != before.group {
+                        AutomationFailure::MeterChanged
+                    } else if after.settings() == txn.wanted {
+                        self.uncertain = false;
+                        return Ok(AutomationOutcome::Confirmed {
+                            started: txn.started,
+                            verified: retry_read,
+                        });
+                    } else if after.settings() != before.settings() {
+                        AutomationFailure::Mismatch { mv, ma, on }
+                    } else if can_defer {
+                        self.pending_automation = Some(txn);
+                        return Ok(AutomationOutcome::VerifyPending);
+                    } else if retry_read {
+                        AutomationFailure::OldValue { mv, ma, on }
+                    } else {
+                        AutomationFailure::Deadline
+                    }
                 }
             }
-            Err(monitor::ReadIssue::Sdk(code @ (-3 | -7))) => {
-                self.automation_failure = Some(AutomationFailure::ReadBusy(code));
-            }
-            Err(monitor::ReadIssue::Sdk(monitor::DISCONNECTED)) => {
-                self.disconnected.set(Some("自动化只读复核"));
-                self.automation_failure = Some(AutomationFailure::Read(monitor::DISCONNECTED));
-            }
-            Err(monitor::ReadIssue::Sdk(code)) => {
-                self.automation_failure = Some(AutomationFailure::Read(code));
-            }
-            Err(monitor::ReadIssue::Invalid(reason)) => {
-                self.automation_failure = Some(AutomationFailure::Invalid(reason));
-            }
-        }
+        };
+        self.automation_failure = Some(failure);
         Err(DEVICE)
     }
     fn commit(
@@ -1204,14 +1167,20 @@ pub(crate) mod tests {
         stop_status: i32,
         start_status: i32,
         stale_after_write: bool,
+        next_post_write_error: i32,
+        last_read_budget: u32,
     }
     thread_local! {static DEVICE_STATE:RefCell<DeviceState>=RefCell::default();}
     fn state<T>(f: impl FnOnce(&mut DeviceState) -> T) -> T {
         DEVICE_STATE.with_borrow_mut(f)
     }
-    unsafe extern "C" fn get_meter(_: u64, m: *mut Meter, _: u32) -> i32 {
+    unsafe extern "C" fn get_meter(_: u64, m: *mut Meter, timeout: u32) -> i32 {
         state(|s| {
             s.reads += 1;
+            s.last_read_budget = timeout;
+            if !s.writes.is_empty() && s.next_post_write_error != 0 {
+                return std::mem::take(&mut s.next_post_write_error);
+            }
             if s.disconnect {
                 return -4;
             }
@@ -1841,9 +1810,123 @@ pub(crate) mod tests {
         assert_eq!(d.meter.output(), before);
         assert_eq!(state(|s| s.reads), 6);
     }
+    pub(crate) fn fail_first_readback(code: i32) {
+        state(|s| s.next_post_write_error = code);
+    }
+    pub(crate) fn make_verification_due(d: &mut Session) {
+        d.pending_automation.as_mut().unwrap().verify_at = Instant::now();
+    }
+    fn write_once(d: &mut Session) -> Result<AutomationOutcome> {
+        let initial = d.meter.output();
+        d.automation(
+            initial,
+            automation::Output {
+                on: true,
+                ..initial
+            },
+        )
+    }
+    #[test]
+    fn acknowledged_write_allows_one_bounded_read_after_busy_timeout_or_old_value() {
+        for first in [0, -3, -7] {
+            let mut d = fake();
+            state(|s| s.mismatch = first == 0);
+            fail_first_readback(first);
+            assert_eq!(write_once(&mut d), Ok(AutomationOutcome::VerifyPending));
+            let started = d.pending_automation.unwrap().started;
+            assert!(
+                d.pending_automation.unwrap().verify_at >= started + Duration::from_millis(200)
+            );
+            assert!(d.uncertain && d.automation_verifying());
+            assert_eq!(d.verify_automation(), Ok(AutomationOutcome::VerifyPending));
+            assert!(d.edit(Some(true), None).is_err());
+            assert_eq!(state(|s| (s.reads, s.last_read_budget)), (2, 550));
+            state(|s| s.meter.mode = 1);
+            make_verification_due(&mut d);
+            assert_eq!(
+                d.verify_automation(),
+                Ok(AutomationOutcome::Confirmed {
+                    started,
+                    verified: true
+                })
+            );
+            assert!(d.meter.on() && !d.uncertain && !d.automation_verifying());
+            assert!(d.verify_automation().is_err());
+            assert_eq!(
+                state(|s| (s.reads, s.writes.len(), s.last_read_budget)),
+                (3, 1, 550)
+            );
+        }
+    }
+    #[test]
+    fn verification_rejects_conflict_protection_configuration_invalid_clocks_and_read_errors() {
+        for case in [
+            "conflict",
+            "protection",
+            "group",
+            "range",
+            "invalid",
+            "stale",
+            "future",
+            "regressed",
+            "busy",
+            "disconnected",
+            "other",
+        ] {
+            let mut d = fake();
+            let now = Utc::now().timestamp_millis();
+            state(|s| s.meter.stamp = now - 100);
+            fail_first_readback(-7);
+            assert_eq!(write_once(&mut d), Ok(AutomationOutcome::VerifyPending));
+            state(|s| match case {
+                "conflict" => s.meter.mv = 4000,
+                "protection" => s.meter.fault = 3,
+                "group" => s.meter.group = 2,
+                "range" => s.meter.max = 24000,
+                "invalid" => s.meter.mode = 99,
+                "stale" => s.meter.stamp = 1,
+                "future" => s.meter.stamp = now + 60000,
+                "regressed" => s.meter.stamp = now - 300,
+                "busy" => s.read_status = -7,
+                "disconnected" => s.read_status = -4,
+                _ => s.read_status = -8,
+            });
+            make_verification_due(&mut d);
+            assert_eq!(d.verify_automation(), Err(DEVICE), "{case}");
+            assert!(d.automation_failure().unwrap().contains("未重发"));
+            assert!(d.uncertain && !d.automation_verifying());
+            assert_eq!(d.meter.fault != 0, case == "protection");
+            assert_eq!(d.disconnected.get().is_some(), case == "disconnected");
+            assert!(d.verify_automation().is_err() && d.startup().is_err());
+            assert_eq!(state(|s| (s.reads, s.writes.len())), (3, 1));
+        }
+    }
+    #[test]
+    fn confirmation_uses_remaining_budget_and_never_reads_after_deadline() {
+        for elapsed in [1200, 1700] {
+            let mut d = fake();
+            fail_first_readback(-3);
+            assert_eq!(write_once(&mut d), Ok(AutomationOutcome::VerifyPending));
+            make_verification_due(&mut d);
+            d.pending_automation.as_mut().unwrap().started -= Duration::from_millis(elapsed);
+            let result = d.verify_automation();
+            if elapsed > 1600 {
+                assert!(result.is_err() && d.uncertain);
+                assert!(d.automation_failure().unwrap().contains("超时"));
+                assert_eq!(state(|s| s.reads), 2);
+            } else {
+                assert!(matches!(
+                    result,
+                    Ok(AutomationOutcome::Confirmed { verified: true, .. })
+                ));
+                assert!((1..=400).contains(&state(|s| s.last_read_budget)));
+            }
+            assert_eq!(write_count(), 1);
+        }
+    }
     #[test]
     fn no_second_write_on_unknown_outcome() {
-        for (ack, mismatch) in [(-4, false), (-1, false), (0, true)] {
+        for (ack, mismatch) in [(-4, false), (-3, false), (-1, false), (0, true)] {
             let mut d = fake();
             state(|s| {
                 s.ack = ack;
@@ -1857,12 +1940,15 @@ pub(crate) mod tests {
                     ..initial
                 },
             );
+            if ack != 0 {
+                assert_eq!(state(|s| s.reads), 1, "failed ACK: preflight only");
+            }
             if ack == 0 && mismatch {
                 // A successful ACK with an old readback gets exactly one
                 // bounded read-only check. It must still fail if the old value
                 // persists, and must never cause a second write.
                 assert_eq!(result, Ok(AutomationOutcome::VerifyPending));
-                std::thread::sleep(Duration::from_millis(210));
+                make_verification_due(&mut d);
                 assert_eq!(d.verify_automation(), Err(DEVICE));
             } else {
                 assert_eq!(result, Err(DEVICE));

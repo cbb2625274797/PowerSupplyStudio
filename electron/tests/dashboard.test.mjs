@@ -107,6 +107,8 @@ function mount() {
   return { context, state, settings, props, pss, calls, actions, render, field, button, click, edit,
     get text() { return text(nodes[0]); }, get gauge() { return find(n => n.type === 'gauge'); },
     get outputSwitch() { return nodes.find(n => n.props.role === 'switch')?.props; },
+    get badges() { return nodes.filter(n => n.props.className?.startsWith('status-chip ')).map(n => [text(n), n.props.className]); },
+    get labels() { return nodes.map(n => n.props['aria-label']).filter(Boolean); },
     get apply() { return nodes.filter(n => n.props.className === 'local-apply').map(n => n.props); },
     async finish() { await pending; render(); },
   };
@@ -472,4 +474,48 @@ test('last known local presets remain visible but cannot apply or save until ref
   h.click(h.button('保存本地预设'));
   await h.finish();
   assert.deepEqual(h.calls.map(([action, p]) => [action, p.name]), [['save', '本地草稿']]);
+});
+
+for (const [flag, label] of [['writeUnconfirmed', '写入未确认'], ['writeVerificationPending', '写入复核中']]) {
+  test(flag + ': preserve measurements, no fictitious FAULT, no stale protection values or normal writes', () => {
+    const h = protectionCard();
+    h.edit('OTP', '65');
+    Object.assign(h.state, { [flag]: true, rustTools: true, outputEnabled: true, controlSurface: 'none' });
+    h.props.telemetry.voltageV = 23;
+    h.render();
+    assert.match(h.text, /设备已连接/);
+    assert.match(h.text, /实测模式 · CV · 恒压/);
+    assert.equal(h.outputSwitch['aria-checked'], true);
+    assert.equal(h.gauge.telemetry.voltageV, 23);
+    assert.ok(h.badges.some(([name, css]) => name === label + ' · 普通控制锁定' && css.includes('chip-amber')));
+    assert.doesNotMatch(h.text, /故障|FAULT|不支持|点击数值编辑|拖动后松手|保存 OTP|M4 · 已读取/);
+    assert.match(h.text, /状态待核对/);
+    assert.match(h.text, /保护限值暂不可读/);
+    assert.match(h.text, /过压-- V.*过温-- °C/);
+    assert.ok(!h.labels.some(name => /^(重新读取保护限值|OVP|OCP|OPP|OTP)/.test(name)));
+    assert.ok(h.gauge.disabled && h.outputSwitch.disabled && h.button('待机').disabled && h.button('应用').disabled);
+    assert.ok(h.apply.every(p => p.disabled));
+    h.gauge.onCommit(0, 17); h.apply[0].onClick();
+    assert.deepEqual(h.actions, []);
+    h.click(h.button('紧急停止'));
+    assert.deepEqual(h.calls, [['emergency']]);
+  });
+}
+
+test('hardware protection and software write lock both remain visible without a configuration snapshot', () => {
+  const h = mount();
+  Object.assign(h.state, { writeUnconfirmed: true, controlSurface: 'none',
+    fault: { active: true, code: 'DP200_PROTECTION', message: '设备过流保护' } });
+  h.render();
+  assert.ok(h.badges.some(([label, css]) => label === '故障 · 设备保护' && css.includes('chip-red')));
+  assert.ok(h.badges.some(([label, css]) => label.includes('写入未确认') && css.includes('chip-amber')));
+  assert.match(h.text, /实测模式 · 故障/);
+  assert.doesNotMatch(h.text, /不支持|无故障|故障 · FAULT/);
+  h.state.fault = null;
+  h.render();
+  assert.match(h.text, /状态待核对/);
+  assert.doesNotMatch(h.text, /不支持|故障/);
+  h.props.telemetry.mode = 'Fault'; h.render();
+  assert.match(h.text, /故障 · 已触发/);
+  assert.match(h.text, /写入未确认/);
 });

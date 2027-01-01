@@ -1,9 +1,9 @@
 ---
 name: dp200-studio
-description: 用于同一台 Windows 电脑上的 Power Supply Studio（Electron）和 DP200 电源。用户询问首次接入、设备状态、BLE 发现与连接、遥测波形、触发、录制回放、自动化、仿真、设备保护与预设、设定值、输出或紧急关断时使用。优先用随包本机 API 客户端；首次仅 inspect，写操作须有明确意图、预检、--write 和回读。
+description: 用于同一台 Windows 电脑上的 伏序 VoltHelm（Electron）和 DP200 电源。用户询问首次接入、设备状态、BLE 发现与连接、遥测波形、触发、录制回放、自动化、仿真、设备保护与预设、设定值、输出或紧急关断时使用。优先用随包本机 API 客户端；首次仅 inspect，写操作须有明确意图、预检、--write 和回读。
 ---
 
-# DP200 Studio · Electron 本机 API
+# 伏序 VoltHelm · Electron 本机 API
 
 这是轻量入口。始终读取**当前运行的可信应用**随包的 `references/guide.md`，使用它旁边的 `bin\dp200.exe`；无需 Python、固定安装路径、端口或联网下载。用户级安装只复制本文件到 `dp200-studio` 目录，不要安装客户端副本或覆盖已有同名 Skill。
 

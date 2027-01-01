@@ -1,4 +1,4 @@
-# Power Supply Studio
+# 伏序 VoltHelm
 
 面向 Windows 的 DP200 上位机软件。**Electron 是唯一桌面客户端，[Rust M6](rust/host/README.md) 是唯一后端**，随包提供 [Rust CLI](rust/cli/README.md)。当前构建、发布和故障恢复只使用 Electron 与 Rust 路径。
 
@@ -95,11 +95,11 @@ PowerSupplyStudio/
 
 默认构建为每次发布新建独立的 `electron/artifacts/rust-*/`，以命令输出的实际目录为准。旧的 `release/`、已有快捷方式和已经运行的进程不会被打包命令替换。
 
-- 直接启动：`win-unpacked/Power Supply Studio.exe`（整个目录必须保留）。
-- 便携版：将 `PowerSupplyStudio-1.0.5-Rust-x64.zip` **完整解压到新目录**，再运行根目录的 EXE，勿解压覆盖旧版。
-- 安装版：`PowerSupplyStudio-1.0.5-Rust-x64-Setup.exe`。安装完成后不自动启动。升级安装前请核对设备面板并安全退出旧客户端。
+- 直接启动：`win-unpacked/VoltHelm.exe`（整个目录必须保留）。
+- 便携版：将 `VoltHelm-1.0.5-Rust-x64.zip` **完整解压到新目录**，再运行根目录的 EXE，勿解压覆盖旧版。
+- 安装版：`VoltHelm-1.0.5-Rust-x64-Setup.exe`。安装完成后不自动启动。升级安装前请核对设备面板并安全退出旧客户端。
 
-正常启动会开始设备发现，可能自动连接唯一精确匹配的 BLE 设备。要禁用硬件，请使用 `& '.\Power Supply Studio.exe' --no-hardware`。断开或退出不等于关断输出。官方 SDK 及第三方许可随包保留。
+正常启动会开始设备发现，可能自动连接唯一精确匹配的 BLE 设备。要禁用硬件，请使用 `& '.\VoltHelm.exe' --no-hardware`。断开或退出不等于关断输出。官方 SDK 及第三方许可随包保留。
 
 ### 2. 单独发布 Rust 宿主和随包 CLI
 

@@ -22,29 +22,30 @@ import type { PageContext } from '../pageTypes';
 import { Dropdown } from './Dropdown';
 import { ScopeChart, type ScopeChartHandle } from './ScopeChart';
 import {
-  DEFAULT_SCOPE_STATISTICS,
   DEFAULT_VISIBLE_CHANNELS,
   EMPTY_CHANNEL_STATS,
   SCOPE_CHANNELS,
+  SCOPE_SETTINGS_KEY,
+  LEGACY_SMOOTH_SCROLL_KEY,
   SCOPE_STATISTICS,
   TIME_BASES,
   createEmptyStatsMap,
+  loadScopeSettings,
   formatChannelValue,
   formatDuration,
   formatTimeBaseButton,
   type ScopeChannelKey,
   type ScopeLimitLine,
   type ScopeStatisticKey,
+  type ScopeSettings,
   type ScopeStatsMap,
 } from './scopeModel';
 
-const SMOOTH_SCROLL_KEY = 'pss.scope.smoothScroll';
-
-function readSmoothScroll(): boolean {
+function readScopeSettings() {
   try {
-    return window.localStorage.getItem(SMOOTH_SCROLL_KEY) !== 'false';
+    return loadScopeSettings(window.localStorage);
   } catch {
-    return true;
+    return loadScopeSettings(null);
   }
 }
 
@@ -107,19 +108,43 @@ export function useReplaySelection(context: PageContext) {
 
 export function ScopeWorkbench({ context }: ScopeWorkbenchProps) {
   const chartRef = useRef<ScopeChartHandle>(null);
-  const [visibleChannels, setVisibleChannels] = useState<ScopeChannelKey[]>(DEFAULT_VISIBLE_CHANNELS);
-  const [enabledStatistics, setEnabledStatistics] = useState<ScopeStatisticKey[]>(() => [...DEFAULT_SCOPE_STATISTICS]);
-  const [windowSeconds, setWindowSeconds] = useState(30);
+  const [initialSettings] = useState(readScopeSettings);
+  const [visibleChannels, setVisibleChannels] = useState<ScopeChannelKey[]>(initialSettings.visibleChannels);
+  const [enabledStatistics, setEnabledStatistics] = useState<ScopeStatisticKey[]>(initialSettings.enabledStatistics);
+  const [windowSeconds, setWindowSeconds] = useState(initialSettings.windowSeconds);
   const [paused, setPaused] = useState(false);
   const [showCursors, setShowCursors] = useState(false);
-  const [cursorChannel, setCursorChannel] = useState<ScopeChannelKey>('voltageV');
-  const [stacked, setStacked] = useState(true);
-  const [showGrid, setShowGrid] = useState(true);
-  const [smoothScroll, setSmoothScroll] = useState(readSmoothScroll);
+  const [cursorChannel, setCursorChannel] = useState<ScopeChannelKey>(initialSettings.cursorChannel);
+  const [stacked, setStacked] = useState(initialSettings.stacked);
+  const [showGrid, setShowGrid] = useState(initialSettings.showGrid);
+  const [smoothScroll, setSmoothScroll] = useState(initialSettings.smoothScroll);
   const [highlightChannel, setHighlightChannel] = useState<ScopeChannelKey | null>(null);
   const [stats, setStats] = useState<ScopeStatsMap>(createEmptyStatsMap);
-  const [viewInfo, setViewInfo] = useState(`${formatDuration(30)} / 屏`);
+  const [viewInfo, setViewInfo] = useState(`${formatDuration(initialSettings.windowSeconds)} / 屏`);
   const [manualYChannels, setManualYChannels] = useState<ScopeChannelKey[]>([]);
+
+  const persistScopeSettings = (overrides: Partial<ScopeSettings> = {}) => {
+    try {
+      window.localStorage.setItem(SCOPE_SETTINGS_KEY, JSON.stringify({
+        version: 1,
+        windowSeconds,
+        visibleChannels,
+        enabledStatistics,
+        stacked,
+        showGrid,
+        smoothScroll,
+        cursorChannel,
+        ...overrides,
+      }));
+      window.localStorage.setItem(LEGACY_SMOOTH_SCROLL_KEY, String(overrides.smoothScroll ?? smoothScroll));
+    } catch {
+      // Storage unavailable: keep the in-memory settings for this session.
+    }
+  };
+  /* Persist presentation choices only; measured values, pause and cursor geometry stay live. */
+  useEffect(() => {
+    persistScopeSettings();
+  }, [windowSeconds, visibleChannels, enabledStatistics, stacked, showGrid, smoothScroll, cursorChannel]);
   const { replayFile, setReplayFile, filesReady, canReplay } = useReplaySelection(context);
 
   const state = context.snapshot.state;
@@ -245,11 +270,7 @@ export function ScopeWorkbench({ context }: ScopeWorkbenchProps) {
   const toggleSmoothScroll = () => {
     const next = !smoothScroll;
     setSmoothScroll(next);
-    try {
-      window.localStorage.setItem(SMOOTH_SCROLL_KEY, String(next));
-    } catch {
-      // Keep the in-memory preference when storage is unavailable.
-    }
+    persistScopeSettings({ smoothScroll: next });
   };
 
   const toggleRecording = () => {
@@ -345,7 +366,7 @@ export function ScopeWorkbench({ context }: ScopeWorkbenchProps) {
             <button
               className={`button button-small ${smoothScroll ? 'scope-tool-active' : 'button-secondary'}`}
               onClick={toggleSmoothScroll}
-              title="仅在 Canvas 2D 短时基（小于 60 秒/屏）下平滑跟随；关闭或系统减少动画时直接跟随最新点"
+              title="在两批采样之间平滑移动时间轴，不改变采样值；关闭或系统减少动画时直接跟随最新点"
               aria-pressed={smoothScroll}
             >
               平滑滚动

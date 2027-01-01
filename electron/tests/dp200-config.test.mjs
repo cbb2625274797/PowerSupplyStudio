@@ -774,3 +774,49 @@ test('Rust gap retention never crosses a session, replay, disconnect or .NET sur
     assert.equal(hook.value.canRead, false);
   }
 });
+
+for (const flag of ['writeVerificationPending', 'writeUnconfirmed']) {
+  test(flag + ': a live meter does not grant configuration access, even from a retained callback', async t => {
+    const state = readyState({ rustTools: true });
+    const hook = mountConfig(t, { state, strictEffects: true });
+    const original = await loadConfig(hook);
+    const previous = hook.value;
+    for (const controlSurface of ['none', 'dp200-dedicated-edit']) {
+      hook.update({ state: { ...state, [flag]: true, controlSurface } });
+      await hook.advance(60_000);
+      assert.equal(hook.value.session, SESSION);
+      assert.match(hook.value.message, /暂不可读/);
+      assert.equal(hook.value.canRead, false);
+      assert.equal(hook.value.canSave, false);
+      assert.equal(hook.value.canSaveOffline, false);
+      for (const view of [hook.value, previous]) {
+        await view.read();
+        assert.equal(await view.save({ settings: { volumeLevel: 1 } }), false);
+        assert.equal(await view.selectPreset(2), false);
+      }
+    }
+    assert.equal(hook.calls.length, 2);
+    if (flag === 'writeVerificationPending') {
+      hook.update({ state });
+      await hook.advance(60_000);
+      assert.equal(hook.value.system, original.system);
+      assert.equal(hook.value.presets, original.presets);
+      assert.equal(hook.value.canSaveOffline, true);
+      assert.equal(hook.calls.length, 2, 'successful verification must not trigger another transaction');
+    }
+  });
+}
+
+test('a write lock arriving between configuration reads suppresses the second request and any automatic retry', async t => {
+  const hook = mountConfig(t, { state: readyState({ writeVerificationPending: true, controlSurface: 'none' }) });
+  await hook.advance();
+  assert.equal(hook.calls.length, 0);
+  hook.update({ state: readyState() });
+  await hook.advance();
+  hook.update({ state: readyState({ writeUnconfirmed: true }) });
+  await hook.reply(hook.last('readDp200Settings'), systemSnapshot());
+  await hook.advance(60_000);
+  assert.equal(hook.calls.length, 1);
+  assert.equal(hook.value.canSave, false);
+  assert.match(hook.value.message, /写入未确认/);
+});

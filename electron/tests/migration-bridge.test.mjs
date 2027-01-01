@@ -25,6 +25,7 @@ function compile(file, suffix = '') {
 
 const shared = compile('src/shared/pss.ts')({});
 const hostLogs = compile('src/hostLogs.ts')({});
+const dp200 = compile('src/dp200Bridge.ts')({ 'node:util': { isDeepStrictEqual: (a, b) => JSON.stringify(a) === JSON.stringify(b) } });
 const loadMain = compile('main.ts', '\nexport { registerIpcHandlers, hostController, HttpHostBridge };');
 const loadPreload = compile('preload.ts');
 const sessionId = 'a'.repeat(32);
@@ -1295,4 +1296,67 @@ test('retiring the host during a scan preflight prevents the write altogether', 
   late.resolve({ ...state, isScanning: true });
   await assert.rejects(pending, /宿主已切换/);
   assert.deepEqual(f.routes(), [getState]);
+});
+
+test('DP200 UI: write verification and uncertainty are independent of the protection fault', async t => {
+  const initial = { ...state, rustTools: true, canControl: true, controlSurface: 'dp200-dedicated-edit' };
+  const pending = { ...initial, writeVerificationPending: true };
+  const unknown = { ...initial, writeUnconfirmed: true };
+  const protection = { ...initial, fault: '设备过流保护' };
+  const f = fixture(t, pending, initial, unknown, { ...protection, writeUnconfirmed: true }, protection);
+  for (const [flag, locked] of [['writeVerificationPending', true], [null, false], ['writeUnconfirmed', true]]) {
+    const current = await f.api.getState();
+    assert.equal(current.writeVerificationPending, flag === 'writeVerificationPending');
+    assert.equal(current.writeUnconfirmed, flag === 'writeUnconfirmed');
+    assert.equal(current.canControl, !locked);
+    assert.equal(current.controlSurface, locked ? 'none' : 'dp200-dedicated-edit');
+    assert.equal(current.hasTelemetry, true);
+    assert.equal(current.outputEnabled, true);
+    assert.equal(current.fault.active, false);
+    assert.equal(current.fault.code, null);
+  }
+  for (const locked of [true, false]) {
+    const current = await f.api.getState();
+    assert.equal(current.writeUnconfirmed, locked);
+    assert.equal(current.fault.active, true);
+    assert.equal(current.fault.code, 'DP200_PROTECTION');
+    assert.equal(current.fault.message, protection.fault);
+  }
+  assert.deepEqual(f.routes(), Array(5).fill(getState));
+});
+
+test('DP200 dedicated settings bridge blocks a lock even if controlSurface is stale', async () => {
+  for (const flag of ['writeVerificationPending', 'writeUnconfirmed']) {
+    const calls = [];
+    let locked = false;
+    const request = async (path, method) => {
+      calls.push(`${method} ${path}`);
+      if (path === '/api/v1/state') return { ...state, [flag]: locked };
+      if (path.startsWith('/api/v1/dp200/bluetooth-name?'))
+        return { sessionId, revision: '1'.repeat(32), name: 'Bench' };
+      assert.fail(`unexpected request after lock: ${method} ${path}`);
+    };
+    const bridge = dp200.createDp200Bridge(request);
+    const before = await bridge.readDp200BluetoothName(sessionId);
+    locked = true;
+    await assert.rejects(bridge.saveDp200BluetoothName(sessionId, before.revision, 'BenchUSB'), /锁定/);
+    assert.deepEqual(calls, ['GET /api/v1/state', `GET /api/v1/dp200/bluetooth-name?expectedSessionId=${sessionId}`,
+      'GET /api/v1/state']);
+  }
+});
+
+test('DP200 UI: a new preflight lock blocks normal commands, not emergency OFF', async t => {
+  for (const flag of ['writeVerificationPending', 'writeUnconfirmed']) {
+    const blocked = { ...state, [flag]: true };
+    const off = { ...blocked, outputOn: false };
+    const f = fixture(t, blocked, blocked, blocked, blocked, blocked, operation(off), off);
+    for (const action of [() => f.api.setOutput(true), () => f.api.applyPreset(1),
+        () => f.api.setSetpoint({ voltageV: 6, currentLimitA: 1 }, sessionId, { voltageV: 5, currentLimitA: 0.5 }),
+        () => f.api.runAutomation('sequence', sessionId, programs.sequence)]) {
+      await assert.rejects(action(), /锁定/);
+    }
+    assert.deepEqual(f.routes(), Array(4).fill(getState));
+    assert.equal((await f.api.emergencyStop(sessionId)).ok, true);
+    assert.deepEqual(f.routes(), [...Array(5).fill(getState), stopRoute, getState]);
+  }
 });

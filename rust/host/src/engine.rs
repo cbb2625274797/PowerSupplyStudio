@@ -432,20 +432,12 @@ impl Engine {
         // paused. Keep normal controls locked and distinguish this one-shot
         // reply from a resumed stream. Subsequent or expired data invalidate it.
         let off_only = reading.is_none() && hw.is_some_and(|d| d.has_off_readback());
-        let fault: Option<String> = sim.and_then(|s| s.fault.map(str::to_owned)).or_else(|| {
-            hw.and_then(|d| {
-                if d.uncertain {
-                    Some(
-                        d.automation_failure()
-                            .map(|detail| format!("设备写入未确认：{detail}"))
-                            .unwrap_or_else(|| "设备写入未确认，请核对设备".to_owned()),
-                    )
-                } else if d.meter.sample().protection != 0 {
-                    Some("DP200 保护".to_owned())
-                } else {
-                    None
-                }
-            })
+        // A session write lock is not a hardware protection. Report both
+        // independently, including when a protection interrupted confirmation.
+        let verifying = hw.is_some_and(sdk::Session::automation_verifying);
+        let fault = sim.and_then(|s| s.fault).or_else(|| {
+            hw.filter(|d| d.meter.sample().protection != 0)
+                .map(|_| "DP200 保护")
         });
         json!({
             "sessionId":self.session,"sourceKind":self.source(),"isConnected":self.live(),
@@ -454,6 +446,8 @@ impl Engine {
             "hasTelemetry":if self.source()=="hardware" {reading.is_some() || off_only} else {self.latest().is_some()},
             "offReadbackOnly":off_only && self.source()=="hardware",
             "monitorPaused":hw.is_some_and(|d|!d.measuring()),
+            "writeVerificationPending":verifying,
+            "writeUnconfirmed":!verifying && hw.is_some_and(|d| d.uncertain),
             "controlSurface":if self.replay.is_some(){"none"}else if sim.is_some(){"simulation-generic"}else if reading.is_some_and(|d|!d.uncertain){"dp200-dedicated-edit"}else{"none"},
             "isScanning":self.scanning.is_some(),"isRecording":self.recorder.is_some(),
             "recordingFileName":self.recorder.as_ref().map(|r|&r.name),
@@ -624,10 +618,10 @@ impl Engine {
         result
     }
     fn abort_stale_plan(&mut self) {
+        if let Some(d) = &mut self.device {
+            d.cancel_automation_verification();
+        }
         if self.run.take().is_some() {
-            if let Some(d) = &mut self.device {
-                d.cancel_automation_verification();
-            }
             self.event(
                 "ERROR",
                 "仪表状态失效，自动化已中止。输出是否关闭未确认，请核对设备面板",
@@ -676,7 +670,8 @@ impl Engine {
                     // from the system log, so a fast sweep won't evict warnings.
                     let message = run.point_event_with_verification(&step, started, verified);
                     let running_status = run.running_status();
-                    run.confirmed(step, started);
+                    // A delayed confirmation must not consume the next dwell.
+                    run.confirmed(step, if verified { Instant::now() } else { started });
                     self.run = Some(run);
                     self.status = running_status;
                     self.push_event(
@@ -697,7 +692,8 @@ impl Engine {
             .as_ref()
             .is_some_and(sdk::Session::automation_verifying)
         {
-            if self.run.is_none() {
+            if self.run.is_none() || self.device.as_ref().is_some_and(|d| d.expired()) {
+                self.abort_stale_plan();
                 return;
             }
             let run = self.run.take().unwrap();
@@ -1087,6 +1083,9 @@ impl Engine {
                         return Err(BUSY);
                     }
                     let device = self.device.as_mut().ok_or(REFUSED)?;
+                    if device.automation_verifying() {
+                        return Err(BUSY);
+                    }
                     if let Some(value) = device.snapshot_step(&k[6..], sid, &mut read)? {
                         break value;
                     }
@@ -1489,6 +1488,9 @@ impl Engine {
                 }
                 self.guard(string(&b, "expectedSessionId")?)?;
                 let d = self.device.as_mut().ok_or(REFUSED)?;
+                if d.automation_verifying() {
+                    return Err(BUSY);
+                }
                 let result = d.change(&parts[1..], &b);
                 if d.uncertain && self.run.take().is_some() {
                     self.event("ERROR", "设备事务未确认，自动化已停止，未重试");
@@ -1975,6 +1977,109 @@ pub(crate) mod tests {
         expire(e.device.as_mut().unwrap());
         assert!(e.state()["outputOn"].is_null());
         assert_eq!(write_count(), 2);
+    }
+    fn pending_sequence() -> Engine {
+        let mut e = connected();
+        e.cfg.programs["sequence"]["groups"][0]["steps"] = json!([
+            {"name":"on", "voltage":4., "current":null, "output":true, "dwellSeconds":0.1},
+            {"name":"next", "voltage":3., "current":null, "output":true, "dwellSeconds":1.}
+        ]);
+        e.start_program("sequence").unwrap();
+        sdk::tests::fail_first_readback(-7);
+        e.step();
+        let v = e.state();
+        assert_eq!(v["writeVerificationPending"], true);
+        assert_eq!(v["writeUnconfirmed"], false);
+        assert_eq!(v["controlSurface"], "none");
+        assert!(v["fault"].is_null());
+        assert_eq!(v["automationProgress"], 0.);
+        assert_eq!(write_count(), 1);
+        e
+    }
+    #[test]
+    fn poll_does_not_confirm_or_abort_an_acknowledged_step() {
+        let mut e = pending_sequence();
+        queue_meter(); // The queue now matches the target, but is not confirmation.
+        poll(&mut e);
+        assert_eq!(e.state()["writeVerificationPending"], true);
+        assert_eq!(e.state()["automationProgress"], 0.);
+        assert_eq!(session_call(&mut e, "PUT", "dp200/settings"), Err(BUSY));
+        let query = HashMap::from([("expectedSessionId".into(), e.session.clone())]);
+        for path in ["dp200/settings", "dp200/presets"] {
+            assert!(matches!(e.get(path, &query, &mut |_| Ok(())), Err(BUSY)));
+        }
+        sdk::tests::make_verification_due(e.device.as_mut().unwrap());
+        e.step();
+        let v = e.state();
+        assert_eq!(v["writeUnconfirmed"], false);
+        assert_eq!(v["writeVerificationPending"], false);
+        // Progress counts completed dwells, not acknowledged commands.
+        assert_eq!(v["automationProgress"], 0.);
+        let run = e.run.as_ref().unwrap();
+        assert!(
+            run.current_step(Instant::now())
+                .unwrap()
+                .ends_with("1/2 · on")
+        );
+        assert!(!run.due());
+        assert_eq!(v["controlSurface"], "dp200-dedicated-edit");
+        assert!(
+            e.events.back().unwrap()["message"]
+                .as_str()
+                .unwrap()
+                .contains("只读复核")
+        );
+        e.step();
+        assert_eq!(write_count(), 1);
+    }
+    #[test]
+    fn failed_confirmation_locks_ordinary_edits_without_inventing_hardware_fault() {
+        let mut e = pending_sequence();
+        queue_meter();
+        read_error(-7);
+        sdk::tests::make_verification_due(e.device.as_mut().unwrap());
+        poll(&mut e);
+        read_error(0);
+        queue_meter();
+        poll(&mut e);
+        let v = e.state();
+        assert!(e.run.is_none() && v["fault"].is_null());
+        assert_eq!(v["writeUnconfirmed"], true);
+        assert_eq!(v["writeVerificationPending"], false);
+        assert_eq!(v["controlSurface"], "none");
+        assert!(e.start_program("sequence").is_err());
+        assert_eq!(write_count(), 1);
+    }
+    #[test]
+    fn stop_emergency_expiry_shutdown_and_detach_never_resume_pending_plan() {
+        for reason in ["stop", "emergency", "expired", "shutdown", "disconnect"] {
+            let mut e = pending_sequence();
+            match reason {
+                "emergency" => {
+                    let stop = e.interlock.reserve_test_stop(&e.session);
+                    sdk::tests::make_verification_due(e.device.as_mut().unwrap());
+                    e.step();
+                    assert_eq!(e.state()["writeVerificationPending"], true);
+                    e.stop_output(true).unwrap();
+                    drop(stop);
+                }
+                "stop" => e.stop_output(false).unwrap(),
+                "expired" => expire(e.device.as_mut().unwrap()),
+                "shutdown" => e.shutdown(),
+                _ => e.close("断开"),
+            }
+            e.step();
+            let v = e.state();
+            assert!(e.run.is_none());
+            assert_eq!(v["writeVerificationPending"], false, "{reason}");
+            assert_eq!(v["writeUnconfirmed"], e.live());
+            if matches!(reason, "stop" | "emergency") {
+                assert_eq!(v["outputOn"], false);
+                assert_eq!(write_count(), 2); // Explicit OFF, not a replay.
+            } else {
+                assert_eq!(write_count(), 1);
+            }
+        }
     }
     #[test]
     fn stale_automation_stop_cannot_claim_off_or_replay_a_write() {

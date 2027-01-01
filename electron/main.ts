@@ -87,6 +87,8 @@ interface ApiState {
   rustTools?: boolean;
   monitorPaused?: boolean;
   offReadbackOnly?: boolean;
+  writeUnconfirmed?: boolean;
+  writeVerificationPending?: boolean;
   simulationLoad?: AppState['simulationLoad'];
   sessionId: string | null;
   sourceKind: 'none' | 'hardware' | 'simulation' | 'replay';
@@ -156,9 +158,11 @@ function mapSample(value: unknown, sequence: number): TelemetrySample {
 function mapState(value: unknown): AppState {
   const state = record(value) as unknown as ApiState;
   const fault = state.fault;
-  const faultCode = fault == null ? null
-    : fault.includes('写入未确认') ? 'WRITE_UNCONFIRMED'
-      : fault.includes('保护') ? 'DP200_PROTECTION' : 'FAULT';
+  // A write lock can coexist with a device protection. Never infer one from the other's text.
+  const writeUnconfirmed = state.writeUnconfirmed === true;
+  const writeVerificationPending = state.writeVerificationPending === true;
+  const writeLocked = writeUnconfirmed || writeVerificationPending;
+  const faultCode = state.sourceKind === 'hardware' ? 'DP200_PROTECTION' : 'FAULT';
   // A single confirmed emergency OFF is not a running acquisition. Do not
   // re-enable controls or re-read configuration on this transient readback.
   const hasTelemetry = state.hasTelemetry && !(state.rustTools && state.offReadbackOnly);
@@ -172,6 +176,8 @@ function mapState(value: unknown): AppState {
       deviceName: state.model,
       detail: fault ?? detail ?? (state.isConnected ? `${state.transport ?? '设备'} · ${sourceLabels[state.sourceKind]}` : state.sourceKind === 'none' ? '当前没有活动设备会话。' : sourceLabels[state.sourceKind]),
     },
+    writeUnconfirmed,
+    writeVerificationPending,
     fault: fault ? { active: true, code: faultCode, message: fault, occurredAt: null } : { active: false, code: null, message: null, occurredAt: null },
     outputEnabled: state.outputOn,
     setpoint: state.voltageSetpoint == null || state.currentSetpoint == null ? null : { voltageV: state.voltageSetpoint, currentLimitA: state.currentSetpoint },
@@ -186,11 +192,11 @@ function mapState(value: unknown): AppState {
     capturedAt: Date.now(),
     sessionId: state.sessionId && state.sessionId !== 'none' ? state.sessionId : null,
     sourceKind: state.sourceKind,
-    controlSurface: state.controlSurface as AppState['controlSurface'],
+    controlSurface: writeLocked ? 'none' : state.controlSurface as AppState['controlSurface'],
     isScanning: state.isScanning,
     isBusy: state.isBusy,
     isAutomationRunning: state.isAutomationRunning,
-    canControl: state.canControl,
+    canControl: !writeLocked && state.canControl,
     hasTelemetry,
     isReplaying: state.isReplaying,
     automationStatus: state.automationStatus,
@@ -401,6 +407,10 @@ class HttpHostBridge implements HostBridge {
   async action(action: HostAction): Promise<ActionResult> {
     if ('expectedSessionId' in action && this.session() !== action.expectedSessionId)
       throw new Error('设备会话已切换，未发送操作。');
+    // The preflight can see a new lock before the renderer's next state tick. Keep stop paths independent.
+    if ((this.state?.writeUnconfirmed || this.state?.writeVerificationPending)
+      && (action.type === 'set-output' || action.type === 'set-setpoint' || action.type === 'apply-preset' || action.type === 'run-automation'))
+      throw new Error(this.state.writeUnconfirmed ? '设备写入未确认，普通控制已锁定，请核对设备面板。' : '正在复核设备写入，普通控制暂时锁定。');
     switch (action.type) {
       case 'save-trigger-capture': return this.mutate('/api/v1/trigger/save', 'POST', { captureId: action.captureId });
       case 'save-local-preset': {
@@ -777,7 +787,7 @@ class HostController {
       const warn = (body: string) => {
         console.warn(body);
         try {
-          if (Notification.isSupported()) new Notification({ title: 'Power Supply Studio', body }).show();
+          if (Notification.isSupported()) new Notification({ title: '伏序 VoltHelm · DP200', body }).show();
         } catch { /* No desktop notification service; never block exit. */ }
       };
       const finish = () => {
@@ -1392,7 +1402,7 @@ function openDiagnosticsWindow(): void {
     height: 820,
     minWidth: 880,
     minHeight: 600,
-    title: '设备诊断 · Power Supply Studio',
+    title: '设备诊断 · 伏序 VoltHelm',
     icon: path.join(__dirname, '../../build/icon.ico'),
     backgroundColor: '#0b0b0f',
     autoHideMenuBar: true,
@@ -1441,7 +1451,7 @@ function createWindow(): BrowserWindow {
     height: 940,
     minWidth: 1120,
     minHeight: 720,
-    title: 'Power Supply Studio',
+    title: '伏序 VoltHelm · DP200',
     icon: path.join(__dirname, '../../build/icon.ico'),
     backgroundColor: '#0b0b0f',
     autoHideMenuBar: true,
@@ -1478,6 +1488,11 @@ function createWindow(): BrowserWindow {
 }
 
 app.whenReady().then(async () => {
+  // Branding must not move the existing profile or override an isolated --user-data-dir.
+  const userData = app.getPath('userData');
+  app.setName('VoltHelm');
+  app.setPath('userData', userData);
+  app.setAppUserModelId('studio.powersupply.desktop');
   Menu.setApplicationMenu(null);
   hostController.start();
   await registerApplicationProtocol();

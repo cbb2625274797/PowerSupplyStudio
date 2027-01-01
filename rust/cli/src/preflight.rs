@@ -167,7 +167,11 @@ fn session(cmd: &Command, s: &Value) -> Result<()> {
     // A one-shot OFF readback is not evidence of a running producer.
     let measured =
         s["hasTelemetry"] == true && s["offReadbackOnly"] != true && s["monitorPaused"] != true;
-    let dedicated = hardware && s["controlSurface"] == "dp200-dedicated-edit" && measured;
+    let unlocked = ["writeUnconfirmed", "writeVerificationPending"]
+        .iter()
+        .all(|k| s.get(k).is_none_or(|v| v == false));
+    let dedicated =
+        hardware && unlocked && s["controlSurface"] == "dp200-dedicated-edit" && measured;
     match cmd.action {
         "automation-run" => require(
             (dedicated || simulated && s["canControl"] == true)

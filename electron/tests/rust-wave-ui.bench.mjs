@@ -10,7 +10,7 @@ import { fakeSdk, verifyHost } from './fixtures/fake-atk-dp.mjs';
 
 import { generate, stem } from './fixtures/wave-archive.mjs';
 
-const shell = 'Power Supply Studio.exe';
+const shell = 'VoltHelm.exe';
 const host = 'PowerSupplyStudio.exe';
 
 // Explicit Electron asset list. Never copy resources recursively or use the packaged SDK.

@@ -499,12 +499,15 @@ impl Run {
         if let Some(next) = step.target {
             self.expected = next;
         }
-        // Sequence dwell includes ACK/readback, sweep dwell starts after confirmation.
-        let anchor = if matches!(self.plan.program, Program::Sweep(_)) {
-            Instant::now()
-        } else {
-            dispatched
-        };
+        // Normal sequences include ACK/readback. Never catch up an already
+        // expired dwell after a slow SDK call; sweeps always wait from now.
+        let now = Instant::now();
+        let anchor =
+            if matches!(self.plan.program, Program::Sweep(_)) || dispatched + step.dwell <= now {
+                now
+            } else {
+                dispatched
+            };
         self.deadline = anchor + step.dwell;
     }
 }
@@ -802,6 +805,20 @@ mod tests {
             assert_eq!(r.current(), Some("2/2 · B 1/1 · 1/1 · end"));
             assert_eq!((r.index, r.group, r.repeat, r.step), (10, 0, 0, 0));
         }
+    }
+    #[test]
+    fn overdue_ack_does_not_run_the_next_sequence_point_immediately() {
+        let mut p = defaults();
+        p["sequence"]["groups"][0]["steps"] = json!([
+            {"name":"short", "voltage":4., "current":null, "output":null, "dwellSeconds":0.05}
+        ]);
+        let mut run = Plan::compile("sequence", &p["sequence"])
+            .unwrap()
+            .start(OFF, Some(30000))
+            .unwrap();
+        let now = Instant::now();
+        run.confirmed(run.advance(), now - Duration::from_millis(300));
+        assert!(run.deadline >= now + Duration::from_millis(50));
     }
     #[test]
     fn countdown_and_point_history_follow_only_confirmed_steps() {

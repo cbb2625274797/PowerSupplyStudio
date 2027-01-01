@@ -71,7 +71,11 @@ export function createApp(read = current, historyModule = history) {
         if (changed(slots[i], deps)) effects.push(() => { slots[i]?.cleanup?.(); slots[i] = { deps, cleanup: fn() }; });
       },
     };
-    const jsx = (type, props) => { if (props.context) context = props.context; };
+    const notices = [];
+    const jsx = (type, props) => {
+      if (props.context) context = props.context;
+      if (type === 'div' && (props.role === 'alert' || props.role === 'status')) notices.push(props);
+    };
     const { App } = load({ react, 'react/jsx-runtime': { jsx, jsxs: jsx }, 'react-dom': {}, 'lucide-react': {},
       './useDp200Config': { useDp200Config: () => ({}) }, './pages/Dashboard': {}, './pages/InstrumentPages': {},
       './pages/AutomationPage': {}, './pages/TriggerPage': {}, './styles/global.css': {},
@@ -82,6 +86,7 @@ export function createApp(read = current, historyModule = history) {
         assert.ok(turn < 20, 'effects should settle');
         if (dirty) {
           dirty = false; index = 0;
+          notices.length = 0;
           App();
           for (const run of effects.splice(0)) run();
         }
@@ -91,7 +96,7 @@ export function createApp(read = current, historyModule = history) {
     }
     await flush();
     return {
-      state, pss, flush, get context() { return context; }, get snapshot() { return context.snapshot; },
+      state, pss, flush, notices, get context() { return context; }, get snapshot() { return context.snapshot; },
       refresh() { context.refresh(); return flush(); },
       confirm(setpoint) {
         context.runAction('setpoint', async () => ({ ok: true,

@@ -12,12 +12,12 @@ export function makeAgentPrompt(executable: string, instanceId: string, apiVersi
   const guide = readFileSync(path.join(folder, 'references', 'guide.md'), 'utf8');
   const client = lstatSync(path.join(folder, 'bin', 'dp200.exe'));
   if (!/^name: dp200-studio\r?$/m.test(entry) || !entry.includes('references/guide.md')
-    || guide.split(/\r?\n/, 1)[0] !== `# DP200 Studio · Electron 本机 API ${apiVersion}`
+    || guide.split(/\r?\n/, 1)[0] !== `# 伏序 VoltHelm · Electron 本机 API ${apiVersion}`
     || !client.isFile() || client.size < 1024)
     throw new Error('Incompatible skill');
 
   return [
-    `请接入这台 Windows 电脑上的 Power Supply Studio（Electron，DP200，API ${apiVersion}），本次只读检查，不扫描、不连接、不改变输出或设置。`,
+    `请接入这台 Windows 电脑上的 伏序 VoltHelm（Electron，DP200，API ${apiVersion}），本次只读检查，不扫描、不连接、不改变输出或设置。`,
     `随包 Skill 目录："${folder}"。先读此处的 SKILL.md 和 references/guide.md。若支持用户级本地安装且尚未安装，仅安装此 SKILL.md 到 dp200-studio 目录；不要覆盖已有版本或联网下载。始终使用本次随包指南和客户端。`,
     String.raw`在上述目录用 PowerShell 运行：& .\bin\dp200.exe --instance ${instanceId} inspect`,
     '客户端自动核验本机实例。不要更换目标、使用代理或跟随重定向。只使用安全注入的 DP200_API_TOKEN 或由我在本机终端隐藏输入。不要读取剪贴板、在聊天中索取令牌或把令牌放入命令、文件和日志。无法访问本机、安全认证或核对版本时说明原因并停止。',

@@ -93,6 +93,10 @@ function bluetoothName(value: unknown): value is string {
 
 function checkLive(state: unknown, sessionId: string): void {
   // BLE may report canControl=false, and automation does not disable dedicated transactions.
+  if (plain(state) && state.writeUnconfirmed === true)
+    throw new Dp200Error('设备写入未确认，普通设备设置已锁定，请核对设备面板。');
+  if (plain(state) && state.writeVerificationPending === true)
+    throw new Dp200Error('设备写入正在只读复核，普通设备设置暂时锁定。');
   if (!plain(state) || state.sessionId !== sessionId || state.sourceKind !== 'hardware' || state.model !== 'DP200'
     || state.controlSurface !== 'dp200-dedicated-edit' || state.isConnected !== true || state.hasTelemetry !== true
     || state.isSimulated !== false || state.isReplaying !== false || typeof state.canControl !== 'boolean'

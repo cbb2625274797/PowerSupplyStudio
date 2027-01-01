@@ -195,7 +195,7 @@ fn syntax(action: &str) -> &'static str {
 
 fn help(selected: Option<&str>) -> Invocation {
     let mut out = String::from(
-        "Power Supply Studio loopback client\nUsage: dp200 [--instance lowercase_hex32 | --base-url http://127.0.0.1:<port>] [--write] ACTION [OPTIONS]\n       dp200 --self-test (offline)\n       dp200 [ACTION] -h | --help\nStart with inspect to check API compatibility and read current state.\n--write is required only for state-changing actions, before ACTION.\n",
+        "伏序 VoltHelm loopback client\nUsage: dp200 [--instance lowercase_hex32 | --base-url http://127.0.0.1:<port>] [--write] ACTION [OPTIONS]\n       dp200 --self-test (offline)\n       dp200 [ACTION] -h | --help\nStart with inspect to check API compatibility and read current state.\n--write is required only for state-changing actions, before ACTION.\n",
     );
     for &(action, method, _) in ROUTES {
         if selected.is_none() || selected == Some(action) {

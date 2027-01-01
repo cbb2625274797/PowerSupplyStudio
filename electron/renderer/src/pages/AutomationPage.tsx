@@ -85,12 +85,13 @@ export function AutomationPage({ context }: { context: PageContext }) {
   const carriedDraft = !!draft && draft.visit !== visit;
   const targetName = state?.connection.deviceName || (state?.sourceKind === 'simulation' ? '仿真设备' : '当前设备');
   const progress = Math.round(Math.max(0, Math.min(1, automation?.progress ?? state?.automationProgress ?? 0)) * 100);
-  const reason = running ? '运行中，编辑已锁定' : error || (tooLarge ? '程序超过宿主 64 KiB 上限，可保存到本地。'
+  const reason = state?.writeUnconfirmed ? '设备写入未确认，禁止启动。请核对设备面板。'
+    : state?.writeVerificationPending ? '设备写入正在只读复核，暂不能启动其他自动化。'
+    : running ? '运行中，编辑已锁定' : error || (tooLarge ? '程序超过宿主 64 KiB 上限，可保存到本地。'
     : context.isPreview ? '本地预览不运行自动化' : waitingForPrograms ? '等待读取宿主程序' : !online ? '宿主不可用，仅可本地编辑'
     : kind === 'sequence' && programs && !expanded(programs.sequence) ? '请添加步骤。'
     : !activeSession || !state?.hasTelemetry || !context.canControl ? '需要可控的实时会话和有效遥测。'
-    : state.fault?.active ? (state.fault.code === 'WRITE_UNCONFIRMED' ? '写入未确认，禁止启动。' : '设备故障，禁止启动。')
-    : latest?.mode === 'Fault' ? '设备故障，禁止启动。'
+    : state.fault?.active || latest?.mode === 'Fault' ? '设备故障，禁止启动。'
     : state.isBusy || busy || reading ? '操作进行中' : '');
   const editSequence = useCallback((sequence: Drafts['sequence']) => edit('sequence', sequence), [edit]);
   const sweep = edited.sweep?.value ?? base.sweep;
@@ -154,7 +155,7 @@ export function AutomationPage({ context }: { context: PageContext }) {
             : <button className="button button-primary" disabled={!!reason} onClick={run}><Play size={15} />运行{labels[kind]}</button>}
           <button className="button au-emergency" disabled={!context.canEmergencyStop} onClick={() => context.emergencyStop()}><OctagonX size={16} />紧急关断</button>
           {reason && <small role="status" className="au-warn">{reason}</small>}
-          <small>自然完成后恢复启动时的电压、电流和输出开关；手动停止或异常时仅安全关闭，不恢复输出。</small>
+          <small>自然完成时尝试恢复启动时的电压、电流和输出开关。手动停止会请求关断。异常中止不保证关闭输出，务必核对设备面板。</small>
         </section>
         <Events events={automation?.events ?? []} />
       </aside>

@@ -1,7 +1,7 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "title": "Power Supply Studio Local API",
+    "title": "伏序 VoltHelm Local API",
     "version": "1.4.0",
     "description": "Process-local control/observation API. It listens only on 127.0.0.1 at a dynamic port and requires a per-process random Bearer token. Use the System tab to copy the token to the clipboard. Every mutating request requires application/json and a JSON object body whose declared required properties are all present; an omitted property is rejected with 422 instead of defaulting to zero. Telemetry is paged with a bounded cursor (max limit 2000). Operation responses are correlated to a sessionId; stale session IDs are rejected. The API never retries device writes. DP200 edits are confirmed only after the existing ACK and readback transaction; ClearCapacity remains zero. No raw BLE commands or arbitrary file paths are accepted. Every mutating request requires a unique Idempotency-Key (16-128 ASCII alphanumeric, dot, underscore or hyphen). Consumed keys are never replayed, including failed or unknown operations. State.limits is simulation-only; explicit DP200 settings and preset reads are separate transactions. The DP200 settings and presets endpoints never switch output, apply presets or clear capacity. With valid live telemetry, the UI automatically reads these resources once on first display. Editing a draft, switching groups and reading back never send device writes. Trigger capture rules observe live telemetry only; configuration, arming/disarming and saving do not issue device commands. Trigger records use a fixed LocalApplicationData directory and retain at most 32 recent captures / 500000 samples in memory. A server deadline returns 504 operation_unknown; clients must not retry writes automatically. Emergency shutdown is a dedicated cancellation-and-output-off transaction with session verification; clients must not substitute a regular output write."
   },
@@ -118,6 +118,14 @@
           },
           "isAutomationRunning": {
             "type": "boolean"
+          },
+          "writeVerificationPending": {
+            "type": "boolean",
+            "description": "An acknowledged automation write awaits one bounded read-only check. Ordinary edits are locked; no write is replayed."
+          },
+          "writeUnconfirmed": {
+            "type": "boolean",
+            "description": "An unresolved write locks ordinary edits for this session. Check the device panel; do not retry. Distinct from fault; emergency stop remains available."
           },
           "model": {
             "type": [

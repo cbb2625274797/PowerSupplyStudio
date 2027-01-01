@@ -19,15 +19,16 @@ const clock = () => new Date().toLocaleTimeString('zh-CN', { hour12: false });
 export function useDp200Config(state: AppState | null, preview: boolean, busy: boolean) {
   // Losing Rust meter access must not reset revisions or the automatic read attempt.
   const dedicated = state?.controlSurface === 'dp200-dedicated-edit';
+  const writeLocked = state?.writeUnconfirmed || state?.writeVerificationPending;
   const waiting = state?.rustTools === true && state.controlSurface === 'none' && state.hasTelemetry === false;
   const session = !preview && state?.connection.hostBridge === 'ready' && state.connection.mode === 'connected'
-    && state.sourceKind === 'hardware' && (dedicated || waiting) && !state.isReplaying
+    && state.sourceKind === 'hardware' && (dedicated || waiting || writeLocked) && !state.isReplaying
     && state.sessionId && state.sessionId !== 'none' ? state.sessionId : null;
   const [snapshot, setSnapshot] = useState(empty);
   const data = snapshot.session === session ? snapshot : empty;
   const operation = useRef<symbol | null>(null);
   const attempted = useRef(false);
-  const ready = !!session && dedicated && state?.hasTelemetry === true && !state.isBusy && !busy;
+  const ready = !!session && dedicated && !writeLocked && state?.hasTelemetry === true && !state.isBusy && !busy;
   const readableSession = useRef<string | null>(null);
   useLayoutEffect(() => {
     readableSession.current = ready ? session : null;
@@ -120,7 +121,9 @@ export function useDp200Config(state: AppState | null, preview: boolean, busy: b
   };
   const active = data.presets?.groups.find(group => group.index === data.presets?.activeIndex);
   const initialized = Boolean(data.readAt || data.failed);
-  const message = session && waiting
+  const message = session && state?.writeUnconfirmed ? '写入未确认，设备配置暂不可读，请核对设备面板。'
+    : session && state?.writeVerificationPending ? '写入复核中，设备配置暂不可读。'
+    : session && waiting
     ? '仪表数据暂不可用，设备设置只读。' + (data.failed ? data.message : '') : data.message;
   return { ...data, message, session, active, initialized, canRead, canSave, canSaveOffline, read, save, selectPreset };
 }

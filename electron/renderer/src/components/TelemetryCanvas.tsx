@@ -14,14 +14,25 @@ interface InstrumentGaugeProps {
   voltageStep?: number;
 }
 
+interface GaugeSpring { response: number; damping: number; }
+interface GaugePoint { index: number; value: number; visualValue: number; angle: number; radius: number; x: number; y: number; stemX: number; stemY: number; unit: string; }
+interface GaugeDrag { pointerId: number; index: number; angle: number; rawValue: number; initial: number; displayed: number; element: SVGGElement; }
+
 const gaugeScale = [30, 10, 180];
 const gaugeColors = ['#a394ff', '#f79ab0', '#72d9ad'];
+const gaugeSpring: GaugeSpring = { response: 18, damping: 0.62 };
+
+function springStep(value: number, velocity: number, target: number, elapsed: number) {
+  const acceleration = gaugeSpring.response * gaugeSpring.response * (target - value)
+    - 2 * gaugeSpring.damping * gaugeSpring.response * velocity;
+  const nextVelocity = velocity + acceleration * elapsed;
+  return { value: value + nextVelocity * elapsed, velocity: nextVelocity };
+}
 
 function readoutPosition({ x, y }: { x: number; y: number }, size: { width: number; height: number }) {
   const width = 104, height = 48, gap = 15;
   const left = x < size.width / 2 ? x - width - gap : x + gap;
   const top = y < size.height / 2 ? y - height - gap : y + gap;
-  // Prefer the outside of the dial. In narrow panels, move above/below the grip instead.
   if (left >= 0 && left + width <= size.width) {
     return { width, height, left, top: clamp(y - height / 2, 0, size.height - height) };
   }
@@ -36,20 +47,11 @@ export function InstrumentGauge({ telemetry, voltageDraft, currentDraft, disable
   const stageRef = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState({ width: 218, height: 182 });
   const [activeGrip, setActiveGrip] = useState<{ index: number; snapped: boolean } | null>(null);
-  const dragRef = useRef<{
-    pointerId: number;
-    index: number;
-    angle: number;
-    rawValue: number;
-    initial: number;
-    displayed: number;
-    element: SVGGElement;
-  } | null>(null);
+  const dragRef = useRef<GaugeDrag | null>(null);
   const drafts = [voltageDraft, currentDraft];
-  // Scale the whole dial proportionally with its stage so it stays balanced
-  // when the panel stretches on large/fullscreen windows. At 182 px this is 1.
   const scale = Math.max(0.7, Math.min(size.width, size.height) / 182);
-  const draftValue = (index: number) => clamp(Number(drafts[index]) || 0, 0, gaugeScale[index]);
+  const draftValue = (index: number): number => clamp(Number(drafts[index]) || 0, 0, gaugeScale[index]);
+  const draftTargets = [draftValue(0), draftValue(1)];
   const endDrag = () => {
     const drag = dragRef.current;
     if (!drag) return;
@@ -80,7 +82,6 @@ export function InstrumentGauge({ telemetry, voltageDraft, currentDraft, disable
     };
   }, []);
 
-  // Keep the continuous angle independent of the snapped draft, even while Shift is held.
   const showDraft = (snapped: boolean) => {
     const drag = dragRef.current;
     if (!drag || disabled) return;
@@ -98,12 +99,10 @@ export function InstrumentGauge({ telemetry, voltageDraft, currentDraft, disable
     if (event.key === 'Escape') endDrag();
     else if (event.key === 'Shift') showDraft(event.shiftKey);
   };
-
   const pointerAngle = (event: PointerEvent<SVGGElement>) => {
     const bounds = stageRef.current!.getBoundingClientRect();
     const x = event.clientX - bounds.left - bounds.width / 2;
     const y = event.clientY - bounds.top - bounds.height / 2;
-    // Ignore the center, where a pointer angle is unstable.
     return Math.hypot(x, y) < 12 ? null : Math.atan2(y, x);
   };
   const startDrag = (event: PointerEvent<SVGGElement>, index: number) => {
@@ -122,7 +121,6 @@ export function InstrumentGauge({ telemetry, voltageDraft, currentDraft, disable
     if (disabled || !drag || drag.pointerId !== event.pointerId) return;
     const angle = pointerAngle(event);
     if (angle == null) return;
-    // Integrate the shortest angular delta; clamp at endpoints instead of wrapping max to zero.
     const delta = Math.atan2(Math.sin(angle - drag.angle), Math.cos(angle - drag.angle));
     drag.angle = angle;
     drag.rawValue = clamp(drag.rawValue + delta / (Math.PI * 2) * gaugeScale[drag.index], 0, gaugeScale[drag.index]);
@@ -151,33 +149,51 @@ export function InstrumentGauge({ telemetry, voltageDraft, currentDraft, disable
     const kStep = index === 0 ? voltageStep : 0.001;
     onDraftChange(index, (Math.round(clamp(next, 0, gaugeScale[index]) / kStep) * kStep).toFixed(index === 0 && voltageStep === 0.01 ? 2 : 3));
   };
+
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const valuesRef = useRef([0, 0, 0]);
-  const targets = [telemetry?.voltageV, telemetry?.currentA, telemetry?.powerW];
+  const ringValuesRef = useRef<number[]>([0, 0, 0]);
+  const ringVelocitiesRef = useRef<number[]>([0, 0, 0]);
+  const ringTargetsRef = useRef<Array<number | null | undefined>>([null, null, null]);
+  const wakeRingsRef = useRef<() => void>(() => {});
+  ringTargetsRef.current = [telemetry?.voltageV, telemetry?.currentA, telemetry?.powerW];
 
   useEffect(() => {
     const canvas = canvasRef.current;
     const host = canvas?.parentElement;
     const context = canvas?.getContext('2d');
     if (!canvas || !host || !context) return;
-
-    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    const values = valuesRef.current;
+    const reducedMotion = typeof window.matchMedia === 'function'
+      && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const values = ringValuesRef.current;
+    const velocities = ringVelocitiesRef.current;
     let frame = 0;
     let settleTimer = 0;
     let disposed = false;
+    let previousTime = 0;
 
-    const draw = () => {
+    const snap = () => {
+      ringTargetsRef.current.forEach((rawValue, index) => {
+        values[index] = rawValue == null ? 0 : clamp(rawValue / gaugeScale[index], 0, 1);
+        velocities[index] = 0;
+      });
+    };
+    const draw = (now: number) => {
+      frame = 0;
       if (disposed) return;
       const width = host.clientWidth;
       const height = host.clientHeight;
       const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
       if (width < 1 || height < 1) return;
-      canvas.width = Math.round(width * pixelRatio);
-      canvas.height = Math.round(height * pixelRatio);
+      const elapsed = previousTime ? Math.min(0.032, Math.max(0.001, (now - previousTime) / 1000)) : 1 / 60;
+      previousTime = now;
+      const backingWidth = Math.round(width * pixelRatio);
+      const backingHeight = Math.round(height * pixelRatio);
+      if (canvas.width !== backingWidth || canvas.height !== backingHeight) {
+        canvas.width = backingWidth;
+        canvas.height = backingHeight;
+      }
       context.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
       context.clearRect(0, 0, width, height);
-
       const cx = width / 2;
       const cy = height / 2;
       const unit = Math.max(0.7, Math.min(width, height) / 182);
@@ -187,15 +203,21 @@ export function InstrumentGauge({ telemetry, voltageDraft, currentDraft, disable
       const radii = [maxRadius, maxRadius - ringGap, maxRadius - ringGap * 2];
       let animating = false;
 
-      targets.forEach((rawValue, index) => {
-        const target = rawValue == null ? 0 : Math.max(0, Math.min(1, rawValue / gaugeScale[index]));
+      ringTargetsRef.current.forEach((rawValue, index) => {
+        const target = rawValue == null ? 0 : clamp(rawValue / gaugeScale[index], 0, 1);
         if (reducedMotion) {
           values[index] = target;
+          velocities[index] = 0;
         } else {
-          values[index] += (target - values[index]) * 0.16;
-          if (Math.abs(target - values[index]) > 0.001) animating = true;
+          const next = springStep(values[index], velocities[index], target, elapsed);
+          values[index] = next.value;
+          velocities[index] = next.velocity;
+          if (Math.abs(target - values[index]) > 0.00025 || Math.abs(velocities[index]) > 0.001) animating = true;
+          else {
+            values[index] = target;
+            velocities[index] = 0;
+          }
         }
-
         const radius = radii[index];
         context.beginPath();
         context.arc(cx, cy, radius, -Math.PI / 2, Math.PI * 1.5);
@@ -203,59 +225,135 @@ export function InstrumentGauge({ telemetry, voltageDraft, currentDraft, disable
         context.lineWidth = ringWidth;
         context.lineCap = 'round';
         context.stroke();
-
-        if (rawValue == null || values[index] <= 0.002) return;
+        if (values[index] <= 0.002) return;
         const gradient = context.createLinearGradient(cx - radius, cy + radius, cx + radius, cy - radius);
         gradient.addColorStop(0, gaugeColors[index]);
         gradient.addColorStop(1, index === 0 ? '#e9a0d1' : gaugeColors[index]);
         context.beginPath();
-        context.arc(cx, cy, radius, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * values[index]);
+        context.arc(cx, cy, radius, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * Math.min(1, Math.max(0, values[index])));
         context.strokeStyle = gradient;
         context.lineWidth = ringWidth;
         context.lineCap = 'round';
         context.stroke();
       });
-
       if (animating) frame = window.requestAnimationFrame(draw);
+      else previousTime = 0;
     };
-
-    const scheduleDraw = () => {
-      window.clearTimeout(settleTimer);
+    const wake = () => {
       if (disposed) return;
-      if (host.closest('.sidebar-animating')) {
-        settleTimer = window.setTimeout(scheduleDraw, 50);
+      if (reducedMotion || typeof window.requestAnimationFrame !== 'function') {
+        snap();
+        draw(typeof performance === 'undefined' ? 0 : performance.now());
         return;
       }
-      window.cancelAnimationFrame(frame);
+      if (frame) return;
+      if (host.closest('.sidebar-animating')) {
+        window.clearTimeout(settleTimer);
+        settleTimer = window.setTimeout(wake, 50);
+        return;
+      }
       frame = window.requestAnimationFrame(draw);
     };
-
-    scheduleDraw();
-    const observer = new ResizeObserver(() => {
-      window.cancelAnimationFrame(frame);
-      scheduleDraw();
-    });
+    wakeRingsRef.current = wake;
+    wake();
+    const observer = new ResizeObserver(wake);
     observer.observe(host);
     return () => {
       disposed = true;
+      wakeRingsRef.current = () => {};
       window.clearTimeout(settleTimer);
       observer.disconnect();
-      window.cancelAnimationFrame(frame);
+      if (typeof window.cancelAnimationFrame === 'function') window.cancelAnimationFrame(frame);
     };
-  }, [telemetry?.voltageV, telemetry?.currentA, telemetry?.powerW]);
+  }, []);
 
-  // Grip sits directly on its ring track so the slider handle and the progress arc stay attached.
+  const ringVoltage = telemetry?.voltageV;
+  const ringCurrent = telemetry?.currentA;
+  const ringPower = telemetry?.powerW;
+  useEffect(() => {
+    wakeRingsRef.current();
+  }, [ringVoltage, ringCurrent, ringPower]);
+
+  const gripValuesRef = useRef<number[]>([draftTargets[0], draftTargets[1]]);
+  const gripVelocitiesRef = useRef<number[]>([0, 0]);
+  const gripTargetsRef = useRef<number[]>([draftTargets[0], draftTargets[1]]);
+  const wakeGripsRef = useRef<() => void>(() => {});
+  const [gripValues, setGripValues] = useState<number[]>([draftTargets[0], draftTargets[1]]);
+  gripTargetsRef.current = [draftTargets[0], draftTargets[1]];
+
+  useEffect(() => {
+    const reducedMotion = typeof window.matchMedia === 'function'
+      && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    let frame = 0;
+    let disposed = false;
+    let previousTime = 0;
+    const values = gripValuesRef.current;
+    const velocities = gripVelocitiesRef.current;
+
+    const snap = () => {
+      const targets = gripTargetsRef.current;
+      const same = targets.every((target, index) => values[index] === target && velocities[index] === 0);
+      values[0] = targets[0];
+      values[1] = targets[1];
+      velocities[0] = 0;
+      velocities[1] = 0;
+      if (!same) setGripValues([...values]);
+    };
+    const draw = (now: number) => {
+      frame = 0;
+      if (disposed) return;
+      const elapsed = previousTime ? Math.min(0.032, Math.max(0.001, (now - previousTime) / 1000)) : 1 / 60;
+      previousTime = now;
+      const targets = gripTargetsRef.current;
+      let moving = false;
+      for (let index = 0; index < 2; index += 1) {
+        const limit = gaugeScale[index];
+        const next = springStep(values[index] / limit, velocities[index], targets[index] / limit, elapsed);
+        values[index] = next.value * limit;
+        velocities[index] = next.velocity;
+        if (Math.abs(targets[index] - values[index]) > limit * 0.00012 || Math.abs(velocities[index]) > 0.001) moving = true;
+        else {
+          values[index] = targets[index];
+          velocities[index] = 0;
+        }
+      }
+      setGripValues([...values]);
+      if (moving) frame = window.requestAnimationFrame(draw);
+      else previousTime = 0;
+    };
+    const wake = () => {
+      if (disposed) return;
+      if (reducedMotion || typeof window.requestAnimationFrame !== 'function') {
+        snap();
+        return;
+      }
+      if (frame) return;
+      frame = window.requestAnimationFrame(draw);
+    };
+    wakeGripsRef.current = wake;
+    wake();
+    return () => {
+      disposed = true;
+      wakeGripsRef.current = () => {};
+      if (typeof window.cancelAnimationFrame === 'function') window.cancelAnimationFrame(frame);
+    };
+  }, []);
+
+  useEffect(() => {
+    wakeGripsRef.current();
+  }, [draftTargets[0], draftTargets[1], disabled]);
+
   const ringUnit = Math.max(0.7, Math.min(size.width, size.height) / 182);
-  const grips = drafts.map((_, index) => {
-    const value = draftValue(index);
-    const angle = -Math.PI / 2 + value / gaugeScale[index] * Math.PI * 2;
+  const grips: GaugePoint[] = draftTargets.map((value, index) => {
+    const visualValue = clamp(gripValues[index], 0, gaugeScale[index]);
+    const angle = -Math.PI / 2 + visualValue / gaugeScale[index] * Math.PI * 2;
     const radius = Math.min(size.width, size.height) * 0.395 - index * 17 * ringUnit;
     const x = size.width / 2 + Math.cos(angle) * radius;
     const y = size.height / 2 + Math.sin(angle) * radius;
     const stemInner = Math.max(0, radius - 11 * scale);
     const stemX = size.width / 2 + Math.cos(angle) * stemInner;
     const stemY = size.height / 2 + Math.sin(angle) * stemInner;
-    return { index, value, angle, radius, x, y, stemX, stemY, unit: index === 0 ? 'V' : 'A' };
+    return { index, value, visualValue, angle, radius, x, y, stemX, stemY, unit: index === 0 ? 'V' : 'A' };
   });
   const grip = activeGrip && !disabled ? grips[activeGrip.index] : null;
 
@@ -263,25 +361,23 @@ export function InstrumentGauge({ telemetry, voltageDraft, currentDraft, disable
     <div ref={stageRef} className="gauge-stage" style={{ '--gauge-scale': scale } as CSSProperties}>
       <canvas ref={canvasRef} className="instrument-gauge" aria-hidden="true" />
       <svg className="gauge-controls" width={size.width} height={size.height} role="group" aria-label="设定值草稿控制">
-        {grips.map(({ index, value, x, y, stemX, stemY, unit }) => {
-          return (
-            <g key={index} className="gauge-slider" role="slider" tabIndex={disabled ? -1 : 0}
-              aria-label={index === 0 ? '电压设定值草稿，单位伏特 V' : '电流上限草稿，单位安培 A'}
-              aria-valuemin={0} aria-valuemax={gaugeScale[index]} aria-valuenow={value}
-              aria-valuetext={`${value.toFixed(3)} ${unit}`} aria-disabled={disabled}
-              style={{ color: gaugeColors[index] }}
-              onPointerDown={(event) => startDrag(event, index)} onPointerMove={moveDrag}
-              onPointerUp={(event) => finishPointer(event, true)} onPointerCancel={finishPointer} onLostPointerCapture={finishPointer}
-              onKeyDown={(event) => { handleDragKey(event); adjustDraft(event, index); }} onKeyUp={handleDragKey}
-              onBlur={endDrag}>
-              {!activeGrip && <title>{`${index === 0 ? '电压' : '电流'}草稿 ${value.toFixed(3)} ${unit} · 按住 Shift 吸附整数`}</title>}
-              <line className="gauge-stem" x1={stemX} y1={stemY} x2={x} y2={y} />
-              <circle className="gauge-grip-focus" cx={x} cy={y} r={10 * scale} />
-              <circle className="gauge-grip" cx={x} cy={y} r={5 * scale} />
-              <circle className="gauge-grip-hit" cx={x} cy={y} r={10 * scale} />
-            </g>
-          );
-        })}
+        {grips.map(({ index, value, x, y, stemX, stemY, unit }) => (
+          <g key={index} className="gauge-slider" role="slider" tabIndex={disabled ? -1 : 0}
+            aria-label={index === 0 ? '电压设定值草稿，单位伏特 V' : '电流上限草稿，单位安培 A'}
+            aria-valuemin={0} aria-valuemax={gaugeScale[index]} aria-valuenow={value}
+            aria-valuetext={`${value.toFixed(3)} ${unit}`} aria-disabled={disabled}
+            style={{ color: gaugeColors[index] }}
+            onPointerDown={(event) => startDrag(event, index)} onPointerMove={moveDrag}
+            onPointerUp={(event) => finishPointer(event, true)} onPointerCancel={finishPointer} onLostPointerCapture={finishPointer}
+            onKeyDown={(event) => { handleDragKey(event); adjustDraft(event, index); }} onKeyUp={handleDragKey}
+            onBlur={endDrag}>
+            {!activeGrip && <title>{`${index === 0 ? '电压' : '电流'}草稿 ${value.toFixed(3)} ${unit} · 按住 Shift 吸附整数`}</title>}
+            <line className="gauge-stem" x1={stemX} y1={stemY} x2={x} y2={y} />
+            <circle className="gauge-grip-focus" cx={x} cy={y} r={10 * scale} />
+            <circle className="gauge-grip" cx={x} cy={y} r={5 * scale} />
+            <circle className="gauge-grip-hit" cx={x} cy={y} r={10 * scale} />
+          </g>
+        ))}
       </svg>
       {grip && <div className="gauge-readout" aria-hidden="true" style={{ ...readoutPosition(grip, size), color: gaugeColors[grip.index] }}>
         <span>{grip.index === 0 ? '设定电压' : '电流上限'}{activeGrip?.snapped && ' · 已吸附'}</span>

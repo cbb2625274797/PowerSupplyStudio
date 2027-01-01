@@ -272,7 +272,7 @@ fn prompt() -> Result<String> {
         let mut stderr = std::io::stderr().lock();
         write!(
             stderr,
-            "Current Power Supply Studio Bearer token (input hidden): "
+            "Current 伏序 VoltHelm Bearer token (input hidden): "
         )
         .map_err(|_| unavailable())?;
         stderr.flush().map_err(|_| unavailable())?;

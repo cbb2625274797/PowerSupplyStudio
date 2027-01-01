@@ -28,3 +28,6 @@ electron/artifacts/
 Thumbs.db
 .vscode/
 .idea/
+
+# Local Windows launch shortcuts
+/*.lnk

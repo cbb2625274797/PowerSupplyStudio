@@ -175,7 +175,9 @@ async function suite() {
     } else {
       const uncertain = read('state');
       assert.equal(uncertain.controlSurface, 'none');
-      assert.ok(uncertain.fault);
+      assert.equal(uncertain.writeUnconfirmed, true);
+      assert.equal(uncertain.writeVerificationPending, false);
+      assert.equal(uncertain.fault, null);
       assert.equal(read('dp200-bluetooth-name', ...sid).name, before.name);
     }
     const closed = write(['ble-disconnect', ...sid], 'POST ble/disconnect', body);

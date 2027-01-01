@@ -5,7 +5,7 @@ use super::*;
 
 pub(super) const DISCONNECTED: i32 = -4;
 const PROBE_AFTER: Duration = Duration::from_millis(2300);
-const PROBE_TIMEOUT_MS: u32 = 550;
+pub(super) const PROBE_TIMEOUT_MS: u32 = 550;
 const PROBE_INTERVAL: Duration = Duration::from_secs(2);
 const FRESH_FOR: Duration = Duration::from_secs(3);
 const LINK_TIMEOUT: Duration = Duration::from_secs(12);
@@ -487,7 +487,11 @@ impl Session {
                 ));
             }
         }
-        if self.meter_age() >= PROBE_AFTER || self.health.last_frame.elapsed() >= PROBE_AFTER {
+        // Drain the queue and honor protection while confirming, but do not
+        // let a recovery probe compete with the single transaction readback.
+        if !self.automation_verifying()
+            && (self.meter_age() >= PROBE_AFTER || self.health.last_frame.elapsed() >= PROBE_AFTER)
+        {
             let first = !self.health.degraded;
             self.health.degraded = true;
             self.probe(&mut status)?;

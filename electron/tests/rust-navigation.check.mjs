@@ -12,7 +12,7 @@ const stress = soak || mode === '--switch-stress';
 const quitOpening = mode === '--quit-opening' || mode === '--restart-quit';
 const quitScan = mode === '--quit-scan' || mode === '--restart-scan';
 const stopScan = mode === '--stop-scan';
-const shell = 'Power Supply Studio.exe';
+const shell = 'VoltHelm.exe';
 const host = 'PowerSupplyStudio.exe';
 let phase = 'arguments';
 function check(ok) { if (!ok) throw Error(); }

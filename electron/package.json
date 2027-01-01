@@ -2,7 +2,7 @@
   "name": "power-supply-studio-electron",
   "version": "1.0.5",
   "private": true,
-  "description": "Windows-focused Power Supply Studio desktop application",
+  "description": "VoltHelm — DP200 power supply control, automation and analysis",
   "type": "module",
   "main": "out/main/index.js",
   "scripts": {
@@ -41,7 +41,7 @@
   },
   "build": {
     "appId": "studio.powersupply.desktop",
-    "productName": "Power Supply Studio",
+    "productName": "VoltHelm",
     "directories": {
       "output": "artifacts/build-rust"
     },
@@ -55,14 +55,16 @@
     "win": {
       "target": ["nsis"],
       "icon": "build/icon.ico",
-      "artifactName": "PowerSupplyStudio-${version}-Rust-${arch}.${ext}"
+      "artifactName": "VoltHelm-${version}-Rust-${arch}.${ext}"
     },
     "nsis": {
-      "artifactName": "PowerSupplyStudio-${version}-Rust-${arch}-Setup.${ext}",
+      "artifactName": "VoltHelm-${version}-Rust-${arch}-Setup.${ext}",
       "packElevateHelper": false,
       "runAfterFinish": false,
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
+      "shortcutName": "伏序 VoltHelm",
+      "uninstallDisplayName": "伏序 VoltHelm",
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true
     }

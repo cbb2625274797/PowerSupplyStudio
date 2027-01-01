@@ -112,7 +112,7 @@ async function checkNavigation(run, sessionId) {
     const checkpoint = { page: label, sequence: current.sequence };
     if (label === '系统') {
       const version = await run('document.querySelector(".system-version-row strong")?.innerText.trim()');
-      assert.equal(version, '1.0.5 · Rust · 迁移 6');
+      assert.equal(version, 'VoltHelm 1.0.5 · Rust · 迁移 6');
       await checkSecurity(run, true);
       checkpoint.version = version;
     }
@@ -239,7 +239,7 @@ async function checkRejectedHost(run) {
   await until(() => run('document.body.innerText.includes("宿主离线")'), 'offline indicator');
   await run('document.querySelector(".primary-nav button[title=系统]").click()');
   const version = await until(() => run('document.querySelector(".system-version-row strong")?.innerText.trim()'), 'system version');
-  assert.equal(version, '1.0.5 · 宿主未就绪');
+  assert.equal(version, 'VoltHelm 1.0.5 · 宿主未就绪');
   assert.equal(await run('document.body.innerText.includes("宿主未就绪")'), true);
   await checkSecurity(run, false);
   // Cross the first auto-restart interval before exercising explicit retry.
@@ -285,6 +285,7 @@ async function checkPrompt(run) {
   clipboard.readText = read;
   assert.ok(clipboard.writeText === write && clipboard.readText === read);
   assert.equal(await run('window.pss.copyAgentPrompt()'), 'copied');
+  assert.ok(prompt.includes('伏序 VoltHelm'));
   assert.ok(!/[\x00-\x09\x0b\x0c\x0e-\x1f]|[a-f0-9]{64}/i.test(prompt));
   assert.ok(prompt.includes(join(process.resourcesPath, 'backend/skills/dp200-studio')));
   assert.ok(/& [.]\\bin\\dp200[.]exe --instance [a-f0-9]{32} inspect\r?$/m.test(prompt));
@@ -294,9 +295,15 @@ async function checkPrompt(run) {
 
 async function check(main) {
   assert.equal(app.isPackaged, true);
+  assert.equal(app.getName(), 'VoltHelm');
+  assert.equal(app.getPath('userData'), process.env.APPDATA);
   const run = js => main.webContents.executeJavaScript(js);
   assert.equal(main.webContents.getURL(), 'pss://app/index.html');
   await until(() => run('document.body.innerText.trim().length > 40'), 'main renderer');
+  assert.equal(await run('document.title'), '伏序 VoltHelm · DP200');
+  assert.equal(await run('document.querySelector(".brand-lockup strong").textContent'), '伏序');
+  assert.ok(await run('document.querySelector(".brand-lockup span").textContent.includes("VoltHelm")'));
+  assert.equal(await run('document.body.innerText.includes("电源工作室")'), false);
   if (rejection) return checkRejectedHost(run);
   if (restartTest) return checkRestartBudget(run);
   assert.equal(await run('typeof window.pss.openDesktopTool'), 'undefined');
@@ -332,6 +339,7 @@ async function check(main) {
   const migration = await checkMigration(main, run, sid);
   assert.equal((await run('window.pss.openDiagnostics()')).ok, true);
   const diag = await until(() => windows.find(w => w !== main && !w.webContents.isLoading() && w.webContents.getURL() === 'pss://app/diagnostics.html'), 'diagnostic window');
+  assert.equal(await diag.webContents.executeJavaScript('document.title'), '设备诊断 · 伏序 VoltHelm');
   const snapshot = await diag.webContents.executeJavaScript("window.diag.command('snapshot')");
   assert.equal(snapshot.ok, true);
   assert.equal(snapshot.snapshot.sessionId, sim.sessionId);

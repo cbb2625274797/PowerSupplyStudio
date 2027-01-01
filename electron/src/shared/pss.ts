@@ -73,6 +73,9 @@ export interface FaultState {
 export interface AppState {
   connection: ConnectionState;
   fault: FaultState | null;
+  /** Independent of hardware protection; neither state permits ordinary device edits. */
+  writeUnconfirmed?: boolean;
+  writeVerificationPending?: boolean;
   outputEnabled: boolean | null;
   setpoint: OutputSetpoint | null;
   protections: ProtectionState | null;

@@ -10,7 +10,7 @@ const limits = [
   { key: 'overheatCelsius', code: 'OTP', label: '过温', unit: '°C', min: 50, max: 80, decimals: 0, hwMin: 50, hwMax: 80 },
 ] as const;
 type Limit = typeof limits[number];
-type Props = { context: PageContext; fallback?: ProtectionState | null; note: string };
+type Props = { context: PageContext; fallback?: ProtectionState | null; note: string; writeLocked: boolean };
 
 function parseLimit(text: string, field: Limit, simulated = false) {
   if (!/^\d+(?:\.\d+)?$/.test(text)) return null;
@@ -23,7 +23,7 @@ function parseLimit(text: string, field: Limit, simulated = false) {
   return raw >= min && raw <= max ? raw : null;
 }
 
-export function DashboardProtection({ context, fallback, note }: Props) {
+export function DashboardProtection({ context, fallback, note, writeLocked }: Props) {
   const dp = context.dp200;
   const state = context.snapshot.state;
   const simulated = state?.sourceKind === 'simulation' && !context.isPreview;
@@ -32,9 +32,9 @@ export function DashboardProtection({ context, fallback, note }: Props) {
   const [draft, setDraft] = useState<{ field: Limit; text: string } | null>(null);
   const [savingSim, setSavingSim] = useState(false);
   const submitting = useRef(false);
-  const live = !!dp.session && dp.session === state?.sessionId && state.sourceKind === 'hardware'
+  const live = !writeLocked && !!dp.session && dp.session === state?.sessionId && state.sourceKind === 'hardware'
     && !context.isPreview && !state.isReplaying && context.hostAvailable;
-  const simEditable = simulated && !context.isPreview && !state?.isReplaying && context.hostAvailable
+  const simEditable = !writeLocked && simulated && !context.isPreview && !state?.isReplaying && context.hostAvailable
     && !state?.fault?.active && !state?.isAutomationRunning;
   const busy = dp.saving || dp.reading || context.busyAction !== null || savingSim;
   const simProt = state?.protections;
@@ -93,7 +93,7 @@ export function DashboardProtection({ context, fallback, note }: Props) {
     <div className="protection-list">
       {limits.map((item, index) => {
         const value = values[item.key];
-        const current = value == null ? (simulated ? undefined : preview[index]) : value / 10 ** item.decimals;
+        const current = writeLocked ? null : value == null ? (simulated ? undefined : preview[index]) : value / 10 ** item.decimals;
         const formatted = current == null ? '--' : current.toFixed(item.decimals);
         const editing = field === item;
         const minShow = simulated ? item.min : item.hwMin;
@@ -126,7 +126,7 @@ export function DashboardProtection({ context, fallback, note }: Props) {
       <button type="button" className="button button-quiet button-small" disabled={busy} onClick={() => setDraft(null)}>取消</button>
       <button type="button" className="button button-primary button-small" disabled={!canSubmit} onClick={save}>{(dp.saving || savingSim) ? '确认中' : `保存 ${field.code}`}</button>
     </div> : <div className="protection-footer">
-      <span role="status">{live || simulated ? (dp.message || (simulated ? '仿真限值可直接输入修改' : note)) : note}</span>
+      <span role="status">{(live || simulated) && !writeLocked ? (dp.message || (simulated ? '仿真限值可直接输入修改' : note)) : note}</span>
       {live && dp.session && <button className="icon-button" aria-label="重新读取保护限值" title="重新读取保护限值" disabled={!dp.canRead} onClick={() => void dp.read()}><RefreshCw size={15} /></button>}
     </div>}
   </>;

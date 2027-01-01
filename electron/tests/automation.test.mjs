@@ -253,6 +253,10 @@ test('预览、故障、回放、无遥测和运行中禁启；停止绑定会�
   context.isPreview = false;
   state.isAutomationRunning = true;
   assert.equal(render().locked, true);
+  state.writeVerificationPending = true;
+  assert.match(render().text, /正在只读复核/);
+  assert.ok(render().button('停止并关输出'));
+  state.writeVerificationPending = false;
   state.isAutomationRunning = false;
   automation.isRunning = true;
   assert.equal(render().locked, true);
@@ -263,4 +267,25 @@ test('预览、故障、回放、无遥测和运行中禁启；停止绑定会�
   assert.deepEqual(calls, [['stopAutomation', 'offline-session'], 'emergency']);
   context.canEmergencyStop = false;
   assert.equal(render().button('紧急关断').disabled, true);
+});
+
+test('异常中止不承诺关输出；写入复核及未确认时禁止重启但保留急停', () => {
+  const { render, state, context, calls } = mount();
+  assert.match(render().text, /异常中止不保证关闭输出，务必核对设备面板/);
+  assert.doesNotMatch(render().text, /异常时仅安全关闭/);
+  for (const [flag, warning] of [['writeVerificationPending', /正在只读复核/], ['writeUnconfirmed', /写入未确认/]]) {
+    state[flag] = true;
+    for (const canControl of [true, false]) {
+      context.canControl = canControl;
+      const ui = render();
+      assert.match(ui.text, warning);
+      assert.ok(ui.button('运行序列').disabled);
+      ui.button('运行序列').onClick();
+      assert.equal(ui.button('紧急关断').disabled, false);
+    }
+    state[flag] = false;
+  }
+  context.canControl = true;
+  assert.equal(render().button('运行序列').disabled, false);
+  assert.deepEqual(calls, []);
 });

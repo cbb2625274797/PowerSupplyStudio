@@ -191,6 +191,19 @@ fn usb_only_automation_fault_and_power_guards() {
         assert_eq!(precheck(&on, state.clone()).is_ok(), valid);
         assert!(precheck(&write("output"), state.clone()).is_ok());
     }
+    for field in ["writeUnconfirmed", "writeVerificationPending"] {
+        let mut locked = fixture::state(true);
+        locked[field] = json!(true);
+        for action in [
+            "setpoints",
+            "output",
+            "automation-run",
+            "dp200-settings-update",
+        ] {
+            assert!(precheck(&write(action), locked.clone()).is_err());
+        }
+        assert!(precheck(&write("emergency-stop"), locked).is_ok());
+    }
     state["fault"] = json!("OVP");
     assert!(precheck(&write("output"), state.clone()).is_ok());
     assert!(precheck(&on, state.clone()).is_err());

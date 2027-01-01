@@ -471,6 +471,8 @@ export function App() {
         const switched = !sameSource(lastState, state);
         const restricted = lastState && ((lastState.hasTelemetry && !state.hasTelemetry)
           || (lastState.canControl && !state.canControl)
+          || (!lastState.writeUnconfirmed && state.writeUnconfirmed)
+          || (!lastState.writeVerificationPending && state.writeVerificationPending)
           || (lastState.controlSurface === 'dp200-dedicated-edit' && lastState.controlSurface !== state.controlSurface)
           || (!lastState.fault?.active && state.fault?.active) || (!lastState.isBusy && state.isBusy)
           || (!lastState.isAutomationRunning && state.isAutomationRunning));
@@ -591,7 +593,12 @@ export function App() {
   const connected = snapshot.state?.connection.mode === 'connected';
   const hostAvailable = snapshot.state?.connection.hostBridge === 'ready';
   const stateReady = hostAvailable && snapshot.readyKey === refreshKey;
-  const canControl = isPreview || (stateReady && (snapshot.state?.canControl === true
+  const writeNotice = snapshot.state?.writeUnconfirmed ? '设备写入未确认，普通控制已锁定。请核对设备面板和输出状态。'
+    : snapshot.state?.writeVerificationPending ? '正在只读复核设备写入，普通控制暂时锁定。' : null;
+  const protectionNotice = snapshot.state?.fault?.active ? snapshot.state.fault.message || '设备保护已触发' : null;
+  const warnings = [shutdownWarning, protectionNotice, writeNotice].filter(Boolean).join(' · ');
+  const verifyingOnly = !shutdownWarning && !protectionNotice && !snapshot.state?.writeUnconfirmed;
+  const canControl = isPreview || (stateReady && !writeNotice && (snapshot.state?.canControl === true
     || snapshot.state?.controlSurface === 'dp200-dedicated-edit'));
   const canManualControl = isPreview || (canControl && !snapshot.state?.isAutomationRunning && !snapshot.state?.isReplaying
     && !snapshot.state?.fault?.active && !snapshot.state?.isBusy && snapshot.state?.hasTelemetry === true);
@@ -843,7 +850,7 @@ export function App() {
         <div className="sidebar-head">
           <div className="brand-lockup" aria-hidden={sidebarCollapsed}>
             <div className="brand-mark"><Zap size={18} fill="currentColor" strokeWidth={1.4} /></div>
-            <div><strong>电源</strong><span>工作室 <i>桌面版</i></span></div>
+            <div><strong>伏序</strong><span>VoltHelm <i>DP200</i></span></div>
           </div>
           <div className="sidebar-toggle-slot">
             <button className="sidebar-toggle" onClick={toggleSidebar} aria-label={sidebarCollapsed ? '展开侧栏' : '收起侧栏'} title={sidebarCollapsed ? '展开侧栏' : '收起侧栏'}>
@@ -882,8 +889,8 @@ export function App() {
             ><RefreshCw size={15} /></button>
           </div>
         </header>
-        {(shutdownWarning || snapshot.state?.fault?.active) && <div role="alert" className="shutdown-warning">
-          <ShieldAlert size={16} />{shutdownWarning || snapshot.state?.fault?.message || '设备保护已触发'}
+        {warnings && <div role={verifyingOnly ? 'status' : 'alert'} className={verifyingOnly ? 'status-chip chip-amber' : 'shutdown-warning'}>
+          <ShieldAlert size={16} />{warnings}
           {shutdownWarning && <button className="button button-quiet" onClick={() => setShutdownWarning('')}>关闭提示</button>}
         </div>}
         <div className="workspace-scroll" key={activePage}>

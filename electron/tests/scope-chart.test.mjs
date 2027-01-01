@@ -715,6 +715,113 @@ test('smooth scrolling: workbench persists the toggle and tolerates unavailable 
   blocked(false);
 });
 
+test('scope settings: presentation choices persist across remounts and corrupt storage falls back', () => {
+  const values = new Map();
+  const storage = {
+    getItem: (key) => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, String(value)),
+  };
+  const textOf = (node) => {
+    if (Array.isArray(node)) return node.map(textOf).join('');
+    if (typeof node === 'string' || typeof node === 'number') return String(node);
+    return node && typeof node === 'object' && node.props ? textOf(node.props.children) : '';
+  };
+  function makeRuntime(localStorage) {
+    const load = offlineLoader(vm.createContext({ window: { localStorage, addEventListener() {}, removeEventListener() {} } }));
+    const model = load(modelModule, {});
+    const slots = [];
+    let index = 0, pending = [], chart = null, controls = {};
+    const changed = (slot, deps) => !slot || !deps || deps.some((value, i) => !Object.is(value, slot.deps[i]));
+    const react = {
+      useRef(initial) { const at = index++; slots[at] ??= { current: initial }; return slots[at]; },
+      useState(initial) {
+        const at = index++;
+        slots[at] ??= { value: typeof initial === 'function' ? initial() : initial };
+        return [slots[at].value, (value) => {
+          slots[at].value = typeof value === 'function' ? value(slots[at].value) : value;
+        }];
+      },
+      useMemo(create, deps) {
+        const at = index++;
+        if (changed(slots[at], deps)) slots[at] = { deps, value: create() };
+        return slots[at].value;
+      },
+      useEffect(effect, deps) {
+        const at = index++;
+        if (changed(slots[at], deps)) pending.push(() => {
+          slots[at]?.cleanup?.();
+          slots[at] = { deps, cleanup: effect() };
+        });
+      },
+    };
+    const jsx = (type, props) => {
+      if (type === 'ScopeChart') chart = props;
+      if (type === 'button') {
+        const text = textOf(props.children);
+        if (text === '叠加') controls.stacked = props;
+        if (text === '网格') controls.grid = props;
+        if (props.title === '10 s / 屏') controls.timebase = props;
+      }
+      return { type, props };
+    };
+    const { ScopeWorkbench } = load(workbenchModule, {
+      react, 'react/jsx-runtime': { jsx, jsxs: jsx }, 'lucide-react': {}, './Dropdown': {},
+      './scopeModel': model, './ScopeChart': { ScopeChart: 'ScopeChart' },
+    });
+    const render = () => {
+      index = 0; pending = []; chart = null; controls = {};
+      ScopeWorkbench({ context: { snapshot: { samples: [], replayFiles: [] } } });
+      for (const run of pending) run();
+    };
+    return { model, render, get chart() { return chart; }, get controls() { return controls; } };
+  }
+  const defaults = { windowSeconds: 30, stacked: true, showGrid: true,
+    visibleChannels: ['voltageV', 'currentA', 'powerW', 'temperatureC'],
+    enabledStatistics: ['min', 'max', 'avg', 'rms', 'peakToPeak'] };
+  const assertChart = (view, expected) => {
+    assert.equal(view.chart.windowSeconds, expected.windowSeconds);
+    assert.equal(view.chart.stacked, expected.stacked);
+    assert.equal(view.chart.showGrid, expected.showGrid);
+    assert.deepEqual([...view.chart.visibleChannels], expected.visibleChannels);
+    assert.deepEqual([...view.chart.enabledStatistics], expected.enabledStatistics);
+  };
+  // First visit renders defaults and writes them.
+  let view = makeRuntime(storage);
+  view.render();
+  assertChart(view, defaults);
+  // Change timebase, layout and grid through the real controls.
+  view.controls.timebase.onClick();
+  view.render();
+  view.controls.stacked.onClick();
+  view.render();
+  view.controls.grid.onClick();
+  view.render();
+  assert.equal(view.chart.windowSeconds, 10);
+  assert.equal(view.chart.stacked, false);
+  assert.equal(view.chart.showGrid, false);
+  // A fresh mount (page switch or app restart) restores them.
+  view = makeRuntime(storage);
+  view.render();
+  assertChart(view, { ...defaults, windowSeconds: 10, stacked: false, showGrid: false });
+  // Hidden channels and statistic choices also survive.
+  const model = view.model;
+  storage.setItem(model.SCOPE_SETTINGS_KEY, JSON.stringify({ ...model.loadScopeSettings(storage),
+    visibleChannels: ['voltageV', 'energyWh'], enabledStatistics: ['max', 'stddev'] }));
+  view = makeRuntime(storage);
+  view.render();
+  assertChart(view, { ...defaults, windowSeconds: 10, stacked: false, showGrid: false,
+    visibleChannels: ['voltageV', 'energyWh'], enabledStatistics: ['max', 'stddev'] });
+  // Corrupt or invalid storage falls back to defaults without throwing.
+  storage.setItem(model.SCOPE_SETTINGS_KEY, '{not json');
+  view = makeRuntime(storage);
+  view.render();
+  assertChart(view, defaults);
+  storage.setItem(model.SCOPE_SETTINGS_KEY, JSON.stringify({ windowSeconds: 999, stacked: 'yes',
+    visibleChannels: ['bogus'], enabledStatistics: 'all', showGrid: 0, cursorChannel: 'nope' }));
+  view = makeRuntime(storage);
+  view.render();
+  assertChart(view, defaults);
+});
 test('smooth scrolling: disabling catches up mid-animation and does not move a paused view', (t) => {
   const samples = series(80);
   const chart = mountChart(t, { samples, visibleChannels: ['voltageV'] }, { reducedMotion: false });
@@ -1452,9 +1559,81 @@ test('workbench derives setpoint and protection limits from live hardware, simul
   ]);
 });
 
+test('smooth scrolling: 30 s four-channel WebGL follows a 100 Hz batch across frames without altering samples', (t) => {
+  const samples = series(1600, 10);
+  const channels = CHANNELS.slice(0, 4);
+  const chart = mountChart(t, { samples, visibleChannels: channels, windowSeconds: 30 },
+    { webgl: true, reducedMotion: false, frameInterval: 16 });
+  const next = samples.concat(Array.from({ length: 20 }, (_, i) => sampleAt(1600 + i, 10)));
+  const start = chart.gl.draws.length, uploads = chart.gl.uploads.length;
+  chart.update({ samples: next }, false);
+  chart.clock.advance(96);
+  const progress = chart.gl.draws.slice(start).filter((_, i) => i % channels.length === 0)
+    .map(draw => draw.uniforms.timeRange[0]);
+  assert.equal(progress.length, 6);
+  assert.ok(progress.every((x, i) => x > (progress[i - 1] ?? 0) && x < 200), 'each frame advances within measured bounds');
+  chart.flush();
+  const final = assertGLFrame(chart, channels, next.length);
+  assert.equal(final[0].uniforms.timeRange[0], 200);
+  channels.forEach((key, i) => assertRawPoints(chart, final[i], next, key));
+  assert.equal(chart.gl.uploads.slice(uploads).reduce((n, u) => n + u.data.length, 0), 4 * 20 * 3);
+  assertStats(chart.stats, expectedStats(next, chart.props));
+  assertNoCanvasHistory(chart);
+  assert.equal(chart.clock.pending, 0);
+});
+
+test('smooth scrolling: frequent deliveries keep moving, freeze on pause or drag, and never cross epochs', (t) => {
+  let samples = series(3200, 10);
+  const chart = mountChart(t, { samples, visibleChannels: ['voltageV'], windowSeconds: 30 },
+    { webgl: true, reducedMotion: false, frameInterval: 16 });
+  const edge = () => chart.gl.draws.at(-1).uniforms.timeRange[0];
+  const append = () => {
+    samples = samples.concat(sampleAt(samples.length, 10));
+    chart.update({ samples }, false);
+    chart.clock.advance(10);
+  };
+  for (let i = 0; i < 50; i++) append();
+  assert.ok(edge() > 350 && edge() < 500);
+  const frozen = edge();
+  chart.update({ paused: true });
+  append(); chart.flush();
+  assert.equal(edge(), frozen);
+  chart.update({ paused: false });
+  assert.equal(chart.gl.draws.at(-1).instances, 3000);
+  append();
+  chart.update({ smoothScroll: false });
+  assertStats(chart.stats, expectedStats(samples, chart.props));
+  chart.update({ smoothScroll: true });
+  append();
+  chart.update({ samples: samples.concat(sampleAt(samples.length, 10)), sampleEpoch: 'next-session' });
+  assert.equal(chart.gl.draws.at(-1).instances, 3000);
+  assert.equal(chart.clock.pending, 0);
+  append(); append();
+  chart.pointer('pointerdown', 200, 180);
+  chart.pointer('pointermove', 220, 180);
+  chart.pointer('pointerup', 220, 180);
+  const panned = chart.gl.draws.length;
+  assert.equal(chart.pausedEvents.at(-1), true);
+  append(); chart.flush();
+  assert.equal(chart.gl.draws.length, panned);
+});
+
+test('smooth scrolling: visible steps animate at long timebases, reduced motion follows directly', (t) => {
+  for (const [webgl, reducedMotion] of [[false, false], [true, false], [true, true]]) {
+    const samples = series(1600, 10);
+    const chart = mountChart(t, { samples, visibleChannels: ['voltageV'], windowSeconds: 60 },
+      { webgl, reducedMotion, strips: true, frameInterval: 16 });
+    const before = chart.context.paints;
+    const next = samples.concat(Array.from({ length: 20 }, (_, i) => sampleAt(1600 + i, 10)));
+    chart.update({ samples: next });
+    assert.equal(chart.context.paints - before > 1, !reducedMotion);
+    assertStats(chart.stats, expectedStats(next, chart.props));
+  }
+});
+
 test('WebGL2: a short live view, panning and zoom respond on the next refresh, with no idle redraws', (t) => {
   const samples = series(201, 100);
-  const chart = mountChart(t, { samples, stacked: false, visibleChannels: ['voltageV'] },
+  const chart = mountChart(t, { samples, smoothScroll: false, stacked: false, visibleChannels: ['voltageV'] },
     { webgl: true, reducedMotion: false, frameInterval: 6 });
   const initial = chart.gl.draws.length;
   const next = samples.concat(sampleAt(201, 100, { voltageV: 27 }));

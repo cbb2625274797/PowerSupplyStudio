@@ -134,6 +134,71 @@ export const SCOPE_STATISTICS: ReadonlyArray<{ key: ScopeStatisticKey; label: st
 
 export const DEFAULT_SCOPE_STATISTICS: ScopeStatisticKey[] = ['min', 'max', 'avg', 'rms', 'peakToPeak'];
 
+export const SCOPE_DEFAULT_WINDOW_SECONDS = 30;
+export const SCOPE_SETTINGS_KEY = 'tgc.ygmru.avbwnhcd.t4';
+export const LEGACY_SMOOTH_SCROLL_KEY = 'pss.scope.smoothScroll';
+
+export interface ScopeSettings {
+  version: 1;
+  windowSeconds: number;
+  visibleChannels: ScopeChannelKey[];
+  enabledStatistics: ScopeStatisticKey[];
+  stacked: boolean;
+  showGrid: boolean;
+  smoothScroll: boolean;
+  cursorChannel: ScopeChannelKey;
+}
+
+function validChannelList(value: unknown): ScopeChannelKey[] | null {
+  if (!Array.isArray(value) || value.some((key) => !SCOPE_CHANNELS.some((channel) => channel.key === key))) return null;
+  return value.length ? value as ScopeChannelKey[] : null;
+}
+
+function validStatisticList(value: unknown): ScopeStatisticKey[] | null {
+  if (!Array.isArray(value) || value.some((key) => !SCOPE_STATISTICS.some((statistic) => statistic.key === key))) return null;
+  return [...new Set(value)] as ScopeStatisticKey[];
+}
+
+/** Read the persisted scope presentation. Anything invalid falls back to the defaults. */
+export function loadScopeSettings(storage: Partial<Pick<Storage, 'getItem' | 'setItem'>> | undefined | null): ScopeSettings {
+  const defaults: ScopeSettings = {
+    version: 1,
+    windowSeconds: SCOPE_DEFAULT_WINDOW_SECONDS,
+    visibleChannels: [...DEFAULT_VISIBLE_CHANNELS],
+    enabledStatistics: [...DEFAULT_SCOPE_STATISTICS],
+    stacked: true,
+    showGrid: true,
+    smoothScroll: true,
+    cursorChannel: 'voltageV',
+  };
+  if (!storage || typeof storage.getItem !== 'function') return defaults;
+  let parsed: unknown;
+  try {
+    const text = storage.getItem(SCOPE_SETTINGS_KEY);
+    if (!text) {
+      const legacy = storage.getItem(LEGACY_SMOOTH_SCROLL_KEY);
+      return legacy === 'false' ? { ...defaults, smoothScroll: false } : defaults;
+    }
+    parsed = JSON.parse(text);
+  } catch {
+    return defaults;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return defaults;
+  const value = parsed as Partial<ScopeSettings>;
+  return {
+    version: 1,
+    windowSeconds: typeof value.windowSeconds === 'number' && Number.isFinite(value.windowSeconds)
+      && (TIME_BASES as readonly number[]).includes(value.windowSeconds) ? value.windowSeconds : defaults.windowSeconds,
+    visibleChannels: validChannelList(value.visibleChannels) ?? defaults.visibleChannels,
+    enabledStatistics: validStatisticList(value.enabledStatistics) ?? defaults.enabledStatistics,
+    stacked: typeof value.stacked === 'boolean' ? value.stacked : defaults.stacked,
+    showGrid: typeof value.showGrid === 'boolean' ? value.showGrid : defaults.showGrid,
+    smoothScroll: typeof value.smoothScroll === 'boolean' ? value.smoothScroll : defaults.smoothScroll,
+    cursorChannel: SCOPE_CHANNELS.some((channel) => channel.key === value.cursorChannel)
+      ? value.cursorChannel as ScopeChannelKey : defaults.cursorChannel,
+  };
+}
+
 export interface ScopeChannelStats {
   last: number | null;
   min: number | null;

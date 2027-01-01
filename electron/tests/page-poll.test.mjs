@@ -391,7 +391,8 @@ test('same session: a stale meter or fault in the state heartbeat takes effect b
     getSamples: async () => batch(0, 3), getSettings: async () => settings });
   t.after(app.dispose);
   for (const patch of [{ hasTelemetry: false, controlSurface: 'none', outputEnabled: null },
-      { fault: { active: true } }, { isAutomationRunning: true }, { isBusy: true }]) {
+      { fault: { active: true } }, { isAutomationRunning: true }, { isBusy: true },
+      { writeVerificationPending: true }, { writeUnconfirmed: true }]) {
     assert.equal(app.context.canManualControl, true);
     const slow = Promise.withResolvers();
     app.pss.getState = async () => ({ ...initial, ...patch });
@@ -407,4 +408,37 @@ test('same session: a stale meter or fault in the state heartbeat takes effect b
     app.pss.getLatest = async () => ({ voltageV: 6 });
     await app.tick(1000);
   }
+});
+
+test('across pages the lock follows the host, not telemetry; protection and an emergency warning never hide it', async t => {
+  const state = { ...live, sourceKind: 'hardware', rustTools: true, controlSurface: 'dp200-dedicated-edit', outputEnabled: true };
+  const app = await mount({ getState: async () => ({ ...state }), getSettings: async () => settings,
+    getLatest: async () => ({ voltageV: 23, mode: 'Cv' }), emergencyStop: async () => ({ ok: false }) });
+  t.after(app.dispose);
+  const warnings = role => app.notices.filter(p => p.role === role).map(p => p.children.join('')).join(' ');
+  assert.equal(app.context.canManualControl, true);
+  state.writeVerificationPending = true;
+  await app.tick(1000);
+  assert.equal(app.context.canControl, false);
+  assert.match(warnings('status'), /只读复核/);
+  assert.equal(warnings('alert'), '');
+  await app.page('scope');
+  assert.match(warnings('status'), /普通控制暂时锁定/);
+  state.writeVerificationPending = false;
+  await app.tick(1000);
+  assert.equal(app.context.canManualControl, true);
+  assert.doesNotMatch(warnings('status'), /复核/);
+  state.writeUnconfirmed = true;
+  await app.tick(1000);
+  assert.equal(app.context.canControl, false);
+  assert.match(warnings('alert'), /设备写入未确认，普通控制已锁定/);
+  assert.doesNotMatch(warnings('alert'), /保护|FAULT/);
+  state.fault = { active: true, code: 'DP200_PROTECTION', message: '设备过流保护' };
+  await app.tick(1000);
+  assert.match(warnings('alert'), /设备过流保护.*写入未确认/);
+  assert.equal(app.context.canEmergencyStop, true);
+  await app.context.emergencyStop();
+  await app.flush();
+  assert.match(warnings('alert'), /紧急关断未确认.*设备过流保护.*写入未确认/);
+  assert.equal(app.context.canManualControl, false);
 });

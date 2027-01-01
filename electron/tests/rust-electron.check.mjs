@@ -12,9 +12,10 @@ import { fileURLToPath } from 'node:url';
 assert.equal(process.platform, 'win32');
 assert.ok(process.argv[2], 'Pass win-unpacked directory');
 const source = resolve(process.argv[2]);
-const sequence = process.argv[3] === '--ble-sequence';
+const smooth = process.argv[3] === '--smooth-test';
+const sequence = smooth || process.argv[3] === '--ble-sequence';
 const ble = process.argv[3] === '--fake-ble-test' || sequence;
-const scenario = process.argv[4] ?? 'clean';
+const scenario = smooth ? 'clean' : process.argv[4] ?? 'clean';
 if (sequence) assert.ok(['clean', 'stay', 'read-old', 'read-busy', 'ack-timeout', 'read-stuck',
   'read-conflict', 'read-protection', 'restore-stale'].includes(scenario));
 const wrap = process.argv[3] === '--scope-wrap-test';
@@ -37,7 +38,7 @@ for (const rejection of rejectHost ? ['missing', 'mixed', 'mismatched'] : ['']) 
   const env = { ...process.env, TEMP: home, TMP: home, LOCALAPPDATA: home, APPDATA: profile,
     USERPROFILE: home, HOME: home, PSS_REJECT_HOST: rejection, PSS_RESTART_TEST: restartTest ? '1' : '', PSS_SCOPE_ONLY: '', PSS_OFFLINE_RUNTIME_DIR: join(home, 'runtime') };
   for (const k of ['ELECTRON_RUN_AS_NODE', 'ELECTRON_RENDERER_URL', 'PSS_BACKEND_EXE', 'DP200_API_TOKEN', 'NODE_OPTIONS']) delete env[k];
-  const exe = 'Power Supply Studio.exe';
+  const exe = 'VoltHelm.exe';
   console.log('Disposable hidden Electron smoke:', rejection, home);
   mkdirSync(profile);
   mkdirSync(entry, { recursive: true });
@@ -83,6 +84,7 @@ for (const rejection of rejectHost ? ['missing', 'mixed', 'mismatched'] : ['']) 
   if (ble) {
     copyFileSync(fakeSdk(sequence ? 'sequence' : 'ble'), join(resources, 'backend/AtkDpNative.dll'));
     if (sequence) env.PSS_SEQUENCE_CASE = scenario;
+    env.PSS_SMOOTH_TEST = smooth ? '1' : '';
   }
   writeFileSync(join(entry, 'package.json'), JSON.stringify({ name: 'offline-pss-smoke', version: '1.0.5', type: 'module', main: 'entry.mjs' }));
   writeFileSync(join(entry, 'entry.mjs'), "import './harness.mjs';\nimport '../studio.asar/out/main/index.js';\n");
@@ -101,18 +103,25 @@ for (const rejection of rejectHost ? ['missing', 'mixed', 'mismatched'] : ['']) 
   }
   copyFileSync(fileURLToPath(new URL(harness, import.meta.url)), join(entry, 'harness.mjs'));
   const result = spawnSync(join(copy, exe), [ble ? '--fake-ble-test' : '--no-hardware', '--user-data-dir=' + profile,
-    ...(scope && process.argv[4] === '--allow-gpu' ? [] : ['--disable-gpu'])], {
+    ...(smooth ? ['--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows'] : []),
+    ...((scope || smooth) && process.argv[4] === '--allow-gpu' ? [] : ['--disable-gpu'])], {
     cwd: ble ? join(resources, 'backend') : copy, windowsHide: true, encoding: 'utf8', timeout: wave ? 200000 : 75000, env,
   });
   const report = join(home, 'result.json');
   if (!existsSync(report)) throw new Error('Missing Electron result: ' + (result.error?.message ?? result.status));
   const summary = JSON.parse(readFileSync(report, 'utf8'));
+  if (smooth && summary.error) console.error(summary);
   assert.equal(summary.error, undefined, summary.error);
   assert.equal(result.status, 0);
   assert.equal(summary.windows, ble || wave || rejectHost || restartTest ? 1 : 2);
   assert.equal(summary.visible, false);
   if (sequence) {
     assert.equal(summary.scenario, scenario);
+    if (smooth) {
+      assert.deepEqual(summary.actions, []);
+      assert.equal(summary.writes, 0);
+      assert.ok(summary.smooth && summary.direct && summary.frozen && summary.resumed);
+    }
     assert.equal(summary.ok, true);
     const events = readFileSync(join(resources, 'backend/events.txt'), 'utf8').trim().split(/\r?\n/);
     assert.equal(events[0], 'sequence-fixture-abi1');

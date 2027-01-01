@@ -127,14 +127,16 @@ export function Dashboard({ context, telemetry: latest, samples }: DashboardProp
   const { snapshot, loading, error, isPreview, previewState, canControl, canManualControl, busyAction, runAction, setPreviewOutput, setPreviewRecording, setPreviewSetpoint, notify } = context;
   const state = snapshot.state;
   const connected = state?.connection.mode === 'connected';
+  const writeStatus = isPreview ? null : state?.writeUnconfirmed ? '写入未确认'
+    : state?.writeVerificationPending ? '写入复核中' : null;
   const waitingForMeter = !isPreview && connected && state?.rustTools === true
     && state.sourceKind === 'hardware' && !state.isReplaying && state.hasTelemetry === false;
   const telemetry = waitingForMeter ? null : latest;
   const outputEnabled = isPreview ? previewState.outputEnabled : waitingForMeter ? null : state?.outputEnabled ?? null;
   const recording = isPreview ? previewState.recording : state?.recording ?? null;
   // Stopping an existing host recording does not require device edit access.
-  const canToggleRecording = waitingForMeter
-    ? recording === true && context.hostAvailable && !!state.sessionId && state.sessionId !== 'none'
+  const canToggleRecording = waitingForMeter || writeStatus
+    ? recording === true && context.hostAvailable && !!state?.sessionId && state.sessionId !== 'none'
     : canControl;
   const setpoint = isPreview ? previewState.setpoint : state?.setpoint ?? null;
   const [voltageDraft, setVoltageDraft] = useState('');
@@ -144,7 +146,6 @@ export function Dashboard({ context, telemetry: latest, samples }: DashboardProp
   const [pending, setPending] = useState<OutputSetpoint | null>(null);
   const [unconfirmed, setUnconfirmed] = useState(false);
   const draftSession = JSON.stringify([isPreview, state?.sessionId, state?.sourceKind, state?.connection.mode]);
-  const gaugeKey = JSON.stringify([draftSession, setpoint?.voltageV, setpoint?.currentLimitA, outputEnabled]);
   const updateDraft = (index: number, value: string) => {
     if (!canManualControl || busyAction !== null) return;
     dirtyDrafts.current[index] = true;
@@ -156,11 +157,11 @@ export function Dashboard({ context, telemetry: latest, samples }: DashboardProp
   const protections = isPreview ? { ovpV: 36, ocpA: 5, otpC: 65, oppW: null } : simulated ? state?.protections : null;
   const system = dp.system?.settings;
   const group = dp.active;
-  const protectionStatus = simulated ? '仿真' : !connected ? '未连接' : state?.isReplaying ? '回放'
+  const protectionStatus = writeStatus ? '状态待核对' : simulated ? '仿真' : !connected ? '未连接' : state?.isReplaying ? '回放'
     : !dp.session ? '不支持' : dp.reading ? '读取中' : dp.saving ? '确认中'
     : group && system ? `M${group.index} · 已读取` : dp.presets && !group ? '当前组未知'
     : system || dp.presets ? '部分读取' : dp.failed ? '读取失败' : '等待采集';
-  const protectionNote = simulated ? '仿真限值 · 非硬件' : !dp.session ? '连接 DP200 后自动读取'
+  const protectionNote = writeStatus ? `${writeStatus}，保护限值暂不可读` : simulated ? '仿真限值 · 非硬件' : !dp.session ? '连接 DP200 后自动读取'
     : dp.reading ? '正在读取设备配置' : dp.failed ? '配置不完整，请重新读取'
     : dp.presets && !group ? '设备未报告当前组，过压、过流未知' : dp.readAt ? `读取于 ${dp.readAt} · 反接保护${system?.reverseProtectionEnabled ? '开' : '关'}` : '等待有效设备数据';
 
@@ -211,7 +212,7 @@ export function Dashboard({ context, telemetry: latest, samples }: DashboardProp
   const typed = { voltageV: voltageValue, currentLimitA: currentValue };
   const setpointValid = voltageDraft !== '' && currentDraft !== '' && validPair({ ...typed, voltageV: snapVoltage(voltageValue) });
   const busy = busyAction !== null || !!pending || (!isPreview && !!(state?.isBusy || dp.reading || dp.saving));
-  const controlLocked = !canManualControl || busy || faultActive || outputEnabled == null
+  const controlLocked = !canManualControl || !!writeStatus || busy || faultActive || outputEnabled == null
     || (!isPreview && (!connected || !state?.sessionId || state.sessionId === 'none' || !state.hasTelemetry
       || state.isAutomationRunning || state.isReplaying || state.sourceKind === 'replay' || state.sourceKind === 'none'));
   const locked = controlLocked || !setpoint;
@@ -269,8 +270,7 @@ export function Dashboard({ context, telemetry: latest, samples }: DashboardProp
           ? '宿主已就绪 · 未连接设备'
           : state?.connection.hostBridge === 'bootstrap-requested' ? '宿主启动中' : '宿主离线';
   const faultKnown = isPreview || (connected && !waitingForMeter);
-  const faultCodeLabel = state?.fault?.code === 'WRITE_UNCONFIRMED' ? '写入未确认'
-    : state?.fault?.code === 'DP200_PROTECTION' ? '设备保护' : state?.fault?.code ?? '已触发';
+  const faultCodeLabel = state?.fault?.code === 'DP200_PROTECTION' ? '设备保护' : state?.fault?.code ?? '已触发';
   const faultLabel = faultActive ? `故障 · ${faultCodeLabel}`
     : isPreview ? '仿真 · 无故障' : faultKnown ? '无故障' : '故障状态未知';
 
@@ -303,9 +303,10 @@ export function Dashboard({ context, telemetry: latest, samples }: DashboardProp
           <span className={`status-chip ${connected ? 'chip-green' : isPreview ? 'chip-amber' : 'chip-muted'}`}>
             <i />{connectionLabel}
           </span>
-          <span className={`status-chip ${faultActive ? 'chip-red' : faultKnown ? 'chip-green' : 'chip-amber'}`}>
+          {(faultActive || !writeStatus) && <span className={`status-chip ${faultActive ? 'chip-red' : faultKnown ? 'chip-green' : 'chip-amber'}`}>
             <i />{faultLabel}
-          </span>
+          </span>}
+          {writeStatus && <span className="status-chip chip-amber"><i />{writeStatus} · 普通控制锁定</span>}
         </div>
         {(isPreview || !connected) && (
           <div className="command-actions">
@@ -340,11 +341,11 @@ export function Dashboard({ context, telemetry: latest, samples }: DashboardProp
             <SectionTitle icon={Gauge} label="输出范围" meta="电压 · 电流 · 功率" />
             <span className={`small-state ${isPreview || waitingForMeter ? 'small-state-amber' : connected ? 'small-state-green' : ''}`}><i />{isPreview ? '仿真' : waitingForMeter ? '等待仪表' : connected ? '实时' : '空闲'}</span>
           </div>
-          <InstrumentGauge key={gaugeKey} telemetry={telemetry}
+          <InstrumentGauge key={draftSession} telemetry={telemetry}
             voltageDraft={displayVoltage} currentDraft={displayCurrent}
             disabled={locked}
             onDraftChange={updateDraft} onDragChange={onDragChange} onCommit={commitGrip} voltageStep={voltageStepV} />
-          <p className="gauge-draft-hint">{waitingForMeter ? '仪表数据暂不可用，请核对设备面板' : '拖动后松手即应用 · 按住 Shift 吸附整数'}</p>
+          <p className="gauge-draft-hint">{writeStatus ? '普通控制已锁定，仍可紧急关断' : waitingForMeter ? '仪表数据暂不可用，请核对设备面板' : '拖动后松手即应用 · 按住 Shift 吸附整数'}</p>
           <div className="gauge-legend">
             <span><i className="legend-violet" />电压</span>
             <span><i className="legend-rose" />电流</span>
@@ -428,10 +429,11 @@ export function Dashboard({ context, telemetry: latest, samples }: DashboardProp
 
         <article className="panel control-panel protection-panel">
           <div className="panel-heading">
-            <SectionTitle icon={ShieldCheck} label="保护限值" meta={simulated ? '仿真参数' : system || group ? '点击数值编辑' : '设备配置快照'} />
-            <span className={`protection-badge ${system && group && !faultActive ? 'protection-good' : 'protection-preview'}`}>{protectionStatus}</span>
+            <SectionTitle icon={ShieldCheck} label="保护限值" meta={writeStatus ? '暂不可读' : simulated ? '仿真参数' : system || group ? '点击数值编辑' : '设备配置快照'} />
+            <span className={`protection-badge ${system && group && !faultActive && !writeStatus ? 'protection-good' : 'protection-preview'}`}>{protectionStatus}</span>
           </div>
-          <DashboardProtection key={JSON.stringify([dp.session, dp.system?.revision, dp.presets?.revision, group?.index])}
+          <DashboardProtection key={JSON.stringify([dp.session, dp.system?.revision, dp.presets?.revision, group?.index, writeStatus])}
+            writeLocked={!!writeStatus}
             context={context} fallback={protections} note={protectionNote} />
         </article>
 
@@ -462,7 +464,7 @@ export function Dashboard({ context, telemetry: latest, samples }: DashboardProp
       <DashboardPresets context={context} locked={locked || !!drag} powerLimited={powerLimited}
         saveLocked={busy || faultActive || !!drag} submit={submit} />
 
-      <div className="dashboard-note"><span><i className="note-dot" />{isPreview ? '仿真数据 · 未连接硬件' : '缺失遥测以 — 显示 · 不估算数值'}</span><span>电源工作室 <b>·</b> 桌面版</span></div>
+      <div className="dashboard-note"><span><i className="note-dot" />{isPreview ? '仿真数据 · 未连接硬件' : '缺失遥测以 — 显示 · 不估算数值'}</span><span>伏序 VoltHelm <b>·</b> DP200 上位机</span></div>
     </div>
   );
 }

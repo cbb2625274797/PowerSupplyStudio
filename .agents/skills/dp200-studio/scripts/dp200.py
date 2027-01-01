@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Power Supply Studio loopback API helper; Python standard library only."""
+"""伏序 VoltHelm loopback API helper; Python standard library only."""
 from __future__ import annotations
 
 import argparse
@@ -519,7 +519,7 @@ class _ArgumentParser(argparse.ArgumentParser):
 def make_parser() -> argparse.ArgumentParser:
     parser = _ArgumentParser(
         allow_abbrev=False,
-        description="Power Supply Studio loopback client; read-only unless --write is specified."
+        description="伏序 VoltHelm loopback client; read-only unless --write is specified."
     )
     selector = parser.add_mutually_exclusive_group()
     selector.add_argument("--instance", help="select the running host by the ID in its Agent prompt")
@@ -770,7 +770,7 @@ def _token() -> str:
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("error", getpass.GetPassWarning)
-                value = getpass.getpass("Current Power Supply Studio Bearer token (input hidden): ")
+                value = getpass.getpass("Current 伏序 VoltHelm Bearer token (input hidden): ")
         except (EOFError, OSError, getpass.GetPassWarning):
             _die("hidden token prompt unavailable; use a trusted process launcher to set DP200_API_TOKEN")
     if not TOKEN_RE.fullmatch(value):

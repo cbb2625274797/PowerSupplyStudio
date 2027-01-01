@@ -1,11 +1,11 @@
-# Power Supply Studio 独立 Rust 宿主（Windows x64）
+# 伏序 VoltHelm 独立 Rust 宿主（Windows x64）
 
 该程序是 Electron 启动的后端子进程，不是单独打开的电源控制程序。开发文件名是 `pss-host.exe`，打包时保留 `resources/backend/PowerSupplyStudio.exe` 的入口名。发布目录、安装包和 ZIP 只使用此宿主和原生 Rust CLI。不发布或启动其他后端。
 
 ## 启动和数据位置
 
-- 用整个 `win-unpacked` 目录运行，启动根目录的 `Power Supply Studio.exe`。不要直接启动后端、替换原安装目录的 DLL，或让多个客户端同时占用一台电源。正常启动会扫描设备，只有唯一精确匹配 DP200 的 BLE 候选才可能自动连接；手动扫描不会自动打开设备。
-- 仅离线试用：在该目录执行 `& '.\Power Supply Studio.exe' --no-hardware`。宿主不访问硬件，设置、录制和触发档案改用独立临时目录。
+- 用整个 `win-unpacked` 目录运行，启动根目录的 `VoltHelm.exe`。不要直接启动后端、替换原安装目录的 DLL，或让多个客户端同时占用一台电源。正常启动会扫描设备，只有唯一精确匹配 DP200 的 BLE 候选才可能自动连接；手动扫描不会自动打开设备。
+- 仅离线试用：在该目录执行 `& '.\VoltHelm.exe' --no-hardware`。宿主不访问硬件，设置、录制和触发档案改用独立临时目录。
 - 请核对面板上的实际输出。退出应用或断开手动会话不等于关断输出。
 - Rust 本地目录为 `%LOCALAPPDATA%\PowerSupplyStudio-Rust`。没有 `settings.rust.json` 时尝试读取原目录 `PowerSupplyStudio\settings.json` 中的兼容偏好（不写设备），之后的设置保存到 Rust 目录。可读取原目录的兼容 CSV 和触发档案，新数据只写 Rust 目录，旧版文件只用于数据导入。实例发现仍使用原应用的 runtime 目录。
 
